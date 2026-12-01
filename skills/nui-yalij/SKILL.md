@@ -112,8 +112,8 @@ keys {
     detach q
     quit Q
     restart enter
-    workspace home
-    pane end
+    workspace StartLine ctrl-a super-left
+    pane EndLine ctrl-e super-right
     visits super-j
     raise K
     lower J
@@ -124,6 +124,8 @@ keys {
     paste-before P
     vimcp ctrl-alt-v
     vimcp-block ctrl-alt-shift-v
+    select-text v super-d
+    select-block V super-v
     copy-text ctrl-c super-c
 }
 ```
@@ -193,15 +195,13 @@ The catalog contains `activities` and `containers`. Each `on` lists its ordered
 the catalog. Treat catalogs with scripts as trusted code, not just data. Missing
 scripts warn without removing their definitions. Do not install scripts for a user.
 
-Navigation overlays the terminal. Home/End jump to workspace/active pane. Space
+Navigation overlays the terminal. StartLine/EndLine (Home/End, Ctrl+A/E or Command+Left/Right) jump to workspace/active pane. Space
 marks panes or windows; d/y cut/copy them; p/P paste after/before, or append/prepend
 at the parent. Escape clears marks. Cut preserves a process inside its session;
 copy starts fresh terminals. Command+j opens visits; J/K reorder that list only.
-The default top and bottom containers can be moved in catalog state.
+The front container has a `▸` marker. Toggle another to raise it; toggle the front one to close it. Set `border=#true` or `border=#false` per container. Top defaults on, bottom off. Bind a named placement in decoration with `keys { "container:extra" f2 }`.
 
-Ctrl+Alt+v starts Vimcp over the whole view; add Shift for a rectangle. Move with
-hjkl/arrows. Space starts or forgets a selection. Ctrl+c or Command+c copies.
-Dragging in the mode copies on release. Escape returns to the prior view.
+Ctrl+Alt+v enters Vimcp with no selection. Move with hjkl/arrows. Select linear text with v or Command+d, or a rectangle with Shift+v or Command+v. Repeating the command keeps the anchor. Ctrl+c or Command+c copies. Dragging copies on release. Escape clears the selection first, then leaves Vimcp.
 
 For Pi notices, use `pi -e /absolute/path/to/plugins/pi-notify.ts` in the pane;
 `nui-yalij pi-extension` prints the bundled source. The adapter reports Pi's settled

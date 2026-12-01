@@ -3,7 +3,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 /// Keys with a name in the notation, besides characters and `f1`..`f12`.
-const NAMED: [(&str, KeyCode); 16] = [
+const NAMED: [(&str, KeyCode); 18] = [
     ("space", KeyCode::Char(' ')),
     ("enter", KeyCode::Enter),
     ("esc", KeyCode::Esc),
@@ -14,6 +14,8 @@ const NAMED: [(&str, KeyCode); 16] = [
     ("insert", KeyCode::Insert),
     ("home", KeyCode::Home),
     ("end", KeyCode::End),
+    ("startline", KeyCode::Home),
+    ("endline", KeyCode::End),
     ("pageup", KeyCode::PageUp),
     ("pagedown", KeyCode::PageDown),
     ("up", KeyCode::Up),
@@ -91,6 +93,9 @@ fn format(code: KeyCode, modifiers: KeyModifiers) -> Option<String> {
         // terminals send ctrl with a letter the same, shifted or not
         KeyCode::Char(c) if ctrl => c.to_ascii_lowercase().to_string(),
         // the case of a character tells shift already
+        KeyCode::Char(c) if modifiers.contains(KeyModifiers::SHIFT) => {
+            c.to_ascii_uppercase().to_string()
+        }
         KeyCode::Char(c) => c.to_string(),
         KeyCode::F(n) => format!("f{n}"),
         other => NAMED
@@ -368,6 +373,9 @@ mod tests {
         }
         assert_eq!(canonical("Ctrl-G").as_deref(), Some("ctrl-g"));
         assert_eq!(canonical("ctrl-nope"), None);
+        assert_eq!(canonical("StartLine"), canonical("home"));
+        assert_eq!(canonical("EndLine"), canonical("end"));
+        assert_eq!(canonical("shift-v"), canonical("V"));
         let shifted = key(KeyCode::Char('N'), KeyModifiers::SHIFT);
         assert_eq!(notation(&shifted).as_deref(), Some("N"));
         let ctrl = key(KeyCode::Char('g'), KeyModifiers::CONTROL);

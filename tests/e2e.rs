@@ -1496,25 +1496,131 @@ fn prototype_native_shelf_and_visits_order() {
 }
 
 #[test]
+fn containers_route_to_the_last_focused_one_without_closing_the_others() {
+    let home = Home::new("containers");
+    home.write(
+        &home.config().join("decoration.kdl"),
+        r#"keys { "container:extra" f2 }"#,
+    );
+    home.write(&home.global(), "catalog version=1 { containers { container top edge=top height=50 shows=navigation; container bottom edge=bottom height=35 shows=visits; container extra edge=bottom height=35 shows=visits border=#true } }");
+    let mut tui = Tui::start(&home, &["attach", "main"]);
+    tui.prompt();
+    let observer = Tui::start(&home, &["attach", "main"]);
+    observer.prompt();
+    let catalog = || fs::read_to_string(home.global()).unwrap();
+    // Visits first: it must neither swallow the navigation toggle nor leave focus behind.
+    tui.send("\x1b[106;9u\x14");
+    tui.text_is("▸ top");
+    tui.text_is("· bottom");
+    assert!(tui.rows()[0].starts_with('┏'));
+    for (start, end) in [
+        ("\x01", "\x05"),
+        ("\x1b[1;9D", "\x1b[1;9C"),
+        ("\x1b[57356u", "\x1b[57357u"),
+    ] {
+        tui.send(start);
+        home.wait("StartLine focuses workspace", || {
+            catalog().contains("focus=workspace")
+        });
+        tui.send(end);
+        home.wait("EndLine focuses pane", || catalog().contains("focus=pane"));
+    }
+    // Switching the front container preserves a pending rename and routes paste to it only when focused.
+    tui.send("r\x1b[106;9u");
+    tui.text_is("▸ bottom");
+    tui.text_is("· top");
+    assert!(tui.rows()[0].starts_with('┌'));
+    tui.send("\x1b[200~should-not-type\x1b[201~");
+    tui.send("\x14\x1b[200~-kept\x1b[201~\r");
+    home.wait("paste reached the restored rename", || {
+        home.read(1).contains("-kept")
+    });
+    assert!(!home.read(1).contains("should-not-type"));
+    // A named placement of the same surface has its own visibility and border.
+    tui.send("\x1bOQ");
+    tui.text_is("▸ extra");
+    assert!(!tui.text().contains("· bottom"));
+    assert!(
+        tui.rows()
+            .iter()
+            .any(|r| r.starts_with('┏') && r.contains("extra"))
+    );
+    tui.send("\x1bOQ");
+    tui.text_is("▸ top");
+    tui.text_is("· bottom");
+    assert!(!observer.text().contains("Visiting stack"));
+    tui.send("\x14");
+    tui.text_is("▸ bottom");
+    tui.view();
+    tui.send("\x14\x1b[106;9u\r");
+    tui.text_is("▸ top");
+    assert!(!tui.text().contains("Visiting stack"));
+    tui.send("\x1b");
+    tui.view();
+}
+
+#[test]
 fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
     let home = Home::new("vimcp");
     let mut tui = Tui::start(&home, &["attach", "main"]);
     tui.prompt();
     tui.send("printf '\\033[2J\\033[Habcdef\\n012345\\n'\r");
     tui.wait("text at known cells", |t| t.rows()[0].starts_with("abcdef"));
-    tui.send("\x1b[118:86;8ulj\x03");
+    let visual = || {
+        let d: kdl::KdlDocument = fs::read_to_string(home.global()).unwrap().parse().unwrap();
+        d.get("catalog")
+            .unwrap()
+            .children()
+            .unwrap()
+            .get("client")
+            .unwrap()
+            .children()
+            .unwrap()
+            .get("vimcp")
+            .cloned()
+    };
+    tui.send("\x1b[118:86;8u \x03");
+    home.wait("shifted entry and Space leave no selection", || {
+        visual().is_some_and(|v| v.get("anchor-x").is_none() && v.get("block").is_none())
+    });
+    assert!(!tui.raw().contains("\x1b]52;c;"));
+    tui.send("\x1b[118;2uljV\x03");
     tui.wait("rectangle copied", |t| {
         t.raw().contains("\x1b]52;c;YWIKMDE=\x07")
     });
+    tui.send("\x1b[100;9uv\x03");
+    tui.wait("Cmd+D then v keep the anchor and copy linear text", |t| {
+        t.raw().contains("\x1b]52;c;YWJjZGVmCjAx\x07")
+    });
     tui.send("\x1b");
+    home.wait("Escape clears selection only", || {
+        visual().is_some_and(|v| v.get("anchor-x").is_none())
+    });
+    tui.send("\x1b[118;9u");
+    home.wait("Command+v starts a new rectangle here", || {
+        visual().is_some_and(|v| {
+            v.get("block").and_then(|b| b.as_bool()) == Some(true)
+                && v.get("anchor-x").and_then(|n| n.as_integer()) == Some(2)
+        })
+    });
+    tui.send("\x1b\x1b");
+    home.wait("second Escape leaves Vimcp", || visual().is_none());
     tui.send("\x14");
     tui.text_is(" native ");
+    let rows = tui.rows();
+    let y = rows.iter().position(|r| r.contains(" native ")).unwrap();
+    let x = rows[y].split_once("native").unwrap().0.chars().count() + 1;
+    let y = y + 1;
     tui.send("\x1b[118;7u");
-    tui.send("\x1b[<0;3;1M\x1b[<32;8;1M\x1b[<0;8;1m");
+    tui.send(&format!(
+        "\x1b[<0;{x};{y}M\x1b[<32;{end};{y}M\x1b[<0;{end};{y}m",
+        end = x + 5
+    ));
     tui.wait("mouse release auto-copies panel cells", |t| {
         t.raw().contains("\x1b]52;c;bmF0aXZl\x07")
     });
-    tui.send("\x1b");
+    tui.send("\x1b\x1b");
+    home.wait("leave Vimcp over navigation", || visual().is_none());
     tui.text_is(" native ");
     tui.send("\x1b");
     tui.view();

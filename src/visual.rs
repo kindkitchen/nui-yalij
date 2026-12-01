@@ -16,11 +16,10 @@ pub struct Visual {
     pub block: bool,
 }
 impl Visual {
-    pub fn new(cursor: Position, block: bool) -> Self {
+    pub fn new(cursor: Position) -> Self {
         Self {
             cursor,
-            anchor: block.then_some(cursor),
-            block,
+            ..Self::default()
         }
     }
     pub fn encode(&self) -> KdlNode {
@@ -82,12 +81,15 @@ impl Visual {
             area,
         );
     }
-    pub fn toggle(&mut self) {
-        self.anchor = if self.anchor.is_some() {
-            None
-        } else {
-            Some(self.cursor)
-        };
+    /// Set the shape without moving an existing anchor or dropping a selection.
+    pub fn select(&mut self, block: bool) {
+        self.anchor.get_or_insert(self.cursor);
+        self.block = block;
+    }
+    /// True if Escape cleared a selection. Otherwise the caller leaves Vimcp.
+    pub fn cancel(&mut self) -> bool {
+        self.block = false;
+        self.anchor.take().is_some()
     }
     fn contains(&self, p: Position) -> bool {
         let Some(a) = self.anchor else { return false };
@@ -171,11 +173,16 @@ mod tests {
         let mut b = Buffer::empty(Rect::new(0, 0, 6, 2));
         b.set_string(0, 0, "ab猫d", Color::White);
         b.set_string(0, 1, "123456", Color::White);
-        let mut v = Visual::new(Position::new(1, 0), true);
+        let mut v = Visual::new(Position::new(1, 0));
+        v.select(true);
         v.cursor = Position::new(3, 1);
         assert_eq!(v.text(&b).unwrap(), "b猫\n234");
-        v.block = false;
+        v.select(false);
+        v.select(false);
         assert_eq!(v.text(&b).unwrap(), "b猫d\n1234");
+        assert!(v.cancel());
+        assert!(v.text(&b).is_none());
+        assert!(!v.cancel());
         assert_eq!(clipboard("ab"), b"\x1b]52;c;YWI=\x07");
     }
 }

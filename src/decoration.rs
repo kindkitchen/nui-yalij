@@ -38,8 +38,8 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("detach", &["q"]),
     ("quit", &["Q"]),
     ("restart", &["enter"]),
-    ("workspace", &["home"]),
-    ("pane", &["end"]),
+    ("workspace", &["home", "ctrl-a", "super-left"]),
+    ("pane", &["end", "ctrl-e", "super-right"]),
     ("visits", &["super-j"]),
     ("raise", &["K"]),
     ("lower", &["J"]),
@@ -50,6 +50,8 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("paste-before", &["P"]),
     ("vimcp", &["ctrl-alt-v"]),
     ("vimcp-block", &["ctrl-alt-shift-v"]),
+    ("select-text", &["v", "super-d"]),
+    ("select-block", &["V", "super-v"]),
     ("copy-text", &["ctrl-c", "super-c"]),
 ];
 
@@ -228,10 +230,26 @@ impl Decoration {
             .is_some_and(|names| names.iter().any(|known| known == name))
     }
 
+    pub fn container_key(&self, key: &str) -> Option<&str> {
+        self.container_bindings().find_map(|(name, keys)| {
+            if keys.iter().any(|k| k == key) {
+                name.strip_prefix("container:")
+            } else {
+                None
+            }
+        })
+    }
+    fn container_bindings(&self) -> impl Iterator<Item = (&str, &[String])> {
+        self.keys
+            .iter()
+            .filter(|(name, _)| name.starts_with("container:"))
+            .map(|(name, keys)| (name.as_str(), keys.as_slice()))
+    }
     pub fn bindings(&self) -> impl Iterator<Item = (&str, &[String])> {
         ACTIONS
             .iter()
             .filter_map(|(name, _)| Some((*name, self.keys.get(*name)?.as_slice())))
+            .chain(self.container_bindings())
     }
 
     pub fn hint(&self, action: &str) -> &str {
@@ -431,7 +449,13 @@ fn actions(
     value: impl Fn(&str) -> Result<String, String>,
 ) -> Result<BTreeMap<String, Vec<String>>, String> {
     let block = node.name().value();
-    let names: Vec<&str> = known.iter().map(|(name, _)| *name).collect();
+    let mut names: Vec<&str> = known.iter().map(|(name, _)| *name).collect();
+    if block == "keys" {
+        names.extend(children(node).iter().map(|n| n.name().value()).filter(|s| {
+            s.strip_prefix("container:")
+                .is_some_and(|name| !name.is_empty())
+        }));
+    }
     check(node, block, &[], &names, 0)?;
     let mut actions = BTreeMap::new();
     for binding in children(node) {

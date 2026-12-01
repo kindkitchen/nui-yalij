@@ -10,6 +10,7 @@ use ::kdl::{KdlDocument, KdlNode, KdlValue};
 
 use crate::{
     kdl::{self, node},
+    panels::{Open, Panel, Panels, Surface},
     state::{Navigation, Nui, StateRepresentation},
     store::suffixed,
 };
@@ -19,7 +20,7 @@ pub struct Catalog {
     pub sessions: Vec<u64>,
     pub clients: Vec<Client>,
     pub activities: crate::activity::Activities,
-    pub panels: crate::panels::Panels,
+    pub panels: Panels,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +29,7 @@ pub struct Client {
     pub session: u64,
     pub profile: Option<String>,
     pub visits: crate::panels::Visits,
+    pub overlays: Open,
     pub shelf: crate::editing::Shelf,
     pub visual: Option<crate::visual::Visual>,
     pub navigation: Option<Navigation>,
@@ -50,6 +52,51 @@ impl Catalog {
     }
     pub fn client_mut(&mut self, id: u64) -> Option<&mut Client> {
         self.clients.iter_mut().find(|client| client.id == id)
+    }
+
+    pub fn front(&self, id: u64) -> Option<&Panel> {
+        self.panels.named(self.client(id)?.overlays.front()?)
+    }
+
+    pub fn settle_panels(&mut self) {
+        for c in &mut self.clients {
+            if self.panels.first(Surface::Navigation).is_none() {
+                c.navigation = None;
+            }
+            if self.panels.first(Surface::Visits).is_none() {
+                c.visits.open = false;
+            }
+            c.overlays
+                .settle(&self.panels, c.navigation.is_some(), c.visits.open);
+        }
+    }
+
+    /// Toggle a placement, not all containers that happen to show that surface.
+    pub fn toggle_panel(&mut self, id: u64, panel: &Panel, next: &mut Nui) {
+        let c = self
+            .clients
+            .iter_mut()
+            .find(|c| c.id == id)
+            .expect("attached");
+        c.overlays.toggle(&panel.name);
+        let shown = c.overlays.shows(&self.panels, panel.surface);
+        match panel.surface {
+            Surface::Navigation if !shown => crate::nav::close(next),
+            Surface::Navigation if next.navigation.is_none() => {
+                if c.navigation.is_some() {
+                    next.navigation = c.navigation.clone();
+                } else {
+                    crate::nav::open(next);
+                }
+            }
+            Surface::Navigation => {}
+            Surface::Visits => {
+                if !c.visits.open && shown {
+                    c.visits.selected = 0;
+                }
+                c.visits.open = shown;
+            }
+        }
     }
 
     pub fn encode(&self) -> String {
@@ -80,6 +127,9 @@ impl Catalog {
                     .unwrap_or(client.session) as usize
                     - 1;
                 child = child.child(kdl::navigation(&nav));
+            }
+            if let Some(order) = client.overlays.encode() {
+                child = child.child(order);
             }
             if let Some(v) = &client.visual {
                 child = child.child(v.encode());
@@ -144,7 +194,14 @@ impl Catalog {
                         child,
                         "client",
                         &["session", "profile", "representation"],
-                        &["navigation", "message", "visits", "shelf", "vimcp"],
+                        &[
+                            "navigation",
+                            "message",
+                            "visits",
+                            "shelf",
+                            "vimcp",
+                            "overlays",
+                        ],
                         1,
                     )?;
                     let id = positive(child.get(0), "client id")?;
@@ -178,6 +235,15 @@ impl Catalog {
                             return Err("duplicate shelf".into());
                         }
                     }
+                    let mut overlays = None;
+                    for n in children(child)
+                        .iter()
+                        .filter(|n| n.name().value() == "overlays")
+                    {
+                        if overlays.replace(Open::decode(n)?).is_some() {
+                            return Err("duplicate overlays".into());
+                        }
+                    }
                     let mut visits = None;
                     for n in children(child)
                         .iter()
@@ -204,6 +270,7 @@ impl Catalog {
                         visual,
                         shelf: shelf.unwrap_or_default(),
                         visits: visits.unwrap_or_default(),
+                        overlays: overlays.unwrap_or_default(),
                         navigation: projection.navigation,
                         representation,
                         message: projection.message,
@@ -233,6 +300,7 @@ impl Catalog {
                     })?;
             }
         }
+        catalog.settle_panels();
         Ok(catalog)
     }
 }
@@ -317,6 +385,7 @@ mod tests {
                 visual: None,
                 shelf: Default::default(),
                 visits: Default::default(),
+                overlays: Open::decode(&"overlays top".parse().unwrap()).unwrap(),
                 message: Some("hello".into()),
                 navigation: Some(Navigation {
                     focus: Level::Pane,
@@ -341,6 +410,32 @@ mod tests {
     }
 
     #[test]
+    fn legacy_containers_get_borders_by_edge_and_restore_content_order() {
+        let c = Catalog::decode("catalog version=1 { containers { container lower edge=bottom height=80 shows=visits; container upper edge=top height=80 shows=navigation }; session 1; client 2 session=1 { navigation focus=pane session=1 workspace=1 window=1 pane=1; visits open=#true } }").unwrap();
+        assert!(c.panels.named("upper").unwrap().border);
+        assert!(!c.panels.named("lower").unwrap().border);
+        let mut open = c.clients[0].overlays.clone();
+        let area = ratatui::layout::Rect::new(0, 0, 80, 20);
+        let areas = c.panels.areas(area, &open);
+        assert_eq!(
+            (
+                areas[0].1.y,
+                areas[0].1.height,
+                areas[1].1.y,
+                areas[1].1.height
+            ),
+            (0, 16, 4, 16)
+        );
+        assert_eq!(open.front(), Some("lower"));
+        open.toggle("upper");
+        let swapped = c.panels.areas(area, &open);
+        assert_eq!(swapped, [areas[1], areas[0]]);
+        open.toggle("upper");
+        assert_eq!(c.panels.areas(area, &open), [areas[1]]);
+        assert_eq!(Catalog::decode(&c.encode()).unwrap(), c);
+    }
+
+    #[test]
     fn invalid_catalogs_are_rejected() {
         for text in [
             "catalog version=2",
@@ -349,6 +444,8 @@ mod tests {
             "catalog version=1 { client 1 session=2 }",
             "catalog version=1 { session 1; client 1 session=1 representation=tree }",
             "catalog version=1 oops=1",
+            "catalog version=1 { containers { container top edge=top height=25 border=on shows=visits } }",
+            "catalog version=1 { session 1; client 1 session=1 { overlays top top } }",
         ] {
             assert!(Catalog::decode(text).is_err(), "{text}");
         }

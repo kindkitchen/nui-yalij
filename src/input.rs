@@ -437,8 +437,8 @@ fn keyed(
         57420 => KeyCode::Down,
         57421 => KeyCode::PageUp,
         57422 => KeyCode::PageDown,
-        57423 => KeyCode::Home,
-        57424 => KeyCode::End,
+        57356 | 57423 => KeyCode::Home,
+        57357 | 57424 => KeyCode::End,
         57425 => KeyCode::Insert,
         57426 => KeyCode::Delete,
         57376..=57398 => KeyCode::F((code - 57363) as u8),
@@ -536,6 +536,10 @@ mod tests {
                 "\x1b[97:65;6u\x1b[1087::103;5u\x1b[1087:1055:103;4u".as_bytes()
             ),
             ["ctrl-a", "ctrl-g", "alt-G"]
+        );
+        assert_eq!(
+            keys(&mut decoder, b"\x1b[57356u\x1b[57357u\x1b[118;2u"),
+            ["home", "end", "V"]
         );
         // the keypad's enter, and a release
         let inputs = decoder.feed(b"\x1b[57414u\x1b[97;1:3u");

@@ -346,6 +346,23 @@ mod tests {
     }
 
     #[test]
+    fn line_end_uses_the_workspaces_active_pane_not_the_hovered_pane() {
+        let mut nui = sample();
+        nui.sessions[0].workspaces[0].windows[0].active = 1;
+        open(&mut nui);
+        let active = nui.location().unwrap();
+        assert_eq!(active.pane, 1);
+        press(&mut nui, "k");
+        assert_ne!(cursor(&nui).1, active);
+        let key_of = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        key(&mut nui, &key_of(KeyCode::Home), "sh");
+        assert_eq!(cursor(&nui).0, Level::Workspace);
+        key(&mut nui, &key_of(KeyCode::End), "sh");
+        assert_eq!(cursor(&nui), (Level::Pane, active));
+        assert_eq!(nui.location(), Some(active));
+    }
+
+    #[test]
     fn every_representation_points_to_the_same_terminal() {
         let mut nui = crate::folders::tests::foldered();
         open(&mut nui);

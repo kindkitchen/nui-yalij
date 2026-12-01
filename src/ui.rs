@@ -23,7 +23,9 @@ use crate::state::{
 fn hints(d: &Decoration, representation: StateRepresentation) -> String {
     let operations = match representation {
         StateRepresentation::Native => format!(
-            "  {} add  {} rename  {} remove  {} stop",
+            "  {} workspace  {} pane  {} add  {} rename  {} remove  {} stop",
+            d.hint("workspace"),
+            d.hint("pane"),
             d.hint("add"),
             d.hint("rename"),
             d.hint("remove"),
@@ -65,6 +67,48 @@ pub fn view(
         }
     }
     draws(frame.buffer_mut(), &scene.draws);
+}
+
+/// Paint the container once. Surfaces only receive its inner rectangle.
+pub fn container(
+    frame: &mut Frame,
+    area: Rect,
+    panel: &crate::panels::Panel,
+    active: bool,
+    d: &Decoration,
+) -> Rect {
+    frame.render_widget(Clear, area);
+    let mark = if active { "▸" } else { "·" };
+    let title = match panel.surface {
+        crate::panels::Surface::Navigation => format!(" {mark} {} ", panel.name),
+        crate::panels::Surface::Visits => format!(
+            " {mark} {} · Visiting stack · {}/{} reorder · {} enter ",
+            panel.name,
+            d.hint("raise"),
+            d.hint("lower"),
+            d.hint("enter")
+        ),
+    };
+    let style = if active {
+        Style::new().fg(d.theme.accent).bold()
+    } else {
+        Style::new().fg(d.theme.muted)
+    };
+    let block = if panel.border {
+        Block::bordered()
+            .border_type(if active {
+                BorderType::Thick
+            } else {
+                BorderType::Plain
+            })
+            .border_style(style)
+    } else {
+        Block::default()
+    };
+    let block = block.title(Span::styled(title, style));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
 }
 
 /// Creation help is an overlay. It never writes help text to a shared terminal.
@@ -122,6 +166,7 @@ fn navigation(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, decoration: 
         decoration,
         Rect::new(a.x, a.y, a.width, a.height.div_ceil(2)),
         &Default::default(),
+        true,
     );
 }
 pub fn navigation_in(
@@ -131,13 +176,17 @@ pub fn navigation_in(
     decoration: &Decoration,
     top: Rect,
     shelf: &crate::editing::Shelf,
+    active: bool,
 ) {
+    if top.is_empty() {
+        return;
+    }
     let Some(navigation) = &nui.navigation else {
         return;
     };
     frame.render_widget(Clear, top);
     if let Some(search) = &navigation.search {
-        search_panel(frame, nui, runtime, search, top, decoration);
+        search_panel(frame, nui, runtime, search, top, decoration, active);
         return;
     }
     let [bar, sections, status] = Layout::vertical([
@@ -166,10 +215,16 @@ pub fn navigation_in(
         None => (hints(decoration, nui.representation), theme.muted),
     };
     if !status.is_empty() {
-        buffer.set_stringn(status.x + 1, status.y, text, status.width as usize, color);
+        buffer.set_stringn(
+            status.x + 1,
+            status.y,
+            text,
+            status.width.saturating_sub(1) as usize,
+            color,
+        );
     }
     let column = columns[navigation.focus as usize];
-    match &navigation.operation {
+    let cursor = match &navigation.operation {
         Some(Operation::Rename { input }) => prompt(
             frame,
             navigation,
@@ -189,10 +244,16 @@ pub fn navigation_in(
                 column,
                 top,
                 &decoration.theme,
-            );
+            )
         }
-        Some(operation) => confirm(frame, nui, navigation, operation, top, &decoration.theme),
-        None => {}
+        Some(operation) => {
+            confirm(frame, nui, navigation, operation, top, &decoration.theme);
+            None
+        }
+        None => None,
+    };
+    if active && let Some(cursor) = cursor {
+        frame.set_cursor_position(cursor);
     }
 }
 
@@ -205,6 +266,7 @@ fn search_panel(
     search: &Search,
     area: Rect,
     decoration: &Decoration,
+    active: bool,
 ) {
     let theme = &decoration.theme;
     let [bar, body, status] = Layout::vertical([
@@ -311,7 +373,7 @@ fn search_panel(
                 )
             );
             buffer.set_stringn(input.x, input.y, &text, input.width as usize, theme.accent);
-            if search.editing {
+            if active && search.editing {
                 frame.set_cursor_position((
                     input.x + (Line::raw(text).width() as u16).min(input.width - 1),
                     input.y,
@@ -321,18 +383,11 @@ fn search_panel(
     }
 }
 
-/// The top border: a tab for each representation of the state, the shown
-/// one marked.
+/// A tab for each representation, independent of the container's border.
 fn tabs(buffer: &mut Buffer, area: Rect, shown: StateRepresentation, theme: &Theme) {
     if area.is_empty() {
         return;
     }
-    buffer.set_string(
-        area.x,
-        area.y,
-        "─".repeat(area.width as usize),
-        Style::new().fg(theme.muted),
-    );
     let mut x = area.x + 1;
     for representation in StateRepresentation::ALL {
         let style = if representation == shown {
@@ -512,24 +567,7 @@ fn screen(
 }
 
 /// A second surface over the same base scene; moving its rows never edits a window.
-pub fn visits(
-    frame: &mut Frame,
-    area: Rect,
-    nui: &Nui,
-    visits: &crate::panels::Visits,
-    decoration: &Decoration,
-) {
-    frame.render_widget(Clear, area);
-    let block = Block::bordered()
-        .title(format!(
-            " Visiting stack · {}/{} reorder · {} enter ",
-            decoration.hint("raise"),
-            decoration.hint("lower"),
-            decoration.hint("enter")
-        ))
-        .border_style(decoration.theme.accent);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+pub fn visits(frame: &mut Frame, inner: Rect, nui: &Nui, visits: &crate::panels::Visits) {
     let first = visits
         .selected
         .saturating_sub(inner.height.saturating_sub(1) as usize);
@@ -822,16 +860,15 @@ fn prompt(
     column: Rect,
     top: Rect,
     theme: &Theme,
-) {
-    let screen = frame.area();
+) -> Option<Position> {
+    if top.height < 3 || top.width < 3 {
+        return None;
+    }
     let hovered = navigation.cursor.get(navigation.focus);
     let row = column.y + 1 + (hovered - scroll(hovered, column.height.saturating_sub(1))) as u16;
-    let width = column.width.max(32).min(screen.width);
-    let y = (row + 1).min(top.bottom().saturating_sub(3));
-    let popup = Rect::new(column.x.min(screen.width - width), y, width, 3).intersection(screen);
-    if popup.height < 3 {
-        return;
-    }
+    let width = column.width.max(32).min(top.width);
+    let y = (row + 1).min(top.bottom() - 3);
+    let popup = Rect::new(column.x.min(top.right() - width), y, width, 3);
     // the end of a long input stays in sight
     let room = width.saturating_sub(3) as usize;
     let shown: String = input
@@ -847,7 +884,7 @@ fn prompt(
         Paragraph::new(shown).block(popup_block(title, theme)),
         popup,
     );
-    frame.set_cursor_position(cursor);
+    Some(cursor)
 }
 
 /// The question of a removal or a stop, centered.

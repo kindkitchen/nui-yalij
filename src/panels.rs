@@ -16,7 +16,8 @@ pub enum Surface {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panel {
-    name: String,
+    pub name: String,
+    pub border: bool,
     bottom: bool,
     percent: u16,
     pub surface: Surface,
@@ -29,12 +30,14 @@ impl Default for Panels {
             Panel {
                 name: "top".into(),
                 bottom: false,
+                border: true,
                 percent: 50,
                 surface: Surface::Navigation,
             },
             Panel {
                 name: "bottom".into(),
                 bottom: true,
+                border: false,
                 percent: 35,
                 surface: Surface::Visits,
             },
@@ -51,6 +54,7 @@ impl Panels {
                         .arg(p.name.as_str())
                         .prop("edge", if p.bottom { "bottom" } else { "top" })
                         .prop("height", i128::from(p.percent))
+                        .prop("border", p.border)
                         .prop(
                             "shows",
                             match p.surface {
@@ -68,7 +72,13 @@ impl Panels {
         let mut panels = Vec::new();
         let mut names = HashSet::new();
         for p in children(n) {
-            check(p, "container", &["edge", "height", "shows"], &[], 1)?;
+            check(
+                p,
+                "container",
+                &["edge", "height", "shows", "border"],
+                &[],
+                1,
+            )?;
             let name = arg(p)?;
             if !names.insert(name) {
                 return Err(format!("duplicate container {name}"));
@@ -89,8 +99,14 @@ impl Panels {
                 Some("visits") => Surface::Visits,
                 _ => return Err("container shows navigation or visits".into()),
             };
+            let border = p
+                .get("border")
+                .map(|v| v.as_bool().ok_or("container border must be boolean"))
+                .transpose()?
+                .unwrap_or(!bottom);
             panels.push(Panel {
                 name: name.into(),
+                border,
                 bottom,
                 percent,
                 surface,
@@ -98,32 +114,93 @@ impl Panels {
         }
         Ok(Self(panels))
     }
-    pub fn areas(&self, area: Rect, navigation: bool, visits: bool) -> Vec<(Surface, Rect)> {
-        let (mut top, mut bottom) = (area.y, area.bottom());
-        let mut visible = Vec::new();
-        for p in &self.0 {
-            if !match p.surface {
+    pub fn named(&self, name: &str) -> Option<&Panel> {
+        self.0.iter().find(|p| p.name == name)
+    }
+    pub fn first(&self, surface: Surface) -> Option<&Panel> {
+        self.0.iter().find(|p| p.surface == surface)
+    }
+    pub fn areas(&self, area: Rect, open: &Open) -> Vec<(&Panel, Rect)> {
+        open.0
+            .iter()
+            .filter_map(|name| {
+                let p = self.named(name)?;
+                let height = ((u32::from(area.height) * u32::from(p.percent) / 100) as u16)
+                    .max(1)
+                    .min(area.height);
+                let y = if p.bottom {
+                    area.bottom() - height
+                } else {
+                    area.y
+                };
+                Some((p, Rect::new(area.x, y, area.width, height)))
+            })
+            .collect()
+    }
+}
+
+/// Per viewer, back to front. A container stays anchored even when others overlap.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Open(Vec<String>);
+
+impl Open {
+    pub fn front(&self) -> Option<&str> {
+        self.0.last().map(String::as_str)
+    }
+    pub fn shows(&self, panels: &Panels, surface: Surface) -> bool {
+        self.0
+            .iter()
+            .any(|name| panels.named(name).is_some_and(|p| p.surface == surface))
+    }
+    pub fn toggle(&mut self, name: &str) {
+        let closing = self.front() == Some(name);
+        self.0.retain(|n| n != name);
+        if !closing {
+            self.0.push(name.into());
+        }
+    }
+    /// Content can also open/close via a file edit, a plugin, or a terminal exit.
+    /// Old catalogs have just the content state. Mount it in its first container.
+    pub fn settle(&mut self, panels: &Panels, navigation: bool, visits: bool) {
+        self.0.retain(|name| {
+            panels.named(name).is_some_and(|p| match p.surface {
                 Surface::Navigation => navigation,
                 Surface::Visits => visits,
-            } {
-                continue;
-            }
-            let height = ((u32::from(area.height) * u32::from(p.percent) / 100) as u16)
-                .max(1)
-                .min(bottom - top);
-            let y = if p.bottom {
-                bottom -= height;
-                bottom
-            } else {
-                let y = top;
-                top += height;
-                y
-            };
-            if height > 0 {
-                visible.push((p.surface, Rect::new(area.x, y, area.width, height)));
+            })
+        });
+        for (shown, surface) in [(navigation, Surface::Navigation), (visits, Surface::Visits)] {
+            if shown
+                && !self.shows(panels, surface)
+                && let Some(p) = panels.first(surface)
+            {
+                self.0.push(p.name.clone());
             }
         }
-        visible
+    }
+    pub fn encode(&self) -> Option<KdlNode> {
+        (!self.0.is_empty()).then(|| {
+            self.0
+                .iter()
+                .fold(node("overlays"), |n, name| n.arg(name.as_str()))
+                .0
+        })
+    }
+    pub fn decode(n: &KdlNode) -> Result<Self, String> {
+        check(n, "overlays", &[], &[], n.entries().len())?;
+        let mut order = Vec::new();
+        for entry in n.entries() {
+            let name = entry
+                .value()
+                .as_string()
+                .filter(|s| !s.is_empty())
+                .ok_or("overlays needs container names")?
+                .to_owned();
+            if order.contains(&name) {
+                return Err(format!("duplicate overlay {name}"));
+            }
+            order.push(name);
+        }
+        Ok(Self(order))
     }
 }
 

@@ -20,6 +20,7 @@ use crate::{
     keys,
     layout::{self, Container},
     nav,
+    panels::Surface,
     plugin::{ClientContext, Plugins},
     runtime::{Effect, Mark, Palette, Screen, Screens, lock},
     session::SessionServer,
@@ -233,7 +234,11 @@ impl App {
         nui
     }
 
-    fn decoration(&self, client: u64) -> Result<(u64, Decoration), String> {
+    fn decoration(
+        &self,
+        client: u64,
+        surface: Option<Surface>,
+    ) -> Result<(u64, Decoration), String> {
         let client = self
             .catalog
             .client(client)
@@ -241,6 +246,7 @@ impl App {
         let session = client
             .navigation
             .as_ref()
+            .filter(|_| surface == Some(Surface::Navigation))
             .and_then(|nav| self.catalog.sessions.get(nav.cursor.session))
             .copied()
             .unwrap_or(client.session);
@@ -660,7 +666,7 @@ impl App {
                     "vimcp" => {
                         for client in clients {
                             let p = ratatui::layout::Position::new(0, 0);
-                            self.begin_visual(*client, p, event == "vimcp-block");
+                            self.begin_visual(*client, p);
                         }
                     }
                     "welcome" => {
@@ -743,6 +749,7 @@ impl App {
                 c.navigation = nui.navigation;
             }
         }
+        self.catalog.settle_panels();
         self.views.retain(|(client, session), _| {
             self.catalog.client(*client).is_some() && self.owners.contains_key(session)
         });
@@ -866,6 +873,7 @@ impl App {
                     visual: None,
                     shelf: Default::default(),
                     visits: Default::default(),
+                    overlays: Default::default(),
                     message: None,
                 });
                 self.peers.get_mut(&id).unwrap().render = Some(render);
@@ -953,19 +961,18 @@ impl App {
                 let client = self
                     .typist(from_session, terminal)
                     .ok_or("no connected instance typed into this terminal")?;
-                let (_, decoration) = self.decoration(client)?;
+                let (_, decoration) =
+                    self.decoration(client, self.catalog.front(client).map(|p| p.surface))?;
                 if !decoration.calls("panel", &name) {
                     return Err(format!(
                         "{name} is not a command of this instance; see commands in decoration"
                     ));
                 }
                 let mut next = self.projection(Some(client));
-                if next.navigation.is_some() {
-                    nav::close(&mut next);
-                } else {
-                    nav::open(&mut next);
+                if let Some(panel) = self.catalog.panels.first(Surface::Navigation).cloned() {
+                    self.catalog.toggle_panel(client, &panel, &mut next);
+                    self.commit(client, next)?;
                 }
-                self.commit(client, next)?;
                 self.reply(id, Response::Result(Ok(String::new())));
             }
             Request::List => self.reply(id, Response::Result(Ok(self.list()))),
@@ -1044,7 +1051,7 @@ impl App {
         }
     }
 
-    fn begin_visual(&mut self, id: u64, point: ratatui::layout::Position, block: bool) {
+    fn begin_visual(&mut self, id: u64, point: ratatui::layout::Position) {
         let Some(render) = self.peers.get(&id).and_then(|p| p.render.as_ref()) else {
             return;
         };
@@ -1052,7 +1059,7 @@ impl App {
         outer.escapes.reset();
         outer.glass = Some(render.cells().clone());
         if let Some(c) = self.catalog.client_mut(id) {
-            c.visual = Some(crate::visual::Visual::new(point, block));
+            c.visual = Some(crate::visual::Visual::new(point));
         }
         self.dirty = true;
     }
@@ -1125,7 +1132,7 @@ impl App {
                 };
                 if start != p || matches!(m.kind, Drag(_)) {
                     if self.catalog.client(id).is_some_and(|c| c.visual.is_none()) {
-                        self.begin_visual(id, start, false);
+                        self.begin_visual(id, start);
                     }
                     if let Some(v) = self.catalog.client_mut(id).and_then(|c| c.visual.as_mut()) {
                         v.anchor = Some(start);
@@ -1149,37 +1156,29 @@ impl App {
     }
 
     fn key(&mut self, client: u64, key: KeyEvent) -> Result<(), String> {
-        let (session, decoration) = self.decoration(client)?;
+        let surface = self.catalog.front(client).map(|p| p.surface);
+        let (session, decoration) = self.decoration(client, surface)?;
         let mut next = self.projection(Some(client));
-        if self
+        if let Some(v) = self
             .catalog
-            .client(client)
-            .is_some_and(|c| c.visual.is_some())
+            .client_mut(client)
+            .and_then(|c| c.visual.as_mut())
         {
             if key.kind == KeyEventKind::Release {
                 return Ok(());
             }
             let k = keys::notation(&key).unwrap_or_default();
             if decoration.binds("back", &k) {
-                self.end_visual(client);
+                if key.kind == KeyEventKind::Press && !v.cancel() {
+                    self.end_visual(client);
+                }
             } else if decoration.binds("copy-text", &k) {
                 self.copy_visual(client);
-            } else if let Some(area) = self
-                .outer
-                .get(&client)
-                .and_then(|o| o.glass.as_ref())
-                .map(|b| b.area)
-            {
-                let v = self
-                    .catalog
-                    .client_mut(client)
-                    .unwrap()
-                    .visual
-                    .as_mut()
-                    .unwrap();
-                if decoration.binds("select", &k) {
-                    v.toggle();
-                }
+            } else if decoration.binds("select-text", &k) {
+                v.select(false);
+            } else if decoration.binds("select-block", &k) {
+                v.select(true);
+            } else if let Some(glass) = self.outer.get(&client).and_then(|o| o.glass.as_ref()) {
                 for (action, x, y) in [
                     ("left", -1, 0),
                     ("right", 1, 0),
@@ -1187,7 +1186,7 @@ impl App {
                     ("next", 0, 1),
                 ] {
                     if decoration.binds(action, &k) {
-                        v.step(x, y, area);
+                        v.step(x, y, glass.area);
                         break;
                     }
                 }
@@ -1221,17 +1220,46 @@ impl App {
         if key.kind != KeyEventKind::Release
             && let Some(k) = keys::notation(&key)
         {
-            let c = self.catalog.client_mut(client).unwrap();
-            if decoration.binds("visits", &k) {
-                c.visits.open = !c.visits.open;
-                c.visits.selected = 0;
-                self.outer.entry(client).or_default().escapes.reset();
-                self.dirty = true;
+            let panels = &self.catalog.panels;
+            let toggle = if let Some(name) = decoration.container_key(&k) {
+                panels.named(name)
+            } else if decoration.binds("panel", &k) {
+                panels.first(Surface::Navigation)
+            } else if decoration.binds("visits", &k) {
+                panels.first(Surface::Visits)
+            } else {
+                None
+            };
+            if let Some(panel) = toggle.cloned() {
+                if key.kind == KeyEventKind::Press {
+                    self.outer.entry(client).or_default().escapes.reset();
+                    self.catalog.toggle_panel(client, &panel, &mut next);
+                    return self.commit(client, next);
+                }
                 return Ok(());
             }
-            if c.visits.open {
-                if decoration.binds("back", &k) {
-                    c.visits.open = false;
+            if surface == Some(Surface::Visits) {
+                let c = self.catalog.client_mut(client).unwrap();
+                if decoration.binds("back", &k) || decoration.binds("enter", &k) {
+                    let at = if decoration.binds("enter", &k) {
+                        c.visits
+                            .list
+                            .get(c.visits.selected)
+                            .and_then(|p| p.resolve(&next, Level::Pane))
+                    } else {
+                        None
+                    };
+                    if let Some(at) = at {
+                        let nav = next.navigation.take();
+                        next.enter(at);
+                        next.navigation = nav;
+                    }
+                    let panel = self.catalog.front(client).unwrap().clone();
+                    self.catalog.toggle_panel(client, &panel, &mut next);
+                    self.commit(client, next)?;
+                    if at.is_some() {
+                        self.visit_active(client);
+                    }
                 } else if decoration.binds("next", &k) {
                     c.visits.step(1, false);
                 } else if decoration.binds("previous", &k) {
@@ -1240,17 +1268,6 @@ impl App {
                     c.visits.step(-1, true);
                 } else if decoration.binds("lower", &k) {
                     c.visits.step(1, true);
-                } else if decoration.binds("enter", &k)
-                    && let Some(at) = c
-                        .visits
-                        .list
-                        .get(c.visits.selected)
-                        .and_then(|p| p.resolve(&next, Level::Pane))
-                {
-                    c.visits.open = false;
-                    next.enter(at);
-                    self.commit(client, next)?;
-                    self.visit_active(client);
                 }
                 self.dirty = true;
                 return Ok(());
@@ -1275,14 +1292,6 @@ impl App {
         let Some(notation) = keys::notation(&key) else {
             return Ok(());
         };
-        if decoration.binds("panel", &notation) {
-            if next.navigation.is_some() {
-                nav::close(&mut next);
-            } else {
-                nav::open(&mut next);
-            }
-            return self.commit(client, next);
-        }
         // plugin keys of navigation act on the native representation
         if next.navigation.as_ref().is_none_or(|nav| {
             nav.operation.is_none()
@@ -1371,6 +1380,11 @@ impl App {
                 }
                 let entered = key.code == ratatui::crossterm::event::KeyCode::Enter
                     && next.navigation.is_none();
+                if next.navigation.is_none()
+                    && let Some(panel) = self.catalog.front(client).cloned()
+                {
+                    self.catalog.toggle_panel(client, &panel, &mut next);
+                }
                 self.commit(client, next)?;
                 if entered {
                     self.visit_active(client);
@@ -1399,7 +1413,11 @@ impl App {
         if self
             .catalog
             .client(client)
-            .is_some_and(|c| c.visits.open || c.visual.is_some())
+            .is_some_and(|c| c.visual.is_some())
+            || self
+                .catalog
+                .front(client)
+                .is_some_and(|p| p.surface == Surface::Visits)
         {
             return Ok(());
         }
@@ -1580,11 +1598,11 @@ impl App {
             if self
                 .catalog
                 .client(id)
-                .is_none_or(|client| client.navigation.is_some())
+                .is_none_or(|client| client.overlays.front().is_some() || client.visual.is_some())
             {
                 continue;
             }
-            let Ok((_, decoration)) = self.decoration(id) else {
+            let Ok((_, decoration)) = self.decoration(id, None) else {
                 continue;
             };
             if self
@@ -1649,7 +1667,7 @@ impl App {
                 continue;
             };
             let nui = self.projection(Some(client));
-            let Ok((_, decoration)) = self.decoration(client) else {
+            let Ok((_, decoration)) = self.decoration(client, Some(Surface::Navigation)) else {
                 continue;
             };
             let (switched, more) = match self.watch(client, &nui, &mut render) {
@@ -1732,10 +1750,7 @@ impl App {
                     });
                     outer.mouse_reports = reports;
                 }
-                let panels =
-                    self.catalog
-                        .panels
-                        .areas(area, nui.navigation.is_some(), c.visits.open);
+                let panels = self.catalog.panels.areas(area, &c.overlays);
                 render.draw(|frame| {
                     ui::view(frame, &nui, &screens, &scene, panels.is_empty());
                     for shown in &scene.panes {
@@ -1745,19 +1760,25 @@ impl App {
                             ui::welcome(frame, shown.area, name, event, &base);
                         }
                     }
-                    for (surface, area) in panels {
-                        match surface {
-                            crate::panels::Surface::Navigation => ui::navigation_in(
+                    for (panel, area) in panels {
+                        let active = c.overlays.front() == Some(panel.name.as_str());
+                        let d = if panel.surface == Surface::Navigation {
+                            &decoration
+                        } else {
+                            &base
+                        };
+                        let area = ui::container(frame, area, panel, active, d);
+                        match panel.surface {
+                            Surface::Navigation => ui::navigation_in(
                                 frame,
                                 &nui,
                                 &screens,
                                 &decoration,
                                 area,
                                 &c.shelf,
+                                active,
                             ),
-                            crate::panels::Surface::Visits => {
-                                ui::visits(frame, area, &nui, &c.visits, &base)
-                            }
+                            Surface::Visits => ui::visits(frame, area, &nui, &c.visits),
                         }
                     }
                     if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {

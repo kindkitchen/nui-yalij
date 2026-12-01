@@ -177,7 +177,7 @@ Default keys (overridable by decoration):
 
 | Where      | Key         | Action |
 |------------|-------------|--------|
-| view       | ctrl-t      | Open/close navigation (`t` in a pane does too) |
+| view / panels | ctrl-t   | Open, focus, or close navigation (`t` in a pane does too) |
 | view       | esc twice / held | Open navigation (300 ms double press / 600 ms hold) |
 | view       | enter       | Restart the focused stopped/exited terminal |
 | navigation | [ / ]       | Show the previous/next representation |
@@ -188,13 +188,14 @@ Default keys (overridable by decoration):
 | navigation | r/x/s       | Rename/remove/stop hovered item |
 | navigation | enter       | Approve operation; enter pane or next section |
 | navigation | esc         | Cancel operation or return to original attachment |
-| native | Home / End | Jump to the hovered workspace / its last active pane |
+| native | StartLine / EndLine | Jump to the parent workspace / its active pane. Home/End, Ctrl+A/E and Command+Left/Right work by default. |
 | native | Space, d, y | Select panes or windows; cut or copy the selection (or hovered item) |
 | native | p / P | Paste after / before a sibling, or at the end / start of its parent |
 | anywhere | Command+j | Toggle this instance's visiting stack; j/k browse, J/K reorder, Enter visits |
-| anywhere | Ctrl+Alt+v / Ctrl+Alt+Shift+v | Vimcp: navigate / start a rectangular selection |
-| Vimcp | h/j/k/l, arrows, Space | Move; start or forget selection |
-| Vimcp | Ctrl+c / Command+c, Escape | Copy selected text; leave Vimcp |
+| anywhere | Ctrl+Alt+v | Enter Vimcp with no selection (the old shifted shortcut also enters without selecting) |
+| Vimcp | h/j/k/l, arrows | Move across the frozen view |
+| Vimcp | v or Command+d / Shift+v or Command+v | Select linear text / select a rectangle |
+| Vimcp | Ctrl+c or Command+c / Escape | Copy / clear selection, or leave if there is none |
 | navigation | q           | Disconnect **this instance only** |
 | navigation | Q           | Stop **all session servers and clients in this catalog** |
 
@@ -353,8 +354,8 @@ activities {
     on notice { run Notification }
 }
 containers {
-    container top edge=top height=50 shows=navigation
-    container bottom edge=bottom height=35 shows=visits
+    container top edge=top height=50 border=#true shows=navigation
+    container bottom edge=bottom height=35 border=#false shows=visits
 }
 ```
 
@@ -372,8 +373,16 @@ containers {
   Do not open an untrusted catalog.
 - **Placement is separate from content.** Give each container a unique name, a
   `top` or `bottom` edge, a percentage height (1–100), and a surface to show.
-  Add more containers or swap their surfaces. Visible containers take space
-  inward from their edges in declaration order. The base terminal never shrinks.
+  Set `border=#true` or `border=#false`. With no setting, top-edge containers
+  have a border and bottom-edge ones do not. Each stays at its own coordinates,
+  even when they overlap. The base terminal never shrinks.
+- **Only the front container takes input.** Its title starts with `▸`; its
+  border, if enabled, is thick and uses the accent color. A shortcut opens a
+  closed container, raises an open one, or closes it if it is already in front.
+  Closing reveals the previous one with its cursor or prompt intact.
+  `panel` and `visits` target the first container for each surface. To bind a
+  specific container, use e.g. `keys { "container:extra" f2 }` in decoration.
+  Client presence records open names back-to-front, e.g. `overlays bottom top`.
 - **Visits belong to the instance.** Entering or typing in a pane puts it first.
   Hovering does not. Reordering the stack never moves panes in the tree. Client
   presence stores visits, the cut/copy shelf, and the Vimcp cursor and anchor.
@@ -382,11 +391,14 @@ containers {
 
 ### Vimcp and notifications
 
-Vimcp freezes the displayed cells, including navigation. The normal shortcut
-starts with no selection. The shifted shortcut starts a rectangle. Space starts
-a selection or drops the old one. Copy writes to **that viewer's** terminal
-clipboard (OSC 52); the outer terminal must allow it. Escape returns to the
-unchanged view. Resizing drops the snapshot. Command shortcuts require a terminal
+Vimcp freezes the displayed cells, including panels. Entry never starts a
+selection. Inside Vimcp, `v` or Command+D selects linear text across rows;
+Shift+V or Command+V selects a rectangle. These are commands, not toggles.
+Changing shape keeps the original anchor. Escape clears a selection and keeps
+the cursor; another Escape returns to the unchanged view. Space still marks
+panes in native navigation; it does nothing in Vimcp. Copy writes to **that
+viewer’s** terminal clipboard (OSC 52); the outer terminal must allow it.
+Resizing drops the snapshot. Command shortcuts require a terminal
 that forwards the Command modifier; rebind them in `keys` if yours reserves them.
 
 Dragging across cells copies on mouse release in Vimcp and panels. Set
@@ -464,6 +476,18 @@ plugin "~/path/to/plugins/example.lua"
 `icons` tell a folder from a terminal: `nerd`, the symbols of a Nerd Font, by
 default, or `plain` (`▸`, `$`) where the font has none. No terminal tells
 which, so a profile, decorating the instance in that terminal, can say it.
+
+Older explicit key lists still override new defaults. To enable the common
+StartLine/EndLine terminal reports in such a list, update these two actions:
+
+```kdl
+keys {
+    workspace StartLine ctrl-a cmd-left
+    pane EndLine ctrl-e cmd-right
+}
+```
+
+These jumps act only in native navigation, not in a shell or a text prompt.
 
 Later layers replace individual key and command actions, gesture properties,
 theme fields, native column weights, mouse setting and icons; an action with no arguments disables it. Keys may hold `ctrl-`,

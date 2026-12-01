@@ -13,5 +13,8 @@ def main [] {
         error make --unspanned {msg: "refusing to package a dotenv file"}
     }
     # Version preparation changes only the two version files before this check.
-    checked cargo publish --dry-run --locked --allow-dirty
+    # Cargo verifies the unpacked crate. Do not let its binary/fingerprint replace
+    # the checkout's binary: the next terminal tests must run the checkout.
+    let verify = ($env.CARGO_TARGET_DIR? | default 'target' | path join 'source-check' | path expand)
+    with-env {CARGO_TARGET_DIR: $verify} { checked cargo publish --dry-run --locked --allow-dirty }
 }
