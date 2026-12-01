@@ -46,6 +46,7 @@ fn parse(notation: &str) -> Option<(KeyCode, KeyModifiers)> {
             ("ctrl-", KeyModifiers::CONTROL),
             ("alt-", KeyModifiers::ALT),
             ("super-", KeyModifiers::SUPER),
+            ("cmd-", KeyModifiers::SUPER),
             ("shift-", KeyModifiers::SHIFT),
         ]
         .into_iter()
@@ -100,7 +101,8 @@ fn format(code: KeyCode, modifiers: KeyModifiers) -> Option<String> {
     };
     // so does backtab, which is shift with tab
     if modifiers.contains(KeyModifiers::SHIFT)
-        && !matches!(code, KeyCode::Char(_) | KeyCode::BackTab)
+        && (!matches!(code, KeyCode::Char(_) | KeyCode::BackTab)
+            || (ctrl && modifiers.contains(KeyModifiers::ALT)))
     {
         prefix += "shift-";
     }

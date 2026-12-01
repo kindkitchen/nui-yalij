@@ -4,11 +4,14 @@
 #[cfg(not(unix))]
 compile_error!("nui-yalij currently requires Unix (macOS or Linux)");
 
+mod activity;
+mod agent;
 mod app;
 mod cli;
 mod client;
 mod config;
 mod decoration;
+mod editing;
 mod folders;
 mod gestures;
 mod global;
@@ -19,6 +22,8 @@ mod keys;
 mod layout;
 mod lifecycle;
 mod nav;
+mod notification;
+mod panels;
 mod plugin;
 mod runtime;
 mod search;
@@ -27,6 +32,7 @@ mod session;
 mod state;
 mod store;
 mod ui;
+mod visual;
 
 use std::{env, process::ExitCode};
 

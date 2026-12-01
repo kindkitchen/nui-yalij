@@ -1,4 +1,4 @@
-//! The thin global state: session identities and connected-client presence.
+//! Catalog state: session identities, activities, container placements and live presence.
 //! Session contents live in independent files, each held by its session server.
 
 use std::{
@@ -18,6 +18,8 @@ use crate::{
 pub struct Catalog {
     pub sessions: Vec<u64>,
     pub clients: Vec<Client>,
+    pub activities: crate::activity::Activities,
+    pub panels: crate::panels::Panels,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +27,9 @@ pub struct Client {
     pub id: u64,
     pub session: u64,
     pub profile: Option<String>,
+    pub visits: crate::panels::Visits,
+    pub shelf: crate::editing::Shelf,
+    pub visual: Option<crate::visual::Visual>,
     pub navigation: Option<Navigation>,
     /// The representation navigation shows, kept while it is closed.
     pub representation: StateRepresentation,
@@ -48,7 +53,10 @@ impl Catalog {
     }
 
     pub fn encode(&self) -> String {
-        let mut root = node("catalog").prop("version", 1);
+        let mut root = node("catalog")
+            .prop("version", 1)
+            .child(self.activities.encode())
+            .child(self.panels.encode());
         for id in &self.sessions {
             root = root.child(node("session").arg(*id as i128).0);
         }
@@ -73,6 +81,15 @@ impl Catalog {
                     - 1;
                 child = child.child(kdl::navigation(&nav));
             }
+            if let Some(v) = &client.visual {
+                child = child.child(v.encode());
+            }
+            if let Some(n) = client.shelf.encode() {
+                child = child.child(n);
+            }
+            if client.visits != Default::default() {
+                child = child.child(client.visits.encode());
+            }
             if let Some(message) = &client.message {
                 child = child.child(node("message").arg(message.as_str()).0);
             }
@@ -91,15 +108,29 @@ impl Catalog {
         let [root] = doc.nodes() else {
             return Err("expected one catalog node".into());
         };
-        check(root, "catalog", &["version"], &["session", "client"], 0)?;
+        check(
+            root,
+            "catalog",
+            &["version"],
+            &["session", "client", "activities", "containers"],
+            0,
+        )?;
         if root.get("version").and_then(KdlValue::as_integer) != Some(1) {
             return Err("unsupported catalog version (expected 1)".into());
         }
         let mut catalog = Catalog::default();
+        let mut blocks = HashSet::new();
         let mut ids = HashSet::new();
         let mut clients = HashSet::new();
         for child in children(root) {
             match child.name().value() {
+                "activities" if blocks.insert("activities") => {
+                    catalog.activities = crate::activity::Activities::decode(child)?
+                }
+                "containers" if blocks.insert("containers") => {
+                    catalog.panels = crate::panels::Panels::decode(child)?
+                }
+                "activities" | "containers" => return Err("duplicate catalog block".into()),
                 "session" => {
                     check(child, "session", &[], &[], 1)?;
                     let id = positive(child.get(0), "session id")?;
@@ -113,7 +144,7 @@ impl Catalog {
                         child,
                         "client",
                         &["session", "profile", "representation"],
-                        &["navigation", "message"],
+                        &["navigation", "message", "visits", "shelf", "vimcp"],
                         1,
                     )?;
                     let id = positive(child.get(0), "client id")?;
@@ -129,10 +160,38 @@ impl Catalog {
                                 format!("client {id}: unknown representation {name}")
                             })?,
                         };
+                    let mut visual = None;
+                    for n in children(child)
+                        .iter()
+                        .filter(|n| n.name().value() == "vimcp")
+                    {
+                        if visual.replace(crate::visual::Visual::decode(n)?).is_some() {
+                            return Err("duplicate vimcp".into());
+                        }
+                    }
+                    let mut shelf = None;
+                    for n in children(child)
+                        .iter()
+                        .filter(|n| n.name().value() == "shelf")
+                    {
+                        if shelf.replace(crate::editing::Shelf::decode(n)?).is_some() {
+                            return Err("duplicate shelf".into());
+                        }
+                    }
+                    let mut visits = None;
+                    for n in children(child)
+                        .iter()
+                        .filter(|n| n.name().value() == "visits")
+                    {
+                        if visits.replace(crate::panels::Visits::decode(n)?).is_some() {
+                            return Err("duplicate visits".into());
+                        }
+                    }
                     let mut projection = Nui::default();
                     if !children(child).is_empty() {
                         let inner = children(child)
                             .iter()
+                            .filter(|n| matches!(n.name().value(), "navigation" | "message"))
                             .map(ToString::to_string)
                             .collect::<Vec<_>>()
                             .join("\n");
@@ -142,6 +201,9 @@ impl Catalog {
                         id,
                         session,
                         profile,
+                        visual,
+                        shelf: shelf.unwrap_or_default(),
+                        visits: visits.unwrap_or_default(),
                         navigation: projection.navigation,
                         representation,
                         message: projection.message,
@@ -245,11 +307,16 @@ mod tests {
     #[test]
     fn catalog_is_thin_and_navigation_uses_stable_ids() {
         let catalog = Catalog {
+            panels: Default::default(),
+            activities: Default::default(),
             sessions: vec![8, 3],
             clients: vec![Client {
                 id: 5,
                 session: 8,
                 profile: Some("work".into()),
+                visual: None,
+                shelf: Default::default(),
+                visits: Default::default(),
                 message: Some("hello".into()),
                 navigation: Some(Navigation {
                     focus: Level::Pane,

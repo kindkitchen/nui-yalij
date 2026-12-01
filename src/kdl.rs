@@ -58,7 +58,11 @@ fn session(session: &Session) -> KdlNode {
     let mut node = container(
         node("session")
             .arg(session.name.as_str())
-            .prop("id", session.id as i128),
+            .prop("id", session.id as i128)
+            .option(
+                "sequence",
+                (session.sequence != 0).then_some(session.sequence as i128),
+            ),
         &session.layout,
         session.active,
     );
@@ -73,11 +77,13 @@ fn session(session: &Session) -> KdlNode {
         );
         for window in &workspace.windows {
             let mut grandchild =
-                container(named("window", &window.name), &window.layout, window.active);
+                container(named("window", &window.name), &window.layout, window.active)
+                    .option("uid", (window.uid != 0).then_some(window.uid as i128));
             for pane in &window.panes {
                 grandchild = grandchild.child(
                     named("pane", &pane.name)
                         .prop("terminal", pane.terminal as i128)
+                        .option("uid", (pane.uid != 0).then_some(pane.uid as i128))
                         .0,
                 );
             }
@@ -100,6 +106,7 @@ fn terminal(terminal: &Terminal) -> KdlNode {
         .option("exit", terminal.exit.map(i128::from))
         .option("pid", terminal.pid.map(i128::from))
         .option("program", terminal.program.as_deref())
+        .option("agent", terminal.agent.as_deref())
         .option("title", terminal.title.as_deref());
     if !terminal.args.is_empty() {
         let args = terminal
@@ -315,9 +322,10 @@ impl<'a> Decoder<'a> {
     }
 
     fn session(&self, node: &KdlNode) -> Result<Session, String> {
-        let entries = self.read(node, &["id", "layout", "active"])?;
+        let entries = self.read(node, &["id", "sequence", "layout", "active"])?;
         let mut session = Session {
             id: entries.number("id")?.unwrap_or(0),
+            sequence: entries.number("sequence")?.unwrap_or(0),
             name: entries.string_arg()?,
             layout: entries.layout()?,
             active: entries.index("active")?.unwrap_or(0),
@@ -350,12 +358,13 @@ impl<'a> Decoder<'a> {
     }
 
     fn window(&self, node: &KdlNode) -> Result<Window, String> {
-        let entries = self.read(node, &["layout", "active"])?;
+        let entries = self.read(node, &["uid", "layout", "active"])?;
         let panes = self
             .children(node, &["pane"])?
             .into_iter()
             .map(|child| self.pane(child));
         Ok(Window {
+            uid: entries.number("uid")?.unwrap_or(0),
             name: entries.optional_string_arg()?,
             layout: entries.layout()?,
             active: entries.index("active")?.unwrap_or(0),
@@ -364,12 +373,13 @@ impl<'a> Decoder<'a> {
     }
 
     fn pane(&self, node: &KdlNode) -> Result<Pane, String> {
-        let entries = self.read(node, &["terminal"])?;
+        let entries = self.read(node, &["terminal", "uid"])?;
         self.children(node, &[])?;
         let terminal = entries
             .number("terminal")?
             .ok_or_else(|| self.error(node, "terminal=<id> is missing"))?;
         Ok(Pane {
+            uid: entries.number("uid")?.unwrap_or(0),
             name: entries.optional_string_arg()?,
             terminal,
         })
@@ -379,7 +389,7 @@ impl<'a> Decoder<'a> {
         let entries = self.read(
             node,
             &[
-                "command", "cwd", "status", "exit", "pid", "program", "title",
+                "command", "cwd", "status", "exit", "pid", "program", "title", "agent",
             ],
         )?;
         let id = match entries.args.as_slice() {
@@ -415,6 +425,7 @@ impl<'a> Decoder<'a> {
             exit: entries.number("exit")?,
             pid: entries.number("pid")?,
             program: entries.string("program")?,
+            agent: entries.string("agent")?,
             title: entries.string("title")?,
         })
     }

@@ -306,6 +306,33 @@ fn sequence(body: &[u8], last: u8) -> Option<Input> {
     };
     let modifiers = number(1, 0).unwrap_or(1);
     match (marker, last) {
+        (Some(b'<'), b'M' | b'm') => {
+            use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+            let flags = number(0, 0)?;
+            let column = u16::try_from(number(1, 0)?.checked_sub(1)?).ok()?;
+            let row = u16::try_from(number(2, 0)?.checked_sub(1)?).ok()?;
+            let kind = if flags & 64 != 0 {
+                if flags & 1 == 0 {
+                    MouseEventKind::ScrollUp
+                } else {
+                    MouseEventKind::ScrollDown
+                }
+            } else if flags & 3 != 0 {
+                return None;
+            } else if last == b'm' {
+                MouseEventKind::Up(MouseButton::Left)
+            } else if flags & 32 != 0 {
+                MouseEventKind::Drag(MouseButton::Left)
+            } else {
+                MouseEventKind::Down(MouseButton::Left)
+            };
+            Some(Input::Event(Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })))
+        }
         (Some(b'?'), b'u') => Some(Input::Keyboard(number(0, 0).unwrap_or(0) as u16)),
         (Some(b'?'), b'c') => Some(Input::Attributes),
         (Some(b'?'), b'n') if number(0, 0) == Some(997) => Some(Input::Scheme(number(1, 0)? as u8)),
@@ -436,7 +463,9 @@ fn keyed(
             {
                 // the character tells shift itself
                 c = upper;
-                modifiers.remove(KeyModifiers::SHIFT);
+                if !shortcut {
+                    modifiers.remove(KeyModifiers::SHIFT);
+                }
             }
             KeyCode::Char(c)
         }

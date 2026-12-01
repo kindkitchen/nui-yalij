@@ -327,7 +327,7 @@ fn navigation_file_edits_stop_reconnect_and_legacy_migration() {
     tui.prompt();
     assert!(home.dir.join("global.kdl.legacy.kdl").exists());
     assert!(!home.read(1).contains("toggle"));
-    tui.send("echo hello-$((6 * 7))\r");
+    tui.send("printf '\\033[21;1Hhello-%s\\n' $((6 * 7))\r");
     tui.text_is("hello-42");
     tui.send("\x14");
     tui.text_is("panes");
@@ -414,15 +414,16 @@ fn fs_arranges_terminals_by_folders_and_points_where_native_does() {
     });
     let top = |tui: &Tui| tui.rows()[..ROWS as usize / 2].join("\n");
     let bottom = |tui: &Tui| tui.rows()[ROWS as usize / 2..].join("\n");
-    // the hovered pane's terminal previewed, over the one navigation is opened from
+    tui.send("printf '\\0337\\033[22;1Hfixed-under-panel\\0338'\r");
+    tui.text_is("fixed-under-panel");
+    let original_bottom = bottom(&tui);
+    assert!(original_bottom.contains("fixed-under-panel"));
+    // The full-size terminal stays at its original coordinates under navigation.
     tui.send("\x14");
     tui.wait("second previewed", |tui| {
-        top(tui).contains(" workspaces") && top(tui).contains("cd ../two")
+        top(tui).contains(" windows") && top(tui).contains("cd ../two")
     });
-    tui.wait("where it was opened", |tui| {
-        bottom(tui).contains(" main › second › second › second ")
-            && bottom(tui).contains("cd ../two")
-    });
+    tui.wait("where it was opened", |tui| bottom(tui) == original_bottom);
     // the fs representation points to the same terminal, in its folder
     tui.send("]");
     tui.wait("fs at second", |tui| {
@@ -440,11 +441,11 @@ fn fs_arranges_terminals_by_folders_and_points_where_native_does() {
     tui.wait("first previewed", |tui| {
         top(tui).contains("mkdir -p one two")
     });
-    assert!(bottom(&tui).contains("cd ../two") && !bottom(&tui).contains("mkdir"));
+    assert_eq!(bottom(&tui), original_bottom);
     // the native one points to it as well, and fs again
     tui.send("[");
     tui.wait("native at first", |tui| {
-        top(tui).contains(" workspaces") && top(tui).contains("mkdir -p one two")
+        top(tui).contains(" windows") && top(tui).contains("mkdir -p one two")
     });
     tui.send("]");
     tui.wait("fs at first", |tui| {
@@ -972,7 +973,7 @@ fn terminal_exits_open_navigation_but_nested_shells_and_commands_do_not() {
         ("kill -KILL $$\r", None),
     ] {
         let pid = home.pid(1, 1).unwrap();
-        tui.send("printf 'retained-output\\n'\r");
+        tui.send("printf '\\033[22;1Hretained-output\\n'\r");
         tui.wait("output before exit", |tui| {
             tui.rows()
                 .iter()
@@ -1322,7 +1323,7 @@ fn slash_search_is_live_then_frozen_across_sessions_without_affecting_other_clie
     tui.prompt();
     let mut watcher = Tui::start(&home, &["attach", "alpha"]);
     watcher.prompt();
-    tui.send("echo original-$((40+2))\r");
+    tui.send("printf '\\033[21;1Horiginal-%s\\n' $((40+2))\r");
     tui.text_is("original-42");
     tui.send("\x14/");
     tui.text_is("1/4 panes");
@@ -1383,6 +1384,180 @@ fn slash_search_is_live_then_frozen_across_sessions_without_affecting_other_clie
     tui.prompt();
     tui.detach("\x14");
     watcher.detach("\x14");
+}
+
+#[test]
+fn prototype_welcome_runs_for_creation_not_attach_and_skips_a_bad_script() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("activities");
+    home.write(
+        &home.config().join("profiles/work.kdl"),
+        "keys { panel ctrl-g }",
+    );
+    let script = home.dir.join("created.sh");
+    home.write(&script, "#!/bin/sh\nprintf '%s %s %s %s\\n' \"$NUI_YALIJ_SESSION\" \"$NUI_YALIJ_PANE\" \"$NUI_YALIJ_TERMINAL\" \"$NUI_YALIJ_CONFIG\" >> \"$NUI_YALIJ_STATE.calls\"\n");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    home.write(&home.global(), "catalog version=1 { activities { activity Greet builtin=welcome; activity Broken script=missing; activity Track script=created.sh; on pane-created { run Broken; run Track; run Greet } } }");
+    let mut tui = Tui::start(&home, &["--profile", "work", "attach", "main"]);
+    tui.prompt();
+    tui.text_is("ctrl-g panel");
+    tui.text_is("Activity: Greet");
+    tui.text_is("Session → Workspace");
+    let calls = || fs::read_to_string(home.dir.join("global.kdl.calls")).unwrap_or_default();
+    home.wait("one creation", || calls().lines().count() == 1);
+    assert!(
+        calls()
+            .trim_end()
+            .ends_with(&format!(" 1 {}", home.config().display()))
+    );
+    let global = fs::read_to_string(home.global()).unwrap();
+    assert!(
+        global.contains("script=missing")
+            && global.contains("message ")
+            && global.contains("missing:"),
+        "{global}"
+    );
+    let other = Tui::start(&home, &["attach", "main"]);
+    other.prompt();
+    assert!(!other.text().contains("type to dismiss"));
+    tui.send("\x07anew\r\r");
+    tui.text_is("Activity: Greet");
+    other.text_is("ctrl-t panel");
+    home.wait("two creations", || calls().lines().count() == 2);
+    assert_ne!(calls().lines().next(), calls().lines().nth(1));
+}
+
+#[test]
+fn prototype_native_shelf_and_visits_order() {
+    let home = Home::new("shelf");
+    home.write(&home.global(),r#"session main {
+        terminal 1 command="/bin/sh"; terminal 2 command="/bin/sh"; terminal 3 command="/bin/sh"
+        workspace { window left { pane one terminal=1; pane two terminal=2 }; window right { pane three terminal=3 } }
+    }"#);
+    let mut tui = Tui::start(&home, &["attach", "main"]);
+    tui.prompt();
+    let pid = home.pid(1, 1);
+    let catalog = || fs::read_to_string(home.global()).unwrap_or_default();
+    tui.send("\x14d");
+    home.wait("cut mark", || catalog().contains("shelf cut level=pane"));
+    tui.send("hjp");
+    home.wait("moved, not restarted", || {
+        !catalog().contains("shelf cut") && home.read(1).contains("window right active=2")
+    });
+    assert_eq!(home.pid(1, 1), pid);
+    tui.send("yp");
+    home.wait("new independent terminals", || {
+        home.pid(1, 4).is_some() && home.pid(1, 5).is_some()
+    });
+    tui.send("\x1b");
+    tui.text_is(" native ");
+    tui.send("\x1b[H");
+    home.wait("workspace jump", || catalog().contains("focus=workspace"));
+    tui.send("\x1b[F");
+    home.wait("pane jump", || catalog().contains("focus=pane"));
+    tui.send("k\r");
+    tui.view();
+    tui.send("echo here\r");
+    let before = home.read(1);
+    tui.send("\x1b[106;9u");
+    tui.text_is("Visiting stack");
+    assert!(
+        tui.rows()
+            .iter()
+            .skip(15)
+            .any(|s| s.contains("Visiting stack"))
+    );
+    let visits = || {
+        let d: kdl::KdlDocument = catalog().parse().unwrap();
+        d.get("catalog")
+            .unwrap()
+            .children()
+            .unwrap()
+            .get("client")
+            .unwrap()
+            .children()
+            .unwrap()
+            .get("visits")
+            .unwrap()
+            .children()
+            .unwrap()
+            .nodes()
+            .iter()
+            .map(|n| n.get(0).unwrap().as_integer().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let order = visits();
+    assert!(order.len() >= 2, "{order:?}");
+    tui.send("J");
+    assert_eq!(visits()[1], order[0]);
+    assert_eq!(before, home.read(1));
+    tui.send("\x1b");
+    tui.view();
+}
+
+#[test]
+fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
+    let home = Home::new("vimcp");
+    let mut tui = Tui::start(&home, &["attach", "main"]);
+    tui.prompt();
+    tui.send("printf '\\033[2J\\033[Habcdef\\n012345\\n'\r");
+    tui.wait("text at known cells", |t| t.rows()[0].starts_with("abcdef"));
+    tui.send("\x1b[118:86;8ulj\x03");
+    tui.wait("rectangle copied", |t| {
+        t.raw().contains("\x1b]52;c;YWIKMDE=\x07")
+    });
+    tui.send("\x1b");
+    tui.send("\x14");
+    tui.text_is(" native ");
+    tui.send("\x1b[118;7u");
+    tui.send("\x1b[<0;3;1M\x1b[<32;8;1M\x1b[<0;8;1m");
+    tui.wait("mouse release auto-copies panel cells", |t| {
+        t.raw().contains("\x1b]52;c;bmF0aXZl\x07")
+    });
+    tui.send("\x1b");
+    tui.text_is(" native ");
+    tui.send("\x1b");
+    tui.view();
+}
+
+#[test]
+fn prototype_pi_notice_expires_and_click_enters_its_origin() {
+    let home = Home::new("pi-notice");
+    let mut source = Tui::start(&home, &["attach", "work"]);
+    source.prompt();
+    let mut other = Tui::start(&home, &["attach", "other"]);
+    other.prompt();
+    let send = |t: &mut Tui, body: &str| {
+        t.send(&format!(
+            "printf '\\033]777;nui-agent;pi;%s\\007' '{body}'\r"
+        ))
+    };
+    send(&mut source, r#"{"event":"start"}"#);
+    home.wait("registered Pi capability", || {
+        home.read(1).contains("agent=pi")
+    });
+    let payload =
+        r#"{"event":"settled","error":false,"user":"question-blue","answer":"answer-green"}"#;
+    send(&mut source, payload);
+    other.text_is("pi · Info");
+    other.text_is("question-blue");
+    other.text_is("answer-green");
+    other.wait("two second expiry", |t| !t.text().contains("pi · Info"));
+    send(&mut source, payload);
+    other.text_is("pi · Info");
+    other.send("\x1b[<0;105;1M\x1b[<0;105;1m");
+    home.wait("click attaches only this client to work", || {
+        home.ok(&["list"])
+            .lines()
+            .any(|s| s.starts_with("work ") && s.ends_with("clients: 2"))
+    });
+    assert!(
+        !fs::read_to_string(home.global())
+            .unwrap()
+            .contains("question-blue")
+    );
+    send(&mut source, r#"{"event":"end"}"#);
+    home.wait("unregistered", || !home.read(1).contains("agent=pi"));
 }
 
 #[test]

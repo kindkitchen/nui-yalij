@@ -433,6 +433,7 @@ mod tests {
         nui.sessions[session].workspaces[0].windows[0].panes.insert(
             0,
             Pane {
+                uid: 0,
                 terminal: 2,
                 name: Some("interloper".into()),
             },

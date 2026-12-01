@@ -16,28 +16,14 @@ use crate::{
 pub const ACTIONS: [&str; 4] = ["path", "show", "init", "check"];
 
 /// A valid, editable starting point; omitted settings inherit their defaults.
-pub const TEMPLATE: &str = r#"// nui-yalij configuration (KDL). Keep only the overrides you need.
+fn template() -> String {
+    r#"// nui-yalij configuration (KDL). Keep only the overrides you need.
 // Apply global/profile edits with: nui-yalij reload
 // Layers: global -> profile (--profile NAME) -> session decoration.kdl.
-keys {
-    panel ctrl-t
-    search "/"
-    left h left
-    right l right
-    next j down
-    previous k up
-    previous-tab "["
-    next-tab "]"
-    add a
-    rename r
-    remove x
-    stop s
-    enter enter
-    back esc
-    detach q
-    quit Q
-    restart enter
-}
+$KEYS
+native-columns 2 3 4 5 10
+// Use selection for drag-to-copy in the plain terminal as well as in a panel.
+mouse native
 // Milliseconds, 0 disables that gesture. Both OPEN navigation, never toggle it.
 gestures double-escape-ms=300 hold-escape-ms=600
 commands {
@@ -47,7 +33,9 @@ theme accent=blue active=green muted=darkgray notice=yellow error=red
 // Use plain if your terminal's font has no Nerd Font icons.
 icons nerd
 // plugin "~/path/to/plugin.lua"
-"#;
+"#
+    .replace("$KEYS", &crate::decoration::key_block())
+}
 
 pub fn path(options: &Options) -> PathBuf {
     match &options.profile {
@@ -62,7 +50,7 @@ pub fn run(action: &str, options: &Options) -> Result<(), String> {
         "path" => println!("{}", path.display()),
         "show" => match fs::read_to_string(&path) {
             Ok(text) => print!("{text}"),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => print!("{TEMPLATE}"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => print!("{}", template()),
             Err(error) => return Err(format!("{}: {error}", path.display())),
         },
         "init" => {
@@ -86,7 +74,7 @@ pub fn run(action: &str, options: &Options) -> Result<(), String> {
                 .mode(0o600)
                 .open(&path)
                 .map_err(|error| format!("{}: {error}", path.display()))?;
-            file.write_all(TEMPLATE.as_bytes())
+            file.write_all(template().as_bytes())
                 .map_err(|error| error.to_string())?;
             println!(
                 "Created {}. Edit it, then run nui-yalij reload.",
@@ -116,7 +104,7 @@ mod tests {
 
     #[test]
     fn starter_configuration_is_valid_and_matches_defaults() {
-        let layer = Layer::decode(TEMPLATE, Path::new(".")).unwrap();
+        let layer = Layer::decode(&template(), Path::new(".")).unwrap();
         assert_eq!(layer.keys["panel"], ["ctrl-t"]);
         assert_eq!(layer.keys["search"], ["/"]);
         assert_eq!(layer.gestures["double-escape-ms"], 300);

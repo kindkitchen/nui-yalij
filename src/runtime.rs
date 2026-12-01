@@ -78,6 +78,7 @@ pub struct Palette {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Bell,
+    Agent(crate::agent::Signal),
     /// A copy to the clipboard, OSC 52.
     Copy(Vec<u8>),
     /// A notification or progress, as the sequence to pass on.
@@ -427,15 +428,18 @@ impl Runtime {
         released
     }
 
+    pub fn foreground(&self, id: u64) -> Option<i32> {
+        let live = self.live(id)?;
+        live.master
+            .process_group_leader()
+            .filter(|&pid| pid > 0)
+            .or(live.pid.map(|pid| pid as i32))
+    }
+
     /// What runs in a terminal now: the foreground program, its directory and
     /// the title it set.
     pub fn observe(&self, id: u64) -> Option<Observation> {
-        let live = self.live(id)?;
-        let pid = live
-            .master
-            .process_group_leader()
-            .filter(|&pid| pid > 0)
-            .or(live.pid.map(|pid| pid as i32))?;
+        let pid = self.foreground(id)?;
         let title = self
             .screen(id)
             .and_then(|screen| lock(screen).callbacks().title.clone());
@@ -986,6 +990,11 @@ impl vt100::Callbacks for Replies {
                     {
                         self.color(&format!("4;{index}"));
                     }
+                }
+            }
+            [b"777", b"nui-agent", provider, data] => {
+                if let Some(signal) = crate::agent::read(provider, data) {
+                    self.effects.push(Effect::Agent(signal));
                 }
             }
             [b"9", b"4", rest @ ..] => {

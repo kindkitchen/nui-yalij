@@ -130,6 +130,21 @@ fn native(nui: &mut Nui, focus: Level, cursor: Location, code: KeyCode, shell: &
         KeyCode::Char('l') | KeyCode::Right => move_focus(nui, 1),
         KeyCode::Char('j') | KeyCode::Down => move_cursor(nui, 1),
         KeyCode::Char('k') | KeyCode::Up => move_cursor(nui, -1),
+        KeyCode::Home | KeyCode::End => {
+            let at = if code == KeyCode::End {
+                nui.descend(Level::Workspace, cursor)
+            } else {
+                cursor
+            };
+            if let Some(nav) = &mut nui.navigation {
+                nav.focus = if code == KeyCode::Home {
+                    Level::Workspace
+                } else {
+                    Level::Pane
+                };
+                nav.cursor = at;
+            }
+        }
         KeyCode::Char('a') => create(nui, focus, cursor, shell),
         KeyCode::Char('r') => {
             let input = name(nui, focus, cursor);

@@ -42,7 +42,7 @@ use crate::{
 /// with the keys of the base layout; reports of focus and the color scheme.
 const SETUP: &[u8] = b"\x1b[22;2t\x1b[>7u\x1b[?1004h\x1b[?2031h";
 /// Taken back on exit, modifyOtherKeys too when it was the way.
-const TEARDOWN: &[u8] = b"\x1b[<u\x1b[?1004l\x1b[?2031l\x1b[23;2t";
+const TEARDOWN: &[u8] = b"\x1b[?1002l\x1b[?1006l\x1b[<u\x1b[?1004l\x1b[?2031l\x1b[23;2t";
 const MODIFY_OTHER_KEYS: &[u8] = b"\x1b[>4;2m";
 const MODIFY_OTHER_KEYS_OFF: &[u8] = b"\x1b[>4;0m";
 /// The screens of the terminal around: the alternate one keeps keys of its

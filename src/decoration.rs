@@ -20,7 +20,7 @@ use crate::{
     keys,
 };
 
-const ACTIONS: [(&str, &[&str]); 17] = [
+const ACTIONS: &[(&str, &[&str])] = &[
     ("panel", &["ctrl-t"]),
     ("left", &["h", "left"]),
     ("right", &["l", "right"]),
@@ -38,7 +38,33 @@ const ACTIONS: [(&str, &[&str]); 17] = [
     ("detach", &["q"]),
     ("quit", &["Q"]),
     ("restart", &["enter"]),
+    ("workspace", &["home"]),
+    ("pane", &["end"]),
+    ("visits", &["super-j"]),
+    ("raise", &["K"]),
+    ("lower", &["J"]),
+    ("select", &["space"]),
+    ("cut", &["d"]),
+    ("copy", &["y"]),
+    ("paste", &["p"]),
+    ("paste-before", &["P"]),
+    ("vimcp", &["ctrl-alt-v"]),
+    ("vimcp-block", &["ctrl-alt-shift-v"]),
+    ("copy-text", &["ctrl-c", "super-c"]),
 ];
+
+/// The starter file, Welcome, and input dispatch use one action registry.
+pub fn key_block() -> String {
+    let n = ACTIONS
+        .iter()
+        .fold(crate::kdl::node("keys"), |n, (name, keys)| {
+            n.child(keys.iter().fold(crate::kdl::node(name), |n, k| n.arg(*k)).0)
+        });
+    let mut doc = KdlDocument::new();
+    doc.nodes_mut().push(n.0);
+    doc.autoformat();
+    doc.to_string()
+}
 
 /// Commands inside the terminals of a session, as their default names:
 /// `t` opens and closes navigation, as the panel key does.
@@ -52,6 +78,8 @@ pub struct Layer {
     pub gestures: BTreeMap<String, u64>,
     pub icons: Option<Icons>,
     pub plugins: Vec<String>,
+    pub columns: Option<[u16; 5]>,
+    pub mouse: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +145,8 @@ pub struct Decoration {
     pub theme: Theme,
     pub gestures: Gestures,
     pub icons: Icons,
+    pub columns: [u16; 5],
+    pub mouse: bool,
     pub plugins: Vec<String>,
 }
 
@@ -136,11 +166,13 @@ fn defaults(actions: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
 impl Default for Decoration {
     fn default() -> Self {
         Self {
-            keys: defaults(&ACTIONS),
+            keys: defaults(ACTIONS),
             commands: defaults(&COMMANDS),
             theme: Theme::default(),
             gestures: Gestures::default(),
             icons: Icons::default(),
+            columns: [2, 3, 4, 5, 10],
+            mouse: false,
             plugins: Vec::new(),
         }
     }
@@ -149,6 +181,12 @@ impl Default for Decoration {
 impl Decoration {
     fn overlay(&mut self, layer: &Layer) {
         self.keys.extend(layer.keys.clone());
+        if let Some(mouse) = layer.mouse {
+            self.mouse = mouse;
+        }
+        if let Some(columns) = layer.columns {
+            self.columns = columns;
+        }
         self.commands.extend(layer.commands.clone());
         for (name, value) in &layer.gestures {
             match name.as_str() {
@@ -190,6 +228,12 @@ impl Decoration {
             .is_some_and(|names| names.iter().any(|known| known == name))
     }
 
+    pub fn bindings(&self) -> impl Iterator<Item = (&str, &[String])> {
+        ACTIONS
+            .iter()
+            .filter_map(|(name, _)| Some((*name, self.keys.get(*name)?.as_slice())))
+    }
+
     pub fn hint(&self, action: &str) -> &str {
         self.keys
             .get(action)
@@ -208,6 +252,8 @@ impl Decoration {
             })?
             .0;
         let code = match action {
+            "workspace" => KeyCode::Home,
+            "pane" => KeyCode::End,
             "left" => KeyCode::Left,
             "right" => KeyCode::Right,
             "next" => KeyCode::Down,
@@ -251,14 +297,23 @@ impl Layer {
         let mut blocks = std::collections::HashSet::new();
         for node in doc.nodes() {
             let name = node.name().value();
-            if ["keys", "commands", "theme", "icons", "gestures"].contains(&name)
+            if [
+                "keys",
+                "commands",
+                "theme",
+                "icons",
+                "gestures",
+                "native-columns",
+                "mouse",
+            ]
+            .contains(&name)
                 && !blocks.insert(name)
             {
                 return Err(format!("duplicate {name} block"));
             }
             match name {
                 "keys" => {
-                    layer.keys = actions(node, &ACTIONS, |key| {
+                    layer.keys = actions(node, ACTIONS, |key| {
                         keys::canonical(key).ok_or_else(|| format!("{key} is not a key"))
                     })?;
                 }
@@ -300,6 +355,27 @@ impl Layer {
                             .ok_or_else(|| format!("{name} must be an integer from 0 to 60000"))?;
                         layer.gestures.insert(name.into(), milliseconds);
                     }
+                }
+                "mouse" => {
+                    check(node, "mouse", &[], &[], 1)?;
+                    layer.mouse = Some(match crate::activity::arg(node)? {
+                        "selection" => true,
+                        "native" => false,
+                        _ => return Err("mouse: use native or selection".into()),
+                    });
+                }
+                "native-columns" => {
+                    check(node, "native-columns", &[], &[], 5)?;
+                    let mut columns = [0; 5];
+                    for (i, c) in columns.iter_mut().enumerate() {
+                        *c = node
+                            .get(i)
+                            .and_then(|v| v.as_integer())
+                            .and_then(|n| u16::try_from(n).ok())
+                            .filter(|n| *n > 0)
+                            .ok_or("native-columns needs five positive weights")?;
+                    }
+                    layer.columns = Some(columns);
                 }
                 "icons" => {
                     check(node, "icons", &[], &[], 1)?;

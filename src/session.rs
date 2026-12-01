@@ -24,6 +24,8 @@ pub struct SessionServer {
     pub store: Store,
     decoration: Store,
     hooks: Plugins,
+    /// A registered capability belongs to a foreground process group, not to the shell forever.
+    agents: std::collections::HashMap<u64, i32>,
 }
 
 pub fn decode(text: &str, id: u64) -> Result<Session, String> {
@@ -73,6 +75,7 @@ impl SessionServer {
             store,
             decoration,
             hooks: Plugins::new(shell.into()),
+            agents: Default::default(),
         };
         server.write_commands(library);
         server.commit(state, library)?;
@@ -188,6 +191,21 @@ impl SessionServer {
         self.hooks.reload();
     }
 
+    pub fn agent(
+        &mut self,
+        id: u64,
+        name: Option<String>,
+        library: &Library,
+    ) -> Result<(), String> {
+        self.agents.remove(&id);
+        if name.is_some()
+            && let Some(pid) = self.runtime.foreground(id)
+        {
+            self.agents.insert(id, pid);
+        }
+        self.fact(Fact::Agent(id, name), library)
+    }
+
     pub fn observe(&mut self, library: &Library) -> Result<bool, String> {
         let ids: Vec<u64> = self
             .state
@@ -200,8 +218,18 @@ impl SessionServer {
             sessions: vec![self.state.clone()],
             ..Nui::default()
         };
+        self.agents
+            .retain(|id, pid| self.runtime.foreground(*id) == Some(*pid));
         for id in ids {
             if let Some(seen) = self.runtime.observe(id) {
+                if !self.agents.contains_key(&id)
+                    && let Some(program) = &seen.program
+                {
+                    nui.apply(Fact::Agent(
+                        id,
+                        crate::agent::recognize(program).map(str::to_string),
+                    ));
+                }
                 nui.apply(Fact::Observed(id, seen));
             }
         }
@@ -216,6 +244,7 @@ impl SessionServer {
         self.runtime.shutdown();
         for terminal in &mut self.state.terminals {
             terminal.pid = None;
+            terminal.agent = None;
         }
         if !self.removed {
             let _ = self.store.save(&kdl::encode_session(&self.state));

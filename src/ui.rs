@@ -49,10 +49,16 @@ fn hints(d: &Decoration, representation: StateRepresentation) -> String {
 
 /// The view: the scene of the attached session, with the cursor of the
 /// focused pane.
-pub fn view(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, scene: &Scene) {
+pub fn view(
+    frame: &mut Frame,
+    nui: &Nui,
+    runtime: &impl Screens,
+    scene: &Scene,
+    cursor_visible: bool,
+) {
     let here = nui.location();
     for shown in &scene.panes {
-        let focused = Some(shown.at) == here;
+        let focused = cursor_visible && Some(shown.at) == here;
         let cursor = pane(frame.buffer_mut(), nui, runtime, shown);
         if let Some(cursor) = cursor.filter(|_| focused) {
             frame.set_cursor_position(cursor);
@@ -61,17 +67,77 @@ pub fn view(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, scene: &Scene)
     draws(frame.buffer_mut(), &scene.draws);
 }
 
+/// Creation help is an overlay. It never writes help text to a shared terminal.
+pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, decoration: &Decoration) {
+    if area.width < 5 || area.height < 3 {
+        return;
+    }
+    let bindings = decoration
+        .bindings()
+        .filter(|(_, keys)| !keys.is_empty())
+        .map(|(action, keys)| format!("{} {}", keys.join("/"), action))
+        .collect::<Vec<_>>()
+        .join("   ");
+    let mut lines = vec![
+        "Session → Workspace → Window → Pane".to_owned(),
+        "Pane → Terminal (the running program)".into(),
+        format!("Activity: {name} · builtin=welcome · on={event}"),
+    ];
+    let room = usize::from(area.width.saturating_sub(2));
+    let mut line = String::new();
+    for binding in bindings.split("   ") {
+        if line.chars().count() + binding.chars().count() + 2 > room && !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push_str("  ");
+        }
+        line.push_str(binding);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(1));
+    let area = Rect::new(area.x, area.bottom() - height, area.width, height);
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines.join("\n")).block(
+            Block::bordered()
+                .title(" Welcome · type to dismiss ")
+                .border_style(decoration.theme.accent),
+        ),
+        area,
+    );
+}
+
 /// The navigation panel: the tabs of the representations of the state, the
 /// sections of the shown one, and under them the terminal the person is in.
-pub fn navigation(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, decoration: &Decoration) {
+#[cfg(test)]
+fn navigation(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, decoration: &Decoration) {
+    let a = frame.area();
+    navigation_in(
+        frame,
+        nui,
+        runtime,
+        decoration,
+        Rect::new(a.x, a.y, a.width, a.height.div_ceil(2)),
+        &Default::default(),
+    );
+}
+pub fn navigation_in(
+    frame: &mut Frame,
+    nui: &Nui,
+    runtime: &impl Screens,
+    decoration: &Decoration,
+    top: Rect,
+    shelf: &crate::editing::Shelf,
+) {
     let Some(navigation) = &nui.navigation else {
         return;
     };
-    let [top, bottom] =
-        Layout::vertical([Constraint::Percentage(50), Constraint::Fill(1)]).areas(frame.area());
+    frame.render_widget(Clear, top);
     if let Some(search) = &navigation.search {
         search_panel(frame, nui, runtime, search, top, decoration);
-        origin(frame.buffer_mut(), nui, runtime, bottom, decoration);
         return;
     }
     let [bar, sections, status] = Layout::vertical([
@@ -80,14 +146,14 @@ pub fn navigation(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, decorati
         Constraint::Length(1),
     ])
     .areas(top);
-    let columns = native_columns(nui, navigation, sections);
+    let columns = native_columns(nui, navigation, sections, decoration.columns);
     let buffer = frame.buffer_mut();
     let theme = &decoration.theme;
     tabs(buffer, bar, nui.representation, theme);
     match nui.representation {
-        StateRepresentation::Native => {
-            native(buffer, nui, runtime, navigation, &columns, decoration)
-        }
+        StateRepresentation::Native => native(
+            buffer, nui, runtime, navigation, &columns, decoration, shelf,
+        ),
         StateRepresentation::Fs => fs(buffer, nui, runtime, navigation, sections, decoration),
     }
     // the first line of a message: the rest, such as a traceback, stays in the state
@@ -102,7 +168,6 @@ pub fn navigation(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, decorati
     if !status.is_empty() {
         buffer.set_stringn(status.x + 1, status.y, text, status.width as usize, color);
     }
-    origin(buffer, nui, runtime, bottom, decoration);
     let column = columns[navigation.focus as usize];
     match &navigation.operation {
         Some(Operation::Rename { input }) => prompt(
@@ -306,8 +371,9 @@ fn section(
     navigation: &Navigation,
     level: Level,
     area: Rect,
-    theme: &Theme,
+    mark: (&Theme, &crate::editing::Shelf),
 ) {
+    let (theme, shelf) = mark;
     let title = match level {
         Level::Session => " sessions",
         Level::Workspace => " workspaces",
@@ -332,7 +398,18 @@ fn section(
         } else {
             nui.descend(level, navigation.cursor.with(level, index))
         };
-        item(nui, runtime, level, at, index, theme)
+        let line = item(nui, runtime, level, at, index, theme);
+        if shelf.level == Some(level)
+            && crate::state::Place::at(nui, level, at).is_some_and(|p| shelf.list.contains(&p))
+        {
+            line.fg(match shelf.mode {
+                crate::editing::Mode::Select => theme.accent,
+                crate::editing::Mode::Cut => theme.error,
+                crate::editing::Mode::Copy => theme.active,
+            })
+        } else {
+            line
+        }
     });
 }
 
@@ -342,17 +419,20 @@ const FOLDED: u16 = 16;
 /// Where the native sections are: one per level, then the preview of the
 /// terminal of the hovered pane. Sessions stay folded to the hovered one but
 /// while focused, and the preview folds then, so neither widens the rest.
-fn native_columns(nui: &Nui, navigation: &Navigation, area: Rect) -> [Rect; 5] {
+fn native_columns(nui: &Nui, navigation: &Navigation, area: Rect, weights: [u16; 5]) -> [Rect; 5] {
     let folded = |level| {
         let name = nui.label(level, navigation.cursor);
         Constraint::Length((Line::raw(name).width() as u16 + 1).min(FOLDED))
     };
-    let (list, wide) = (Constraint::Fill(1), Constraint::Fill(2));
-    let constraints = if navigation.focus == Level::Session {
-        [list, list, list, list, folded(Level::Pane)]
-    } else {
-        [folded(Level::Session), list, list, list, wide]
-    };
+    let mut constraints = weights.map(Constraint::Fill);
+    for level in [Level::Session, Level::Workspace] {
+        if navigation.focus != level {
+            constraints[level as usize] = folded(level);
+        }
+    }
+    if navigation.focus == Level::Session {
+        constraints[4] = folded(Level::Pane);
+    }
     Layout::horizontal(constraints).spacing(1).areas(area)
 }
 
@@ -366,18 +446,26 @@ fn native(
     navigation: &Navigation,
     columns: &[Rect; 5],
     decoration: &Decoration,
+    shelf: &crate::editing::Shelf,
 ) {
     let theme = &decoration.theme;
-    let sessions = navigation.focus == Level::Session;
     for (level, column) in Level::ALL.into_iter().zip(columns) {
-        if level == Level::Session && !sessions {
+        if level <= Level::Workspace && navigation.focus != level {
             folded(buffer, *column, &nui.label(level, navigation.cursor), theme);
         } else {
-            section(buffer, nui, runtime, navigation, level, *column, theme);
+            section(
+                buffer,
+                nui,
+                runtime,
+                navigation,
+                level,
+                *column,
+                (theme, shelf),
+            );
         }
     }
     let at = navigation.cursor;
-    if sessions {
+    if navigation.focus == Level::Session {
         folded(buffer, columns[4], &nui.label(Level::Pane, at), theme);
     } else {
         screen(buffer, nui, runtime, at, columns[4], decoration);
@@ -423,42 +511,49 @@ fn screen(
     }
 }
 
-/// The bottom half: the terminal the person is in, as they left it to
-/// navigate, under a rule naming where it is.
-fn origin(
-    buffer: &mut Buffer,
-    nui: &Nui,
-    runtime: &impl Screens,
+/// A second surface over the same base scene; moving its rows never edits a window.
+pub fn visits(
+    frame: &mut Frame,
     area: Rect,
+    nui: &Nui,
+    visits: &crate::panels::Visits,
     decoration: &Decoration,
 ) {
-    if area.height < 2 {
-        return;
-    }
-    buffer.set_string(
-        area.x,
-        area.y,
-        "─".repeat(area.width as usize),
-        Style::new().fg(decoration.theme.muted),
-    );
-    let Some(at) = nui.location() else {
-        return;
-    };
-    buffer.set_stringn(
-        area.x + 1,
-        area.y,
-        format!(" {} ", whereabouts(nui, at)),
-        area.width.saturating_sub(2) as usize,
-        Style::new().fg(decoration.theme.accent),
-    );
-    let area = Rect {
-        y: area.y + 1,
-        height: area.height - 1,
-        ..area
-    };
-    if let Some(terminal) = nui.pane(at).map(|pane| pane.terminal) {
-        let shown = Shown { at, terminal, area };
-        pane(buffer, nui, runtime, &shown);
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(format!(
+            " Visiting stack · {}/{} reorder · {} enter ",
+            decoration.hint("raise"),
+            decoration.hint("lower"),
+            decoration.hint("enter")
+        ))
+        .border_style(decoration.theme.accent);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let first = visits
+        .selected
+        .saturating_sub(inner.height.saturating_sub(1) as usize);
+    for (i, p) in visits
+        .list
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(inner.height as usize)
+    {
+        if let Some(at) = p.resolve(nui, Level::Pane) {
+            let style = if i == visits.selected {
+                Style::new().reversed()
+            } else {
+                Style::new()
+            };
+            frame.buffer_mut().set_stringn(
+                inner.x,
+                inner.y + (i - first) as u16,
+                whereabouts(nui, at),
+                inner.width as usize,
+                style,
+            );
+        }
     }
 }
 
@@ -602,6 +697,11 @@ fn item(
         _ => format!("{} {}", index + 1, nui.label(level, at)),
     };
     let mut spans = vec![" ".into(), dot, " ".into(), label.into()];
+    if level == Level::Pane
+        && let Some(agent) = nui.shown(at).and_then(|t| t.agent.as_deref())
+    {
+        spans.push(Span::styled(format!(" [{agent}]"), theme.accent));
+    }
     let inside: Vec<(usize, u64)> = nui
         .terminals_in(level, at)
         .into_iter()
@@ -939,7 +1039,19 @@ mod tests {
         let runtime = Runtime::new(events, (24, 80));
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| navigation(frame, nui, &runtime, decoration))
+            .draw(|frame| {
+                let area = frame.area();
+                if area.height > 1 {
+                    frame.buffer_mut().set_stringn(
+                        0,
+                        area.height / 2,
+                        "untouched base row",
+                        area.width as usize,
+                        Style::new(),
+                    );
+                }
+                navigation(frame, nui, &runtime, decoration)
+            })
             .unwrap();
         let buffer = terminal.backend().buffer().clone();
         let rows = (0..height)
@@ -1006,7 +1118,7 @@ mod tests {
         let rows = draw(&nui, &Decoration::default(), 120, 20).1;
         assert!(rows[0].contains("1/4 panes"), "{}", rows[0]);
         assert!(rows[2].contains("main ›"), "{}", rows[2]);
-        assert!(rows[10].contains("main › sh › sh › sh"), "{}", rows[10]);
+        assert!(rows[10].starts_with("untouched base row"));
         for query in ["", "no match", "very long résumé 東京 ".repeat(20).as_str()] {
             for editing in [true, false] {
                 let search = nui.navigation.as_mut().unwrap().search.as_mut().unwrap();
@@ -1040,7 +1152,7 @@ mod tests {
         // of the terminal of the hovered pane, under where it is
         let rows = draw_at(Level::Pane);
         let titles = &rows[1];
-        assert!(titles.starts_with(" main│ workspaces"), "{titles}");
+        assert!(titles.starts_with(" main│ sh│ windows"), "{titles}");
         assert!(
             titles.contains(" panes") && titles.contains(" main › sh › top › top"),
             "{titles}"
@@ -1053,8 +1165,9 @@ mod tests {
             "{titles}"
         );
         assert!(!titles.contains("main › "), "{titles}");
-        // the bottom half: the terminal the person is in, whatever is hovered
-        assert!(rows[10].contains(" main › sh › sh › sh "), "{}", rows[10]);
+        assert!(rows[10].starts_with("untouched base row"));
+        let rows = draw_at(Level::Workspace);
+        assert!(rows[1].starts_with(" main│ workspaces"), "{}", rows[1]);
     }
 
     #[test]
@@ -1118,8 +1231,7 @@ mod tests {
             "{}",
             rows[9]
         );
-        // the bottom half: the terminal the person is in, whatever is hovered
-        assert!(rows[10].contains(" main › sh › sh › sh "), "{}", rows[10]);
+        assert!(rows[10].starts_with("untouched base row"));
         // a folder hovered leads to its items, the way to the terminal underlined
         at(&mut nui, Some("/home/me/nui/web/src"));
         let (buffer, rows) = draw(&nui, &Decoration::default(), 120, 20);
@@ -1129,7 +1241,7 @@ mod tests {
             "{titles}"
         );
         assert!(marked(&buffer, &rows, 2, "top · main").contains(Modifier::UNDERLINED));
-        assert!(rows[10].contains(" main › sh › sh › sh "), "{}", rows[10]);
+        assert!(rows[10].starts_with("untouched base row"));
         // a long path keeps its end
         assert_eq!(tail("/home/me/nui/yalij", 8), "…i/yalij");
         assert_eq!(tail("/home", 8), "/home");
@@ -1158,7 +1270,7 @@ mod tests {
             );
             let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
             terminal
-                .draw(|frame| view(frame, &nui, &runtime, &scene))
+                .draw(|frame| view(frame, &nui, &runtime, &scene, true))
                 .unwrap();
             assert!(
                 terminal

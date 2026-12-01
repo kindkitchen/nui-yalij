@@ -38,6 +38,8 @@ pub struct Session {
     /// Stable identity in the global catalog, independent of its name or position.
     pub id: u64,
     pub name: String,
+    /// Largest placement identity issued in this session. Never reuse a removed placement.
+    pub sequence: u64,
     /// The layout strategy placing the workspaces.
     pub layout: String,
     /// The active workspace.
@@ -65,6 +67,7 @@ pub struct Workspace {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Window {
+    pub uid: u64,
     pub name: Option<String>,
     /// The layout strategy placing the panes.
     pub layout: String,
@@ -78,9 +81,54 @@ pub struct Window {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pane {
+    pub uid: u64,
     pub name: Option<String>,
     /// The id of a terminal of the session.
     pub terminal: u64,
+}
+
+/// Durable reference to one placement (window or pane), not its current indices or terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Place {
+    pub session: u64,
+    pub uid: u64,
+}
+
+impl Place {
+    pub fn at(nui: &Nui, level: Level, at: Location) -> Option<Self> {
+        let uid = match level {
+            Level::Pane => nui.pane(at)?.uid,
+            Level::Window => nui.window(at)?.uid,
+            _ => return None,
+        };
+        Some(Self {
+            session: nui.sessions.get(at.session)?.id,
+            uid,
+        })
+    }
+
+    pub fn resolve(self, nui: &Nui, level: Level) -> Option<Location> {
+        let session = nui.sessions.iter().position(|s| s.id == self.session)?;
+        for (workspace, ws) in nui.sessions[session].workspaces.iter().enumerate() {
+            for (window, w) in ws.windows.iter().enumerate() {
+                let at = Location {
+                    session,
+                    workspace,
+                    window,
+                    pane: w.active,
+                };
+                if level == Level::Window && w.uid == self.uid {
+                    return Some(at);
+                }
+                if level == Level::Pane
+                    && let Some(pane) = w.panes.iter().position(|p| p.uid == self.uid)
+                {
+                    return Some(Location { pane, ..at });
+                }
+            }
+        }
+        None
+    }
 }
 
 /// A process in a pseudo terminal, owned by its session.
@@ -101,6 +149,8 @@ pub struct Terminal {
     pub program: Option<String>,
     /// The title the program set.
     pub title: Option<String>,
+    /// A structured integration registered by the program in this terminal.
+    pub agent: Option<String>,
 }
 
 /// Whether a terminal runs.
@@ -216,6 +266,7 @@ pub struct Location {
 pub enum Fact {
     /// The process runs with this pid, or doesn't run.
     Pid(u64, Option<u32>),
+    Agent(u64, Option<String>),
     /// The process ended on its own with this code.
     Exited(u64, i32),
     /// The process could not start.
@@ -236,6 +287,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             id: 0,
+            sequence: 0,
             name: String::new(),
             layout: DEFAULT_LAYOUT.into(),
             active: 0,
@@ -259,6 +311,7 @@ impl Default for Workspace {
 impl Default for Window {
     fn default() -> Self {
         Self {
+            uid: 0,
             name: None,
             layout: DEFAULT_LAYOUT.into(),
             active: 0,
@@ -634,6 +687,7 @@ impl Nui {
         let id = self.next_terminal_id();
         let window = Window {
             panes: vec![Pane {
+                uid: 0,
                 name: None,
                 terminal: id,
             }],
@@ -666,6 +720,7 @@ impl Nui {
         let id = self.next_terminal_id();
         let first = |level| Some(automatic(level, &[]));
         let pane = Pane {
+            uid: 0,
             name: first(Level::Pane),
             terminal: id,
         };
@@ -871,14 +926,21 @@ impl Nui {
     /// Take in what the runtime learned.
     pub fn apply(&mut self, fact: Fact) {
         match fact {
+            Fact::Agent(id, agent) => {
+                if let Some(t) = self.terminal_mut(id) {
+                    t.agent = agent;
+                }
+            }
             Fact::Pid(id, pid) => {
                 if let Some(terminal) = self.terminal_mut(id) {
                     terminal.pid = pid;
+                    terminal.agent = None;
                 }
             }
             Fact::Exited(id, code) => {
                 if let Some(terminal) = self.terminal_mut(id) {
                     terminal.pid = None;
+                    terminal.agent = None;
                     if terminal.status == Status::Running {
                         terminal.status = Status::Exited;
                         terminal.exit = Some(code);
@@ -888,6 +950,7 @@ impl Nui {
             Fact::Failed(id, error) => {
                 if let Some(terminal) = self.terminal_mut(id) {
                     terminal.pid = None;
+                    terminal.agent = None;
                     terminal.status = Status::Exited;
                     terminal.exit = None;
                 }
@@ -911,6 +974,37 @@ impl Nui {
         for session in &mut self.sessions {
             if session.id == 0 || !sessions.insert(session.id) {
                 return Err(format!("session id {} is zero or repeated", session.id));
+            }
+            let mut placements = HashSet::new();
+            for uid in session
+                .windows()
+                .flat_map(|w| std::iter::once(w.uid).chain(w.panes.iter().map(|p| p.uid)))
+                .filter(|n| *n != 0)
+            {
+                if !placements.insert(uid) {
+                    return Err(format!(
+                        "duplicate placement {uid} in session {}",
+                        session.id
+                    ));
+                }
+            }
+            session.sequence = session
+                .sequence
+                .max(placements.into_iter().max().unwrap_or(0));
+            for workspace in &mut session.workspaces {
+                for window in &mut workspace.windows {
+                    for uid in std::iter::once(&mut window.uid)
+                        .chain(window.panes.iter_mut().map(|p| &mut p.uid))
+                    {
+                        if *uid == 0 {
+                            session.sequence = session
+                                .sequence
+                                .checked_add(1)
+                                .ok_or("too many placements")?;
+                            *uid = session.sequence;
+                        }
+                    }
+                }
             }
             let mut ids = HashSet::new();
             let name = session.name.clone();
@@ -1064,6 +1158,7 @@ pub(crate) mod tests {
             .terminals
             .extend([Terminal::new(2, "top", None), Terminal::new(3, "vim", None)]);
         let pane = |terminal| Pane {
+            uid: 0,
             name: None,
             terminal,
         };

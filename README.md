@@ -36,7 +36,7 @@ Run these **outside nui-yalij panes**. Update uses `cargo install --locked --for
 it verifies the replacement before stopping old servers. Failed installation
 leaves the old servers running. Configuration and persisted session structure
 stay; running programs stop, and the next attachment starts the new server.
-Versions 0.3.0 and 0.4.0 change the client/server protocol: stop an old
+Versions 0.3.0, 0.4.0 and 0.5.0 change the client/server protocol: stop an old
 coordinator before attaching with the new binary; `update --apply` already
 handles this.
 
@@ -92,6 +92,18 @@ Closing an instance disconnects it; its sessions keep running. A terminal shared
 by differently sized instances takes the size of the instance that typed last.
 The navigation cursor/prompt is per instance, but active workspaces, windows,
 panes, layout names and terminal status are shared.
+
+### Try the pane and overlay features in a separate catalog
+
+From a normal terminal in this checkout, use a separate catalog and config. This
+does not install anything, stop an old coordinator, or upgrade an existing catalog:
+
+```nu
+cargo run --locked --target-dir target/prototype -- --state ./target/lab/global.kdl --config ./target/lab/config attach lab
+```
+
+This checkout uses client protocol 5. Do not mix it with the installed 0.4 client or
+point the old server at a catalog already written by this prototype.
 
 ## Commands
 
@@ -176,6 +188,13 @@ Default keys (overridable by decoration):
 | navigation | r/x/s       | Rename/remove/stop hovered item |
 | navigation | enter       | Approve operation; enter pane or next section |
 | navigation | esc         | Cancel operation or return to original attachment |
+| native | Home / End | Jump to the hovered workspace / its last active pane |
+| native | Space, d, y | Select panes or windows; cut or copy the selection (or hovered item) |
+| native | p / P | Paste after / before a sibling, or at the end / start of its parent |
+| anywhere | Command+j | Toggle this instance's visiting stack; j/k browse, J/K reorder, Enter visits |
+| anywhere | Ctrl+Alt+v / Ctrl+Alt+Shift+v | Vimcp: navigate / start a rectangular selection |
+| Vimcp | h/j/k/l, arrows, Space | Move; start or forget selection |
+| Vimcp | Ctrl+c / Command+c, Escape | Copy selected text; leave Vimcp |
 | navigation | q           | Disconnect **this instance only** |
 | navigation | Q           | Stop **all session servers and clients in this catalog** |
 
@@ -185,6 +204,14 @@ level; esc keeps the remaining automatic names (`workspace-2`, `window-1`, etc.)
 
 Removing cascades through empty containers and drops terminals no pane shows
 anymore. Stopping keeps structure; enter restarts the terminal.
+
+Select several items of the same kind with Space. A selected item uses the accent
+color; a cut item uses the error color; a copied item uses the active color.
+Escape clears the shelf before closing navigation. Cut waits for paste. It moves
+live placements **within a session**. Copy also works across sessions. It starts
+new terminals with the original command, arguments, and directory. It does not
+copy screen contents, running processes, or shell variables. A copied window
+keeps its layout, active pane, and any sharing between its copied panes.
 
 When the focused terminal's process exits, navigation opens for its viewers:
 `exit`, EOF (`ctrl-d`), nonzero exits and signals all work the same way. Exiting
@@ -202,11 +229,10 @@ yields to repaint after a 16 ms event-batch budget instead of draining a whole
 switch, around, and the panel opens again on the one it showed last, at the
 focused pane. Every representation points to the same terminal, the one its
 last section previews: what one hovers or enters, the next one shown points
-to as well. The bottom half stays the terminal you opened the panel from.
+to as well. Navigation overlays the full terminal scene. Cells outside the panel stay at their original coordinates.
 
 - **native**: the state as it is, a section per level as above, then the
-  screen of the hovered pane's terminal. Sessions stay folded to the hovered
-  one but while focused; the preview folds then, so neither widens the rest.
+  screen of the hovered pane's terminal. Sessions and workspaces fold to the hovered item unless focused. The preview folds while sessions have focus; otherwise it gets the largest share. Set the five relative weights with `native-columns 2 3 4 5 10` in decoration.
 - **fs**: the terminals panes show, by the folders they run in, only to move
   in: no add, rename, remove or stop. A folder is an item where their paths
   part or where some of them run; the folders between merge into it
@@ -240,7 +266,7 @@ finds panes under a matching workspace/session and path, excluding log panes.
   j/k or arrows browse; another Enter opens the selected pane.
 - `/` re-edits the query; Escape leaves the results for normal navigation.
 
-The original terminal remains below the panel. Search is per instance; merely
+Search overlays the terminal without moving or resizing it. Search is per instance; merely
 hovering does not switch anybody's active pane. New matches do not join a frozen
 list. Removed targets disappear safely; reordered sessions/placements resolve
 by session/terminal identity, never to unrelated terminals at old indices.
@@ -251,7 +277,7 @@ Default global file:
 
 `$XDG_STATE_HOME/nui-yalij/global-state.kdl` (fallback `~/.local/state/...`).
 
-It is only a catalog of stable session identities and live client presence:
+It holds stable session identities, activities, container placements, and live client presence:
 
 ```kdl
 catalog version=1 {
@@ -311,6 +337,80 @@ recovery. A matching session entry can reference those files again. A navigation
 removal likewise forgets the session; its old files are not silently purged.
 Stable ids are not automatically reused.
 
+### Activities and containers
+
+The catalog writes these defaults. Edit the blocks **inside** `catalog`.
+Omitting a whole block uses the defaults; an explicit empty block has no entries.
+
+```kdl
+activities {
+    activity Welcome builtin=welcome
+    activity Vimcp builtin=vimcp
+    activity Notification builtin=notification
+    on pane-created { run Welcome }
+    on vimcp { run Vimcp }
+    on vimcp-block { run Vimcp }
+    on notice { run Notification }
+}
+containers {
+    container top edge=top height=50 shows=navigation
+    container bottom edge=bottom height=35 shows=visits
+}
+```
+
+- **Order belongs to each trigger.** Put another `run` before or after `run Welcome`.
+  The same activity can have a different position under another trigger. Welcome
+  fires on new pane placements, not server restart or reconnect. Each viewer
+  sees their effective bindings. Typing dismisses it without eating the key.
+- **Scripts are trusted executable files.** Define `activity Log script="./created.sh"`
+  and put `run Log` under a trigger. Paths are relative to the catalog; `~/`
+  also works. The coordinator starts calls in order, without waiting for scripts
+  to finish. A bad path warns and skips that call, not the next one. Definitions
+  stay on disk. Scripts receive `NUI_YALIJ_STATE`, `NUI_YALIJ_EVENT`, and the
+  selected `NUI_YALIJ_CONFIG`. When the event has a source, `NUI_YALIJ_SESSION`,
+  `NUI_YALIJ_PANE`, and `NUI_YALIJ_TERMINAL` identify that source.
+  Do not open an untrusted catalog.
+- **Placement is separate from content.** Give each container a unique name, a
+  `top` or `bottom` edge, a percentage height (1–100), and a surface to show.
+  Add more containers or swap their surfaces. Visible containers take space
+  inward from their edges in declaration order. The base terminal never shrinks.
+- **Visits belong to the instance.** Entering or typing in a pane puts it first.
+  Hovering does not. Reordering the stack never moves panes in the tree. Client
+  presence stores visits, the cut/copy shelf, and the Vimcp cursor and anchor.
+  Stable window/pane `uid` values live in each session; the session's `sequence`
+  allocates new ones. Old files get them on load.
+
+### Vimcp and notifications
+
+Vimcp freezes the displayed cells, including navigation. The normal shortcut
+starts with no selection. The shifted shortcut starts a rectangle. Space starts
+a selection or drops the old one. Copy writes to **that viewer's** terminal
+clipboard (OSC 52); the outer terminal must allow it. Escape returns to the
+unchanged view. Resizing drops the snapshot. Command shortcuts require a terminal
+that forwards the Command modifier; rebind them in `keys` if yours reserves them.
+
+Dragging across cells copies on mouse release in Vimcp and panels. Set
+`mouse selection` in decoration for drag-to-copy in the plain terminal too.
+The default, `mouse native`, leaves ordinary terminal selection and the scroll
+wheel to the outer terminal when no interactive overlay needs the mouse.
+
+Notifications appear at the top right for two seconds. Clicking a notice with a
+source enters that pane. The optional Pi adapter sends a ready/error notice only
+when the run settles, not after each tool call or before a retry. The last user
+text is blue. The final answer is green. **Every connected instance in the same
+catalog can see those excerpts.** They are not written to the catalog. Only
+the terminal's active capability (`agent=pi`) is session state.
+
+In a pane, start Pi with its extension. Use an absolute path to this checkout:
+
+```nu
+pi -e /absolute/path/to/nui-yalij/plugins/pi-notify.ts
+```
+
+For a packaged binary, `nui-yalij pi-extension` prints the same extension. It is
+not installed into Pi automatically. The adapter uses Pi's `agent_settled` event
+and needs a version that provides it. No transcript or terminal screen is scraped.
+
 ### Old state files
 
 On first start, an existing default `state.kdl` is imported into the new catalog
@@ -366,8 +466,8 @@ default, or `plain` (`▸`, `$`) where the font has none. No terminal tells
 which, so a profile, decorating the instance in that terminal, can say it.
 
 Later layers replace individual key and command actions, gesture properties,
-theme fields and icons; an action with no arguments disables it. Keys may hold `ctrl-`,
-`alt-`, `super-` and `shift-`. Command names are plain file names. Every
+theme fields, native column weights, mouse setting and icons; an action with no arguments disables it. Keys may hold `ctrl-`,
+`alt-`, `super-` (`cmd-`) and `shift-`. `config show` on a fresh config prints all actions and default bindings. Command names are plain file names. Every
 profile's commands are written into a session, but a call only works for the
 calling instance's own; `reload` and live session edits rewrite them. Plugin
 lists accumulate, later entries take precedence, and duplicate paths load
@@ -564,5 +664,5 @@ around (keys, focus, colors, clipboard, titles, progress, history, screens).
 
 PTY content stays in memory: disconnect/reconnect preserves it, server restart
 does not. State persists and starts the terminals that should run again. No
-network transport or mouse input yet; scrolling is the terminal around's own.
+network transport. The plain view keeps the outer terminal's scrolling with the default mouse setting.
 For background startup errors, see `<global.kdl>.server.log`.

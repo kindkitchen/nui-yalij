@@ -29,7 +29,7 @@ use crate::{
     store::mkdir,
 };
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// Clears the screen without scrolling it into the history, as `CSI 2 J`
 /// does in terminals such as zellij.
@@ -240,6 +240,10 @@ impl Render {
             }
         }
         self.reopen((rows, cols), bytes)
+    }
+
+    pub fn cells(&self) -> &Buffer {
+        &self.shown
     }
 
     pub fn alternate(&self) -> bool {

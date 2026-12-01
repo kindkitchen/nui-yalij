@@ -37,6 +37,7 @@ commands:
   reload             reload global/profile decoration and plugin files
   config [path|show|init|check] inspect, create (--apply) or validate configuration
   skill              print the bundled agent skill (Markdown) without writing files
+  pi-extension       print the optional Pi notification extension
   kill [--apply]     observe, or stop this catalog's servers and all its clients
   server             host the session servers in the foreground
   install [<version>] [--apply] install the latest/requested crate with Cargo
@@ -56,13 +57,14 @@ instance; Q stops this catalog's servers. config defaults to path; --profile
 selects its profile file. init never overwrites; check validates global/profiles.
 ";
 
-const COMMANDS: [&str; 14] = [
+const COMMANDS: [&str; 15] = [
     "attach",
     "call",
     "list",
     "reload",
     "config",
     "skill",
+    "pi-extension",
     "kill",
     "server",
     "install",
@@ -310,6 +312,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     match command {
         "help" => print!("{USAGE}"),
         "version" => println!("nui-yalij {}", env!("CARGO_PKG_VERSION")),
+        "pi-extension" => print!("{}", include_str!("../plugins/pi-notify.ts")),
         "skill" => print!("{}", include_str!("../skills/nui-yalij/SKILL.md")),
         "config" => {
             return config::run(

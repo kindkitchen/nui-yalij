@@ -112,6 +112,19 @@ keys {
     detach q
     quit Q
     restart enter
+    workspace home
+    pane end
+    visits super-j
+    raise K
+    lower J
+    select space
+    cut d
+    copy y
+    paste p
+    paste-before P
+    vimcp ctrl-alt-v
+    vimcp-block ctrl-alt-shift-v
+    copy-text ctrl-c super-c
 }
 ```
 
@@ -135,6 +148,8 @@ as a hold without release reports. `ctrl-t` remains the portable fallback.
 
 ### Other settings
 
+- `native-columns 2 3 4 5 10`: relative widths for sessions, workspaces, windows, panes and preview.
+- `mouse native` leaves the plain view to the outer terminal. `mouse selection` also captures plain-view drags for automatic copy.
 - `commands { panel t; }`: shell command names, available only inside panes.
   A command with no names disables it. Names are plain file names, not paths.
 - `theme`: only `accent`, `active`, `muted`, `notice`, `error`, with valid
@@ -170,6 +185,28 @@ Then j/k or arrows browse and another Enter opens the selected pane. `/`
 re-edits the query; Escape leaves results for normal navigation. The original
 terminal stays visible below the search panel. New panes do not join a frozen
 list; deleted targets are removed rather than replaced by unrelated panes.
+
+## Prototype activities, panels and Pi
+
+The catalog contains `activities` and `containers`. Each `on` lists its ordered
+`run` entries. Welcome runs on pane creation. Script activity paths resolve from
+the catalog. Treat catalogs with scripts as trusted code, not just data. Missing
+scripts warn without removing their definitions. Do not install scripts for a user.
+
+Navigation overlays the terminal. Home/End jump to workspace/active pane. Space
+marks panes or windows; d/y cut/copy them; p/P paste after/before, or append/prepend
+at the parent. Escape clears marks. Cut preserves a process inside its session;
+copy starts fresh terminals. Command+j opens visits; J/K reorder that list only.
+The default top and bottom containers can be moved in catalog state.
+
+Ctrl+Alt+v starts Vimcp over the whole view; add Shift for a rectangle. Move with
+hjkl/arrows. Space starts or forgets a selection. Ctrl+c or Command+c copies.
+Dragging in the mode copies on release. Escape returns to the prior view.
+
+For Pi notices, use `pi -e /absolute/path/to/plugins/pi-notify.ts` in the pane;
+`nui-yalij pi-extension` prints the bundled source. The adapter reports Pi's settled
+event. All viewers of this catalog can see the user and answer excerpts for two
+seconds. Clicking focuses the source. Never enable the extension silently.
 
 ## Safety
 
