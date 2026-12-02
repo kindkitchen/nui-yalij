@@ -862,11 +862,11 @@ fn the_terminal_around_keeps_the_history_of_the_terminal_watched() {
     tui.wait("the main screen", |tui| {
         tui.raw().contains("\x1b[<u\x1b[?1049l") && !tui.text().contains("alt-42")
     });
-    // the line typed pushed the top row away
-    assert_eq!(
-        numbers(&tui.history(), 1000),
-        (1000..=1071).collect::<Vec<_>>()
-    );
+    // the line typed pushed the top row away; the switch back to the main
+    // screen and the history it releases are two messages, so wait for both
+    tui.wait("the row the typed line pushed away", |tui| {
+        numbers(&tui.history(), 1000) == (1000..=1071).collect::<Vec<_>>()
+    });
 
     // a program clearing its history clears it around
     tui.send("printf '\\033[3J'\r");
