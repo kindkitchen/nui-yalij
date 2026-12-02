@@ -21,6 +21,7 @@ mod kdl;
 mod keys;
 mod layout;
 mod lifecycle;
+mod line_input;
 mod nav;
 mod notification;
 mod panels;

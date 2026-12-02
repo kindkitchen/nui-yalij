@@ -58,6 +58,13 @@ impl Catalog {
         self.panels.named(self.client(id)?.overlays.front()?)
     }
 
+    pub fn surface(&self, id: u64, surface: Surface) -> Option<&Panel> {
+        self.client(id)?
+            .overlays
+            .showing(&self.panels, surface)
+            .or_else(|| self.panels.first(surface))
+    }
+
     pub fn settle_panels(&mut self) {
         for c in &mut self.clients {
             if self.panels.first(Surface::Navigation).is_none() {
@@ -79,7 +86,7 @@ impl Catalog {
             .find(|c| c.id == id)
             .expect("attached");
         c.overlays.toggle(&panel.name);
-        let shown = c.overlays.shows(&self.panels, panel.surface);
+        let shown = c.overlays.showing(&self.panels, panel.surface).is_some();
         match panel.surface {
             Surface::Navigation if !shown => crate::nav::close(next),
             Surface::Navigation if next.navigation.is_none() => {
@@ -96,6 +103,7 @@ impl Catalog {
                 }
                 c.visits.open = shown;
             }
+            Surface::Empty => {}
         }
     }
 
@@ -395,6 +403,7 @@ mod tests {
                     },
                     folder: Some("/home/me".into()),
                     operation: None,
+                    caret: None,
                     search: None,
                 }),
                 representation: StateRepresentation::Fs,

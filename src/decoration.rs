@@ -22,6 +22,10 @@ use crate::{
 
 const ACTIONS: &[(&str, &[&str])] = &[
     ("panel", &["ctrl-t"]),
+    ("container:left", &["super-h"]),
+    ("container:bottom", &["super-j"]),
+    ("container:top", &["super-k"]),
+    ("container:right", &["super-l"]),
     ("left", &["h", "left"]),
     ("right", &["l", "right"]),
     ("next", &["j", "down"]),
@@ -40,7 +44,7 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("restart", &["enter"]),
     ("workspace", &["home", "ctrl-a", "super-left"]),
     ("pane", &["end", "ctrl-e", "super-right"]),
-    ("visits", &["super-j"]),
+    ("visits", &[]),
     ("raise", &["K"]),
     ("lower", &["J"]),
     ("select", &["space"]),
@@ -248,6 +252,7 @@ impl Decoration {
     pub fn bindings(&self) -> impl Iterator<Item = (&str, &[String])> {
         ACTIONS
             .iter()
+            .filter(|(name, _)| !name.starts_with("container:"))
             .filter_map(|(name, _)| Some((*name, self.keys.get(*name)?.as_slice())))
             .chain(self.container_bindings())
     }
@@ -266,7 +271,10 @@ impl Decoration {
         let action = ACTIONS
             .iter()
             .find(|(action, _)| {
-                *action != "panel" && *action != "restart" && self.binds(action, notation)
+                !action.starts_with("container:")
+                    && *action != "panel"
+                    && *action != "restart"
+                    && self.binds(action, notation)
             })?
             .0;
         let code = match action {

@@ -7,7 +7,57 @@ use ratatui::{
     text::Line,
     widgets::{Block, Clear, Paragraph},
 };
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+const MAX_WAITING: usize = 8;
+const COMPLETION: Duration = Duration::from_secs(8);
+const NOTICE: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub struct Notices {
+    current: Option<Toast>,
+    waiting: VecDeque<(Alert, Option<Place>)>,
+}
+
+impl Notices {
+    pub fn push(&mut self, alert: Alert, source: Option<Place>) {
+        if self.current.is_none() {
+            self.current = Some(Toast::new(alert, source, Instant::now()));
+        } else {
+            if self.waiting.len() == MAX_WAITING {
+                self.waiting.pop_front();
+            }
+            self.waiting.push_back((alert, source));
+        }
+    }
+
+    pub fn current(&self) -> Option<&Toast> {
+        self.current.as_ref()
+    }
+
+    pub fn dismiss(&mut self) {
+        self.advance(Instant::now());
+    }
+
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if self.current.as_ref().is_some_and(|t| t.expires <= now) {
+            self.advance(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn advance(&mut self, now: Instant) {
+        self.current = self
+            .waiting
+            .pop_front()
+            .map(|(alert, source)| Toast::new(alert, source, now));
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Alert {
@@ -27,16 +77,21 @@ impl Alert {
     }
 }
 pub struct Toast {
-    pub alert: Alert,
+    alert: Alert,
     pub source: Option<Place>,
     pub expires: Instant,
 }
 impl Toast {
-    pub fn new(alert: Alert, source: Option<Place>) -> Self {
+    fn new(alert: Alert, source: Option<Place>, now: Instant) -> Self {
+        let duration = if alert.user.is_some() {
+            COMPLETION
+        } else {
+            NOTICE
+        };
         Self {
             alert,
             source,
-            expires: Instant::now() + Duration::from_secs(2),
+            expires: now + duration,
         }
     }
     pub fn area(&self, screen: Rect) -> Rect {
@@ -49,9 +104,12 @@ impl Toast {
     pub fn draw(&self, frame: &mut Frame) {
         let a = &self.alert;
         let area = self.area(frame.area());
-        let block = Block::bordered()
+        let mut block = Block::bordered()
             .title(format!(" {} ", a.title))
             .border_style(if a.error { Color::Red } else { Color::Cyan });
+        if self.source.is_some() && area.width >= 32 {
+            block = block.title(Line::from(" click to focus ").right_aligned());
+        }
         frame.render_widget(Clear, area);
         let mut lines = Vec::new();
         if let Some(user) = &a.user {
@@ -66,5 +124,32 @@ impl Toast {
             },
         ));
         frame.render_widget(Paragraph::new(lines).block(block), area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_has_eight_seconds_even_after_waiting() {
+        let mut notices = Notices::default();
+        notices.push(Alert::warning("first"), None);
+        let when = notices.current().unwrap().expires;
+        let place = Place { session: 1, uid: 2 };
+        notices.push(
+            Alert {
+                title: "Noopi".into(),
+                user: Some("prompt".into()),
+                text: "answer".into(),
+                error: false,
+            },
+            Some(place),
+        );
+        assert!(notices.expire(when));
+        assert_eq!(notices.current().unwrap().source, Some(place));
+        assert!(!notices.expire(when + Duration::from_secs(7)));
+        assert!(notices.expire(when + Duration::from_secs(8)));
+        assert!(notices.current().is_none());
     }
 }

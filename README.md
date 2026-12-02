@@ -177,8 +177,11 @@ Default keys (overridable by decoration):
 
 | Where      | Key         | Action |
 |------------|-------------|--------|
-| view / panels | ctrl-t   | Open, focus, or close navigation (`t` in a pane does too) |
-| view       | esc twice / held | Open navigation (300 ms double press / 600 ms hold) |
+| view / containers | Ctrl+T | Open, raise, or close the container showing navigation (`t` in a pane does too) |
+| view / containers | Command+H/J/K/L | Toggle the left/bottom/top/right container |
+| view / containers | Esc twice | Open or raise navigation without closing other containers (300 ms) |
+| view       | Esc held    | Open navigation (600 ms) |
+| container  | i / Esc     | Show its own shell / hide it and return to normal content |
 | view       | enter       | Restart the focused stopped/exited terminal |
 | navigation | [ / ]       | Show the previous/next representation |
 | navigation | h/l, ←/→    | Focus the section left/right |
@@ -191,7 +194,7 @@ Default keys (overridable by decoration):
 | native | StartLine / EndLine | Jump to the parent workspace / its active pane. Home/End, Ctrl+A/E and Command+Left/Right work by default. |
 | native | Space, d, y | Select panes or windows; cut or copy the selection (or hovered item) |
 | native | p / P | Paste after / before a sibling, or at the end / start of its parent |
-| anywhere | Command+j | Toggle this instance's visiting stack, the selected pane previewed on the right; j/k browse, J/K reorder, Enter visits |
+| visits | j/k, J/K, Enter | Browse, reorder, or enter a visited pane |
 | anywhere | Ctrl+Alt+v | Enter Vimcp with no selection (the old shifted shortcut also enters without selecting) |
 | Vimcp | h/j/k/l, arrows | Move across the frozen view |
 | Vimcp | v or Command+d / Shift+v or Command+v | Select linear text / select a rectangle |
@@ -202,6 +205,11 @@ Default keys (overridable by decoration):
 Adding creates one of every child level down to a new shell, in the hovered
 terminal's directory. Enter takes a typed name and continues naming the next
 level; esc keeps the remaining automatic names (`workspace-2`, `window-1`, etc.).
+
+Rename, create, and search use the same editor. Left/Right moves the caret by
+one grapheme. Home/End, Ctrl+A/E, or Command+Left/Right goes to the start/end.
+Delete removes the next grapheme; Backspace removes the previous one.
+Ctrl+U clears the field. Paste inserts at the caret.
 
 Removing cascades through empty containers and drops terminals no pane shows
 anymore. Stopping keeps structure; enter restarts the terminal.
@@ -261,8 +269,8 @@ match different fields), `|` alternatives, `'text` exact substring, `^text`
 prefix, `text$` suffix and `!text` exclusion. For example, `work src$ !logs`
 finds panes under a matching workspace/session and path, excluding log panes.
 
-- **Typing:** Backspace deletes, Ctrl-U clears, paste updates the query;
-  Escape cancels back to normal navigation.
+- **Typing:** Edit anywhere in the query, as in a name prompt. Escape cancels
+  back to normal navigation.
 - **Enter freezes the list** and focuses its results, without entering a pane.
   j/k or arrows browse; another Enter opens the selected pane.
 - `/` re-edits the query; Escape leaves the results for normal navigation.
@@ -356,6 +364,8 @@ activities {
 containers {
     container top edge=top height=50 shows=navigation
     container bottom edge=bottom height=35 shows=visits
+    container left edge=left width=35 shows=empty
+    container right edge=right width=35 shows=empty
 }
 ```
 
@@ -371,19 +381,25 @@ containers {
   selected `NUI_YALIJ_CONFIG`. When the event has a source, `NUI_YALIJ_SESSION`,
   `NUI_YALIJ_PANE`, and `NUI_YALIJ_TERMINAL` identify that source.
   Do not open an untrusted catalog.
-- **Placement is separate from content.** Give each container a unique name, a
-  `top` or `bottom` edge, a percentage height (1–100), and a surface to show.
-  Every container has a border unless it sets `border=#false`. A block left
-  exactly as 0.5.1 wrote it follows the current defaults; an edited block keeps
-  every setting it states. Each stays at its own coordinates,
-  even when they overlap. The base terminal never shrinks.
+- **Placement is separate from content.** Give each container a unique name
+  and an edge. Set `height` for top/bottom or `width` for left/right, from
+  1 to 100 percent. Show `navigation`, `visits`, or `empty` (the default
+  when `shows` is omitted). A container has a border unless it sets
+  `border=#false`. Untouched 0.5.1/0.5.2 default blocks gain the two sides.
+  Edited blocks keep the containers they define. Panels overlap without
+  moving or shrinking the base terminal.
 - **Only the front container takes input.** Its title starts with `▸`; its
   border, if enabled, is thick and uses the accent color. A shortcut opens a
   closed container, raises an open one, or closes it if it is already in front.
   Closing reveals the previous one with its cursor or prompt intact.
-  `panel` and `visits` target the first container for each surface. To bind a
-  specific container, use e.g. `keys { "container:extra" f2 }` in decoration.
+  `panel` and `visits` target the open container for the surface, or the
+  first one that holds it. To rebind navigation and a named container
+  separately, use e.g. `keys { panel f1; "container:extra" f2 }` in decoration.
   Client presence records open names back-to-front, e.g. `overlays bottom top`.
+- **Each container has one private shell.** Press `i` in normal mode to open
+  it in the current pane's directory. Escape hides it without stopping it.
+  Closing a container also hides its shell. Enter `exit` to end the shell.
+  Other viewers can't see it. It is not saved and ends on disconnect.
 - **Visits are decorated as navigation.** A tab counts them, the visited panes
   fill the left half, and the right half previews the selected pane's terminal,
   as navigation previews the hovered pane. The keys are on the status line.
@@ -410,22 +426,20 @@ Dragging across cells copies on mouse release in Vimcp and panels. Set
 The default, `mouse native`, leaves ordinary terminal selection and the scroll
 wheel to the outer terminal when no interactive overlay needs the mouse.
 
-Notifications appear at the top right for two seconds. Clicking a notice with a
-source enters that pane. The optional Pi adapter sends a ready/error notice only
-when the run settles, not after each tool call or before a retry. The last user
-text is blue. The final answer is green. **Every connected instance in the same
-catalog can see those excerpts.** They are not written to the catalog. Only
-the terminal's active capability (`agent=pi`) is session state.
+Pi and Noopi completion notices appear at the top right for eight seconds each.
+If several arrive at once, they queue. A click dismisses the notice and focuses
+the source pane, even in another session. The last user text is blue; the final
+answer is green. **Every connected instance in the same catalog can see those
+excerpts.** They are not saved to the catalog or forwarded to the desktop.
+Only the active capability (`agent=pi` or `agent=noopi`) is session state.
 
-In a pane, start Pi with its extension. Use an absolute path to this checkout:
-
-```nu
-pi -e /absolute/path/to/nui-yalij/plugins/pi-notify.ts
-```
-
-For a packaged binary, `nui-yalij pi-extension` prints the same extension. It is
-not installed into Pi automatically. The adapter uses Pi's `agent_settled` event
-and needs a version that provides it. No transcript or terminal screen is scraped.
+Start `pi` or `noopi` normally inside a pane. The session's launchers load the
+bundled extension without editing Pi settings. The adapter uses Pi's
+`agent_settled` event, not per-tool events, and needs a Pi version that provides
+it. No transcript or terminal screen is scraped. Use `--no-extensions` to opt
+out. If an alias or absolute path bypasses the launcher, pass
+`-e /absolute/path/to/plugins/pi-notify.ts` yourself.
+`nui-yalij pi-extension` prints the bundled source.
 
 ### Old state files
 
@@ -502,21 +516,24 @@ lists accumulate, later entries take precedence, and duplicate paths load
 once. Paths are relative to **their decoration file**, or start with `~/`.
 Unknown nodes, actions, properties, keys and colors are errors.
 
-Escape gestures apply only in the terminal view and **open**, never toggle,
-navigation. `double-escape-ms` and `hold-escape-ms` take integers from 0 to
-60000 milliseconds; **0 disables that gesture independently**. For example:
+Escape gestures **open or raise**, never toggle, navigation. Double Escape
+works in the terminal view and containers. Hold works only in the terminal view.
+`double-escape-ms` and `hold-escape-ms` take integers from 0 to 60000 milliseconds;
+**0 disables that gesture independently**. For example:
 
 ```kdl
 // Double Escape off; hold for 800 ms instead. ctrl-t still works.
 gestures double-escape-ms=0 hold-escape-ms=800
 ```
 
-The first Escape is sent to the program immediately, keeping ordinary Escape
-responsive. Precise holds require the outer terminal's kitty keyboard repeat/
+The main pane receives the first Escape immediately. In a container shell,
+the first Escape hides the shell immediately. In a normal container, a single
+Escape waits out the double-press window so a double press keeps the stack.
+Precise holds require the outer terminal's kitty keyboard repeat/
 release reports, which the client now requests. Other terminals use a recent
 auto-repeat burst: no repeat means no detectable hold, and rapid presses cannot
 always be distinguished from repeats. `ctrl-t` remains the portable fallback.
-Gestures never run in navigation/search or rename/create prompts.
+Vimcp retains its own Escape behavior.
 
 A profile decorates its instance; it cannot impose active windows, layout names or
 other session state. Attaching/reloading a profile never runs its automatic

@@ -124,7 +124,9 @@ pub(crate) fn navigation(navigation: &Navigation) -> KdlNode {
     for level in Level::ALL {
         node = node.prop(level.name(), index(cursor.get(level)));
     }
-    node = node.option("folder", navigation.folder.as_deref());
+    node = node
+        .option("folder", navigation.folder.as_deref())
+        .option("caret", navigation.caret.map(|i| i as i128));
     if let Some(search) = &navigation.search {
         let mut child = self::node("search")
             .arg(search.query.as_str())
@@ -441,6 +443,7 @@ impl<'a> Decoder<'a> {
                 "tab",
                 "pane",
                 "folder",
+                "caret",
             ],
         )?;
         let focus = entries.string("focus")?.unwrap_or_else(|| "pane".into());
@@ -489,6 +492,7 @@ impl<'a> Decoder<'a> {
             cursor,
             folder: entries.string("folder")?,
             operation,
+            caret: entries.number("caret")?,
             search,
         })
     }
@@ -632,6 +636,7 @@ mod tests {
             operation: Some(Operation::Rename {
                 input: "draft".into(),
             }),
+            caret: Some(0),
             search: None,
         });
         nui.message = Some("hello".into());

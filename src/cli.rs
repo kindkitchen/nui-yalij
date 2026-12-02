@@ -37,7 +37,7 @@ commands:
   reload             reload global/profile decoration and plugin files
   config [path|show|init|check] inspect, create (--apply) or validate configuration
   skill              print the bundled agent skill (Markdown) without writing files
-  pi-extension       print the optional Pi notification extension
+  pi-extension       print the bundled Pi and Noopi notification extension
   kill [--apply]     observe, or stop this catalog's servers and all its clients
   server             host the session servers in the foreground
   install [<version>] [--apply] install the latest/requested crate with Cargo
@@ -312,7 +312,7 @@ pub fn run(mut options: Options) -> Result<(), String> {
     match command {
         "help" => print!("{USAGE}"),
         "version" => println!("nui-yalij {}", env!("CARGO_PKG_VERSION")),
-        "pi-extension" => print!("{}", include_str!("../plugins/pi-notify.ts")),
+        "pi-extension" => print!("{}", crate::agent::EXTENSION),
         "skill" => print!("{}", include_str!("../skills/nui-yalij/SKILL.md")),
         "config" => {
             return config::run(

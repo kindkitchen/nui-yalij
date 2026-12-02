@@ -3,6 +3,7 @@ use std::{
     fs,
     io::{Read, Write},
     num::NonZeroU16,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::{Arc, Mutex},
@@ -1333,7 +1334,7 @@ fn slash_search_is_live_then_frozen_across_sessions_without_affecting_other_clie
             .skip(ROWS as usize / 2)
             .any(|row| row.contains("original-42"))
     );
-    tui.send("remote");
+    tui.send("reote\x1b[H\x1b[C\x1b[C\x1b[200~m\x1b[201~\x1b[F");
     tui.text_is("1/2 panes");
     tui.send("z");
     tui.text_is("No matching panes");
@@ -1488,6 +1489,111 @@ fn prototype_native_shelf_and_visits_order() {
     assert_eq!(before, home.read(1));
     tui.send("\x1b");
     tui.view();
+}
+
+#[test]
+fn name_prompts_edit_in_the_middle_and_move_the_visible_cursor() {
+    let home = Home::new("prompt-caret");
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.send("\x14r\x15abcd");
+    tui.text_is("abcd");
+    let cursor = |t: &Tui| t.screen.lock().unwrap().screen().cursor_position();
+    let (row, end) = cursor(&tui);
+    tui.send("\x1b[D\x1b[D");
+    tui.wait("cursor moved two cells left", |t| {
+        cursor(t) == (row, end - 2)
+    });
+    tui.send("\x1b[3~\x1b[200~é!\x1b[201~\x1b[H<\x1b[F>\r");
+    home.wait("edited name saved", || home.read(1).contains("<abé!d>"));
+    tui.send("afrst\x1b[H\x1b[Ci\r");
+    home.wait("create uses the same input", || {
+        home.read(1).contains("first")
+    });
+}
+
+#[test]
+fn four_sides_stack_and_keep_private_shells_alive_when_hidden() {
+    let home = Home::new("container-shells");
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let watcher = Tui::start(&home, &[]);
+    watcher.prompt();
+
+    tui.send("\x1b[104;9ui");
+    tui.text_is("▸ left · Esc: normal");
+    tui.send("saved=left; printf 'LEFT_%s\\n' READY\r");
+    tui.text_is("LEFT_READY");
+    tui.send("\x1b");
+    tui.text_is("▸ left · i: terminal");
+
+    tui.send("\x1b[108;9ui");
+    tui.text_is("▸ right · Esc: normal");
+    tui.send("printf 'RIGHT_%s\\n' \x24{saved:-fresh}\r");
+    tui.text_is("RIGHT_fresh");
+    tui.send("\x1b\x1b");
+    tui.text_is("▸ top");
+    let catalog = || fs::read_to_string(home.global()).unwrap();
+    home.wait("double Escape preserves both side panels", || {
+        catalog().contains("overlays left right top")
+    });
+
+    tui.send("\x1b[106;9u");
+    tui.text_is("▸ bottom");
+    tui.send("\x1b\x1b");
+    home.wait("double Escape raises existing navigation", || {
+        catalog().contains("overlays left right bottom top")
+    });
+    tui.send("\x1b[107;9u");
+    tui.text_is("▸ bottom");
+    tui.send("\x1b[104;9ui");
+    tui.text_is("▸ left · Esc: normal");
+    tui.send("printf 'STILL_%s\\n' \"$saved\"\r");
+    tui.text_is("STILL_left");
+    tui.send("exit\r");
+    tui.text_is("▸ left · i: terminal");
+    assert!(!watcher.text().contains("STILL_left"));
+    assert!(!watcher.text().contains("▸ left"));
+    assert_eq!(home.read(1).matches("terminal 1").count(), 1);
+    assert!(!home.read(1).contains("terminal 2"));
+}
+
+#[test]
+fn the_surface_shortcut_follows_navigation_and_can_be_rebound() {
+    let home = Home::new("relocated-navigation");
+    home.write(
+        &home.global(),
+        r#"
+        catalog version=1 {
+            containers {
+                container navigator edge=right width=60 shows=navigation
+                container left edge=left width=40
+            }
+        }
+    "#,
+    );
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.send("\x14");
+    tui.text_is("▸ navigator");
+    home.write(
+        &home.config().join("decoration.kdl"),
+        r#"keys { panel f1; "container:navigator" f2 }"#,
+    );
+    home.ok(&["reload"]);
+
+    tui.send("\x1bOP");
+    tui.view();
+    tui.send("\x1bOQi");
+    tui.text_is("▸ navigator · Esc: normal");
+    tui.send("\x1bOP");
+    tui.text_is("▸ navigator · i: terminal");
+    tui.text_is(" native ");
+    tui.send("\x1b[104;9u");
+    tui.text_is("▸ left");
+    tui.send("\x1b\x1b");
+    tui.text_is("▸ navigator");
+    tui.text_is("· left");
 }
 
 #[test]
@@ -1669,43 +1775,59 @@ fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
 }
 
 #[test]
-fn prototype_pi_notice_expires_and_click_enters_its_origin() {
-    let home = Home::new("pi-notice");
+fn launchers_send_queued_pi_and_noopi_notices_to_other_sessions() {
+    let home = Home::new("agent-notices");
+    for name in ["pi", "noopi"] {
+        let path = home.dir.join("agents").join(name);
+        home.write(
+            &path,
+            r#"#!/bin/sh
+if [ "$1" = "--no-extensions" ]; then
+    printf 'PLAIN_%s\n' "${0##*/}"
+    exit 0
+fi
+[ "$1" = "-e" ] && [ -f "$2" ] && [ "$3" = "fixture" ] || exit 1
+grep -q agent_settled "$2" || exit 1
+[ "$NUI_YALIJ_AGENT" = "${0##*/}" ] || exit 1
+printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
+    '{"event":"settled","error":false,"user":"question-blue","answer":"answer-green"}'
+"#,
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let mut source = Tui::start(&home, &["attach", "work"]);
     source.prompt();
     let mut other = Tui::start(&home, &["attach", "other"]);
     other.prompt();
-    let send = |t: &mut Tui, body: &str| {
-        t.send(&format!(
-            "printf '\\033]777;nui-agent;pi;%s\\007' '{body}'\r"
-        ))
-    };
-    send(&mut source, r#"{"event":"start"}"#);
-    home.wait("registered Pi capability", || {
-        home.read(1).contains("agent=pi")
-    });
-    let payload =
-        r#"{"event":"settled","error":false,"user":"question-blue","answer":"answer-green"}"#;
-    send(&mut source, payload);
+    other.send("\x1b[104;9u\x14");
+    other.text_is("▸ top");
+    // Install no global extension. Resolve the real command from the live pane's path.
+    source.send("PATH=\"$PATH:$HOME/agents\"; export PATH; pi --no-extensions\r");
+    source.text_is("PLAIN_pi");
+    assert!(!other.text().contains("pi · Info"));
+    source.send("pi fixture; noopi fixture\r");
     other.text_is("pi · Info");
     other.text_is("question-blue");
     other.text_is("answer-green");
-    other.wait("two second expiry", |t| !t.text().contains("pi · Info"));
-    send(&mut source, payload);
-    other.text_is("pi · Info");
-    other.send("\x1b[<0;105;1M\x1b[<0;105;1m");
+    let click = "\x1b[<0;105;1M\x1b[<0;105;1m";
+    other.send(click);
     home.wait("click attaches only this client to work", || {
         home.ok(&["list"])
             .lines()
             .any(|s| s.starts_with("work ") && s.ends_with("clients: 2"))
+    });
+    other.text_is("noopi · Info");
+    other.send(click);
+    other.wait("click clears the notice and containers", |t| {
+        let text = t.text();
+        !text.contains("noopi · Info") && !text.contains("▸ top") && !text.contains("▸ left")
     });
     assert!(
         !fs::read_to_string(home.global())
             .unwrap()
             .contains("question-blue")
     );
-    send(&mut source, r#"{"event":"end"}"#);
-    home.wait("unregistered", || !home.read(1).contains("agent=pi"));
+    assert!(!home.read(1).contains("answer-green"));
 }
 
 #[test]

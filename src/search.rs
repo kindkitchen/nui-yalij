@@ -3,13 +3,14 @@
 
 use std::cmp::Reverse;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent};
 use nucleo_matcher::{
     Matcher, Utf32Str,
     pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern},
 };
 
 use crate::{
+    line_input,
     nav::Outcome,
     state::{Level, Location, Nui, Search, SearchHit},
 };
@@ -54,6 +55,7 @@ impl SearchHit {
 
 pub fn start(nui: &mut Nui) {
     if let Some(nav) = &mut nui.navigation {
+        nav.caret = None;
         nav.search = Some(Search {
             editing: true,
             ..Search::default()
@@ -215,33 +217,23 @@ pub fn settle(nui: &mut Nui) {
 }
 
 pub fn key(nui: &mut Nui, key: &KeyEvent) -> Outcome {
-    let Some(search) = nui.navigation.as_mut().and_then(|nav| nav.search.as_mut()) else {
+    let Some(nav) = nui.navigation.as_mut() else {
+        return Outcome::Stay;
+    };
+    let Some(search) = nav.search.as_mut() else {
         return Outcome::Stay;
     };
     if key.code == KeyCode::Esc {
-        nui.navigation.as_mut().unwrap().search = None;
+        nav.search = None;
+        nav.caret = None;
         return Outcome::Stay;
     }
     if search.editing {
-        match key.code {
-            KeyCode::Enter => {
-                search.editing = false;
-                return Outcome::Stay;
-            }
-            KeyCode::Backspace => {
-                search.query.pop();
-            }
-            KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => search.query.clear(),
-            KeyCode::Char(c)
-                if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                ) =>
-            {
-                search.query.push(c)
-            }
-            _ => return Outcome::Stay,
+        if key.code == KeyCode::Enter {
+            search.editing = false;
+        } else if line_input::key(&mut search.query, &mut nav.caret, key) {
+            refresh(nui);
         }
-        refresh(nui);
     } else {
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
@@ -270,15 +262,10 @@ pub fn key(nui: &mut Nui, key: &KeyEvent) -> Outcome {
 }
 
 pub fn paste(nui: &mut Nui, text: &str) {
-    if let Some(search) = nui
-        .navigation
-        .as_mut()
-        .and_then(|nav| nav.search.as_mut())
-        .filter(|search| search.editing)
+    if let Some(nav) = nui.navigation.as_mut()
+        && let Some(search) = nav.search.as_mut().filter(|search| search.editing)
+        && line_input::insert(&mut search.query, &mut nav.caret, text)
     {
-        search
-            .query
-            .extend(text.chars().filter(|c| !c.is_control()));
         refresh(nui);
     }
 }
@@ -286,6 +273,8 @@ pub fn paste(nui: &mut Nui, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::KeyModifiers;
+
     use crate::{
         nav,
         state::{Pane, tests::sample},

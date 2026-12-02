@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::{
+    agent,
     app::Event,
     decoration::{Layer, Library},
     global, kdl,
@@ -252,20 +253,32 @@ impl SessionServer {
     }
 }
 
-/// The scripts of the commands `names` in `dir`, and nothing else.
+/// The managed pane commands and agent launchers, only on the pane's path.
 fn commands(dir: &Path, names: &BTreeSet<String>) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
-    let program = program
-        .to_str()
-        .ok_or("non-UTF8 program path")?
-        .replace('\'', r"'\''");
+    let quoted = |path: &Path| {
+        path.to_str()
+            .map(|s| s.replace('\'', r"'\''"))
+            .ok_or("program and state paths must be Unicode")
+    };
+    let program = quoted(&program)?;
+    let extension = dir.join(agent::EXTENSION_FILE);
+    let ext = quoted(&extension)?;
     mkdir(dir)?;
     let failed = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     for entry in fs::read_dir(dir).map_err(|error| failed(dir, error))? {
         let path = entry.map_err(|error| failed(dir, error))?.path();
         let known = path.file_name().and_then(|name| name.to_str());
-        if !known.is_some_and(|name| names.contains(name)) {
+        if !known.is_some_and(|name| {
+            names.contains(name) || agent::NAMES.contains(&name) || name == agent::EXTENSION_FILE
+        }) {
             fs::remove_file(&path).map_err(|error| failed(&path, error))?;
+        }
+    }
+    write_command(&extension, agent::EXTENSION, 0o600)?;
+    for provider in agent::NAMES {
+        if !names.contains(provider) {
+            write_command(&dir.join(provider), &agent::launcher(provider, &ext), 0o700)?;
         }
     }
     for name in names {
@@ -274,14 +287,18 @@ fn commands(dir: &Path, names: &BTreeSet<String>) -> Result<(), String> {
         let script = format!(
             "#!/bin/sh\n# nui-yalij: a command of decoration, inside the terminals of a session\nexec '{program}' call '{name}'\n"
         );
-        if fs::read_to_string(&path).is_ok_and(|known| known == script) {
-            continue;
-        }
-        fs::write(&path, script)
-            .and_then(|()| fs::set_permissions(&path, fs::Permissions::from_mode(0o700)))
-            .map_err(|error| failed(&path, error))?;
+        write_command(&path, &script, 0o700)?;
     }
     Ok(())
+}
+
+fn write_command(path: &Path, script: &str, mode: u32) -> Result<(), String> {
+    if fs::read_to_string(path).is_ok_and(|known| known == script) {
+        return Ok(());
+    }
+    fs::write(path, script)
+        .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(mode)))
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 impl Drop for SessionServer {

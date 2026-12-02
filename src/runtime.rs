@@ -182,7 +182,7 @@ impl Runtime {
         facts
     }
 
-    fn spawn(&mut self, terminal: &Terminal) -> Result<(), String> {
+    pub fn spawn(&mut self, terminal: &Terminal) -> Result<(), String> {
         let (rows, cols) = self
             .processes
             .get(&terminal.id)
@@ -212,9 +212,16 @@ impl Runtime {
             command.env("NUI_YALIJ_STATE", global);
             command.env("NUI_YALIJ_SESSION", self.owner.to_string());
             command.env("NUI_YALIJ_TERMINAL", terminal.id.to_string());
+        } else {
+            // Container shells are not placements in a session.
+            for name in ["NUI_YALIJ_STATE", "NUI_YALIJ_SESSION", "NUI_YALIJ_TERMINAL"] {
+                command.env_remove(name);
+            }
         }
         if let Some(config) = &self.config {
             command.env("NUI_YALIJ_CONFIG", config);
+        } else {
+            command.env_remove("NUI_YALIJ_CONFIG");
         }
         if let Some(bin) = &self.bin {
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -329,6 +336,27 @@ impl Runtime {
             let mut writer = lock(&live.writer);
             let _ = writer.write_all(bytes).and_then(|()| writer.flush());
         }
+    }
+
+    pub fn paste(&self, id: u64, text: &str) {
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self
+            .screen(id)
+            .is_some_and(|s| lock(s).screen().bracketed_paste())
+        {
+            self.write(id, format!("\x1b[200~{text}\x1b[201~").as_bytes());
+        } else {
+            self.write(id, text.as_bytes());
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        if let Some(mut process) = self.processes.remove(&id)
+            && let Some(ended) = process.stop()
+        {
+            self.retiring.push(ended);
+        }
+        self.retiring.retain(|ended| !ended.load(Ordering::Acquire));
     }
 
     /// How the program of a terminal wants its keys.

@@ -14,6 +14,7 @@ use ratatui::{
 use crate::decoration::{Decoration, Theme};
 use crate::folders::{self, Item, Tree, View};
 use crate::layout::{Draw, Scene, Shown};
+use crate::line_input;
 use crate::runtime::{Screens, lock};
 use crate::state::{
     Level, Location, Navigation, Nui, Operation, Search, StateRepresentation, Status, Terminal,
@@ -75,11 +76,17 @@ pub fn container(
     area: Rect,
     panel: &crate::panels::Panel,
     active: bool,
+    terminal: bool,
     d: &Decoration,
 ) -> Rect {
     frame.render_widget(Clear, area);
     let mark = if active { "▸" } else { "·" };
-    let title = format!(" {mark} {} ", panel.name);
+    let hint = if terminal {
+        "Esc: normal"
+    } else {
+        "i: terminal"
+    };
+    let title = format!(" {mark} {} · {hint} ", panel.name);
     let style = if active {
         Style::new().fg(d.theme.accent).bold()
     } else {
@@ -100,6 +107,31 @@ pub fn container(
     let inner = block.inner(area);
     frame.render_widget(block, area);
     inner
+}
+
+pub fn panel_size(area: Rect, panel: &crate::panels::Panel) -> (u16, u16) {
+    let edge = u16::from(panel.border());
+    (
+        area.height.saturating_sub(1 + edge),
+        area.width.saturating_sub(2 * edge),
+    )
+}
+
+pub fn panel_terminal(
+    frame: &mut Frame,
+    area: Rect,
+    screen: &crate::runtime::Screen,
+    active: bool,
+) {
+    let parser = lock(screen);
+    let screen = parser.screen();
+    let cursor = draw_screen(frame.buffer_mut(), area, screen, false);
+    if active
+        && !screen.hide_cursor()
+        && let Some(cursor) = cursor
+    {
+        frame.set_cursor_position(cursor);
+    }
 }
 
 /// Creation help is an overlay. It never writes help text to a shared terminal.
@@ -177,7 +209,15 @@ pub fn navigation_in(
     };
     frame.render_widget(Clear, top);
     if let Some(search) = &navigation.search {
-        search_panel(frame, nui, runtime, search, top, decoration, active);
+        search_panel(
+            frame,
+            nui,
+            runtime,
+            (search, navigation.caret),
+            top,
+            decoration,
+            active,
+        );
         return;
     }
     let [bar, sections, status] = Layout::vertical([
@@ -254,7 +294,7 @@ fn search_panel(
     frame: &mut Frame,
     nui: &Nui,
     runtime: &impl Screens,
-    search: &Search,
+    (search, caret): (&Search, Option<usize>),
     area: Rect,
     decoration: &Decoration,
     active: bool,
@@ -356,17 +396,17 @@ fn search_panel(
         buffer.set_stringn(count.x, count.y, counter, count.width as usize, theme.muted);
         if !input.is_empty() {
             let prefix = if search.editing { "/ " } else { "Search / " };
-            let text = format!(
-                "{prefix}{}",
-                tail(
-                    &search.query,
-                    input.width.saturating_sub(prefix.len() as u16 + 1)
-                )
-            );
+            let room = input.width.saturating_sub(prefix.len() as u16);
+            let (shown, cell) = line_input::view(&search.query, caret, room);
+            let text = if search.editing {
+                format!("{prefix}{shown}")
+            } else {
+                format!("{prefix}{}", tail(&search.query, room))
+            };
             buffer.set_stringn(input.x, input.y, &text, input.width as usize, theme.accent);
             if active && search.editing {
                 frame.set_cursor_position((
-                    input.x + (Line::raw(text).width() as u16).min(input.width - 1),
+                    input.x + (prefix.len() as u16 + cell).min(input.width - 1),
                     input.y,
                 ));
             }
@@ -928,16 +968,8 @@ fn prompt(
     let width = column.width.max(32).min(top.width);
     let y = (row + 1).min(top.bottom() - 3);
     let popup = Rect::new(column.x.min(top.right() - width), y, width, 3);
-    // the end of a long input stays in sight
-    let room = width.saturating_sub(3) as usize;
-    let shown: String = input
-        .chars()
-        .skip(input.chars().count().saturating_sub(room))
-        .collect();
-    let cursor = Position::new(
-        popup.x + 1 + Line::raw(shown.as_str()).width() as u16,
-        popup.y + 1,
-    );
+    let (shown, cell) = line_input::view(input, navigation.caret, width - 2);
+    let cursor = Position::new(popup.x + 1 + cell, popup.y + 1);
     frame.render_widget(Clear, popup);
     frame.render_widget(
         Paragraph::new(shown).block(popup_block(title, theme)),
@@ -1194,6 +1226,7 @@ mod tests {
                             cursor: Location::default(),
                             folder: folder.map(Into::into),
                             operation: operation.clone(),
+                            caret: None,
                             search: None,
                         });
                         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -1240,6 +1273,7 @@ mod tests {
                 cursor: top,
                 folder: None,
                 operation: None,
+                caret: None,
                 search: None,
             });
             draw(&nui, &Decoration::default(), 120, 20).1
@@ -1348,6 +1382,7 @@ mod tests {
                 cursor,
                 folder: folder.map(Into::into),
                 operation: None,
+                caret: None,
                 search: None,
             });
         };

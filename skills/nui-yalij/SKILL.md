@@ -167,7 +167,8 @@ keys, or gestures: those files are authoritative shared session state.
 
 ## Navigation and search
 
-`ctrl-t`, double Escape, held Escape, or `t` inside a pane opens navigation.
+`ctrl-t`, double Escape, held Escape in the main view, or `t` inside a pane
+opens navigation. Double Escape also raises navigation from a container.
 `[`/`]` switch native hierarchy and filesystem representations. `h/j/k/l` or
 arrows move; Enter enters; Escape returns to the original attachment.
 `r`, `a`, `x`, `s` rename/add/remove/stop in native navigation.
@@ -181,8 +182,10 @@ case (uppercase makes a term case-sensitive). Space-separated terms are ANDed
 and may match different fields; `|` joins alternative terms. `'text` is exact
 substring, `^text` prefix, `text$` suffix, and `!text` excludes matching fields.
 
-While typing: Backspace deletes, Ctrl-U clears, pasted text updates the query,
-Escape cancels, and **Enter freezes the result list**, not opens a pane.
+Rename, create, and search share an editor. Left/Right and Home/End move the
+caret. Backspace/Delete removes the previous/next grapheme. Ctrl+U clears and
+paste inserts at the caret. Escape cancels search and **Enter freezes the
+result list**, not opens a pane.
 Then j/k or arrows browse and another Enter opens the selected pane. `/`
 re-edits the query; Escape leaves results for normal navigation. The original
 terminal stays visible below the search panel. New panes do not join a frozen
@@ -198,15 +201,21 @@ scripts warn without removing their definitions. Do not install scripts for a us
 Navigation overlays the terminal. StartLine/EndLine (Home/End, Ctrl+A/E or Command+Left/Right) jump to workspace/active pane. Space
 marks panes or windows; d/y cut/copy them; p/P paste after/before, or append/prepend
 at the parent. Escape clears marks. Cut preserves a process inside its session;
-copy starts fresh terminals. Command+j opens visits: the list on the left, the selected pane previewed on the right; J/K reorder that list only.
-The front container has a `▸` marker. Toggle another to raise it; toggle the front one to close it. Containers are framed unless they set `border=#false`; a block left as 0.5.1 wrote it follows the defaults. Bind a named placement in decoration with `keys { "container:extra" f2 }`.
+copy starts fresh terminals. Command+H/J/K/L toggles the left/bottom/top/right
+container. The bottom shows visits by default; J/K reorder that list only.
+The front has a `▸` marker. Toggle another to raise it; toggle the front one to
+close it. Side containers use `width`; top/bottom use `height`. Rebind
+navigation and named placements separately with
+`keys { panel f1; "container:extra" f2 }`. Press `i` to show a container's
+private shell. Escape hides it without stopping it. Shells end on disconnect.
 
 Ctrl+Alt+v enters Vimcp with no selection. Move with hjkl/arrows. Select linear text with v or Command+d, or a rectangle with Shift+v or Command+v. Repeating the command keeps the anchor. Ctrl+c or Command+c copies. Dragging copies on release. Escape clears the selection first, then leaves Vimcp.
 
-For Pi notices, use `pi -e /absolute/path/to/plugins/pi-notify.ts` in the pane;
-`nui-yalij pi-extension` prints the bundled source. The adapter reports Pi's settled
-event. All viewers of this catalog can see the user and answer excerpts for two
-seconds. Clicking focuses the source. Never enable the extension silently.
+Normal `pi` and `noopi` launches inside panes load the bundled notice adapter.
+`nui-yalij pi-extension` prints its source. Each settled run shows a clickable
+notice for eight seconds. Everyone attached to that catalog can see the user
+and answer excerpts. No global Pi settings are changed. `--no-extensions`
+opts out.
 
 ## Safety
 

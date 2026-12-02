@@ -13,42 +13,95 @@ use std::collections::HashSet;
 pub enum Surface {
     Navigation,
     Visits,
+    Empty,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Edge {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    fn dimension(self) -> &'static str {
+        match self {
+            Self::Top | Self::Bottom => "height",
+            Self::Left | Self::Right => "width",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panel {
     pub name: String,
-    /// Unset follows the default, so a later default still reaches it.
     border: Option<bool>,
-    bottom: bool,
+    edge: Edge,
     percent: u16,
     pub surface: Surface,
 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panels(pub Vec<Panel>);
+
 impl Panel {
-    /// Every container is framed unless its placement says otherwise.
     pub fn border(&self) -> bool {
         self.border.unwrap_or(true)
     }
+
+    pub fn area(&self, area: Rect) -> Rect {
+        let scale = |size| {
+            ((u32::from(size) * u32::from(self.percent) / 100) as u16)
+                .max(1)
+                .min(size)
+        };
+        let (w, h) = match self.edge {
+            Edge::Top | Edge::Bottom => (area.width, scale(area.height)),
+            Edge::Left | Edge::Right => (scale(area.width), area.height),
+        };
+        let x = if self.edge == Edge::Right {
+            area.right() - w
+        } else {
+            area.x
+        };
+        let y = if self.edge == Edge::Bottom {
+            area.bottom() - h
+        } else {
+            area.y
+        };
+        Rect::new(x, y, w, h)
+    }
 }
+
 impl Default for Panels {
     fn default() -> Self {
-        Self(vec![
-            Panel {
-                name: "top".into(),
-                bottom: false,
+        Self(
+            [
+                (Edge::Top, 50, Surface::Navigation),
+                (Edge::Bottom, 35, Surface::Visits),
+                (Edge::Left, 35, Surface::Empty),
+                (Edge::Right, 35, Surface::Empty),
+            ]
+            .into_iter()
+            .map(|(edge, percent, surface)| Panel {
+                name: edge.name().into(),
+                edge,
                 border: None,
-                percent: 50,
-                surface: Surface::Navigation,
-            },
-            Panel {
-                name: "bottom".into(),
-                bottom: true,
-                border: None,
-                percent: 35,
-                surface: Surface::Visits,
-            },
-        ])
+                percent,
+                surface,
+            })
+            .collect(),
+        )
     }
 }
 impl Panels {
@@ -58,8 +111,8 @@ impl Panels {
             .fold(node("containers"), |n, p| {
                 let mut c = node("container")
                     .arg(p.name.as_str())
-                    .prop("edge", if p.bottom { "bottom" } else { "top" })
-                    .prop("height", i128::from(p.percent));
+                    .prop("edge", p.edge.name())
+                    .prop(p.edge.dimension(), i128::from(p.percent));
                 if let Some(border) = p.border {
                     c = c.prop("border", border);
                 }
@@ -69,6 +122,7 @@ impl Panels {
                         match p.surface {
                             Surface::Navigation => "navigation",
                             Surface::Visits => "visits",
+                            Surface::Empty => "empty",
                         },
                     )
                     .0,
@@ -81,32 +135,33 @@ impl Panels {
         let mut panels = Vec::new();
         let mut names = HashSet::new();
         for p in children(n) {
-            check(
-                p,
-                "container",
-                &["edge", "height", "shows", "border"],
-                &[],
-                1,
-            )?;
+            let edge = match p.get("edge").and_then(|v| v.as_string()) {
+                Some("top") => Edge::Top,
+                Some("bottom") => Edge::Bottom,
+                Some("left") => Edge::Left,
+                Some("right") => Edge::Right,
+                _ => return Err("container edge must be top, bottom, left or right".into()),
+            };
+            let size = edge.dimension();
+            check(p, "container", &["edge", size, "shows", "border"], &[], 1)?;
             let name = arg(p)?;
             if !names.insert(name) {
                 return Err(format!("duplicate container {name}"));
             }
-            let bottom = match p.get("edge").and_then(|v| v.as_string()) {
-                Some("top") => false,
-                Some("bottom") => true,
-                _ => return Err("container edge must be top or bottom".into()),
-            };
             let percent = p
-                .get("height")
+                .get(size)
                 .and_then(|v| v.as_integer())
                 .filter(|n| (1..=100).contains(n))
-                .ok_or("container height is a percentage from 1 to 100")?
+                .ok_or_else(|| format!("container {size} is a percentage from 1 to 100"))?
                 as u16;
-            let surface = match p.get("shows").and_then(|v| v.as_string()) {
-                Some("navigation") => Surface::Navigation,
-                Some("visits") => Surface::Visits,
-                _ => return Err("container shows navigation or visits".into()),
+            let surface = match p.get("shows") {
+                None => Surface::Empty,
+                Some(v) => match v.as_string() {
+                    Some("navigation") => Surface::Navigation,
+                    Some("visits") => Surface::Visits,
+                    Some("empty") => Surface::Empty,
+                    _ => return Err("container shows navigation, visits or empty".into()),
+                },
             };
             let border = p
                 .get("border")
@@ -115,31 +170,25 @@ impl Panels {
             panels.push(Panel {
                 name: name.into(),
                 border,
-                bottom,
+                edge,
                 percent,
                 surface,
             });
         }
-        // 0.5.1 wrote its defaults out, a borderless visits container among
-        // them; an untouched block of those follows the defaults of today.
-        let written = [
-            ("top", false, 50, Surface::Navigation, true),
-            ("bottom", true, 35, Surface::Visits, false),
-        ];
-        if panels.len() == written.len()
-            && panels
-                .iter()
-                .zip(written)
-                .all(|(p, (name, bottom, percent, surface, border))| {
-                    p.name == name
-                        && p.bottom == bottom
-                        && p.percent == percent
-                        && p.surface == surface
-                        && p.border == Some(border)
+        // 0.5.1 and 0.5.2 wrote their two defaults out. Only an untouched
+        // block of either kind follows today's four sides.
+        let defaults = Self::default();
+        if let [top, bottom] = panels.as_slice() {
+            let borders = (top.border, bottom.border);
+            if (borders == (None, None) || borders == (Some(true), Some(false)))
+                && panels.iter().zip(&defaults.0).all(|(p, d)| {
+                    p.name == d.name
+                        && p.edge == d.edge
+                        && p.percent == d.percent
+                        && p.surface == d.surface
                 })
-        {
-            for p in &mut panels {
-                p.border = None;
+            {
+                return Ok(defaults);
             }
         }
         Ok(Self(panels))
@@ -155,15 +204,7 @@ impl Panels {
             .iter()
             .filter_map(|name| {
                 let p = self.named(name)?;
-                let height = ((u32::from(area.height) * u32::from(p.percent) / 100) as u16)
-                    .max(1)
-                    .min(area.height);
-                let y = if p.bottom {
-                    area.bottom() - height
-                } else {
-                    area.y
-                };
-                Some((p, Rect::new(area.x, y, area.width, height)))
+                Some((p, p.area(area)))
             })
             .collect()
     }
@@ -177,16 +218,25 @@ impl Open {
     pub fn front(&self) -> Option<&str> {
         self.0.last().map(String::as_str)
     }
-    pub fn shows(&self, panels: &Panels, surface: Surface) -> bool {
+    pub fn showing<'a>(&self, panels: &'a Panels, surface: Surface) -> Option<&'a Panel> {
         self.0
             .iter()
-            .any(|name| panels.named(name).is_some_and(|p| p.surface == surface))
+            .rev()
+            .filter_map(|name| panels.named(name))
+            .find(|p| p.surface == surface)
+    }
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.iter().any(|n| n == name)
+    }
+    pub fn raise(&mut self, name: &str) {
+        self.0.retain(|n| n != name);
+        self.0.push(name.into());
     }
     pub fn toggle(&mut self, name: &str) {
-        let closing = self.front() == Some(name);
-        self.0.retain(|n| n != name);
-        if !closing {
-            self.0.push(name.into());
+        if self.front() == Some(name) {
+            self.0.pop();
+        } else {
+            self.raise(name);
         }
     }
     /// Content can also open/close via a file edit, a plugin, or a terminal exit.
@@ -196,11 +246,12 @@ impl Open {
             panels.named(name).is_some_and(|p| match p.surface {
                 Surface::Navigation => navigation,
                 Surface::Visits => visits,
+                Surface::Empty => true,
             })
         });
         for (shown, surface) in [(navigation, Surface::Navigation), (visits, Surface::Visits)] {
             if shown
-                && !self.shows(panels, surface)
+                && self.showing(panels, surface).is_none()
                 && let Some(p) = panels.first(surface)
             {
                 self.0.push(p.name.clone());

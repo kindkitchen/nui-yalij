@@ -179,6 +179,9 @@ pub struct Navigation {
     pub folder: Option<String>,
     /// The operation waiting for approval.
     pub operation: Option<Operation>,
+    /// Byte offset in the active text field. Unset means end of line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caret: Option<usize>,
     /// A per-instance query and its captured pane list, independent of representation.
     #[serde(default)]
     pub search: Option<Search>,
@@ -901,26 +904,31 @@ impl Nui {
         }
     }
 
-    /// Go into the pane at `at`: it becomes the location of the person, and its
-    /// terminal runs.
-    pub fn enter(&mut self, at: Location) {
-        let Some(id) = self.pane(at).map(|pane| pane.terminal) else {
+    /// Go to a pane without changing its terminal's life cycle.
+    pub fn focus(&mut self, at: Location) {
+        if self.pane(at).is_none() {
             return;
-        };
+        }
         self.attached = at.session;
         let session = &mut self.sessions[at.session];
         session.active = at.workspace;
         let workspace = &mut session.workspaces[at.workspace];
         workspace.active = at.window;
         workspace.windows[at.window].active = at.pane;
-        if let Some(terminal) = session
-            .terminals
-            .iter_mut()
-            .find(|terminal| terminal.id == id)
+        self.navigation = None;
+    }
+
+    /// Entering from navigation also starts a stopped terminal.
+    pub fn enter(&mut self, at: Location) {
+        self.focus(at);
+        if let Some(id) = self.pane(at).map(|pane| pane.terminal)
+            && let Some(terminal) = self.sessions[at.session]
+                .terminals
+                .iter_mut()
+                .find(|terminal| terminal.id == id)
         {
             terminal.start();
         }
-        self.navigation = None;
     }
 
     /// Take in what the runtime learned.

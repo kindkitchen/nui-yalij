@@ -8,10 +8,12 @@
 //! representation points to the terminal of the hovered pane, so the next
 //! one shown points to it too.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(test)]
+use ratatui::crossterm::event::KeyModifiers;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 
 use crate::state::{Level, Location, Navigation, Nui, Operation, StateRepresentation};
-use crate::{folders, search};
+use crate::{folders, line_input, search};
 
 /// What a key in the panel asks of the application, beyond the state.
 #[derive(Debug, PartialEq)]
@@ -29,6 +31,7 @@ pub fn open(nui: &mut Nui) {
             cursor,
             folder: None,
             operation: None,
+            caret: None,
             search: None,
         });
     }
@@ -60,33 +63,23 @@ pub fn key(nui: &mut Nui, key: &KeyEvent, shell: &str) -> Outcome {
         return search::key(nui, key);
     }
     match operation {
-        Some(mut operation @ (Operation::Rename { .. } | Operation::Create { .. })) => {
-            match key.code {
-                KeyCode::Esc => set_operation(nui, None),
-                KeyCode::Enter => {
-                    if let Err(error) = approve(nui, focus, cursor, operation) {
-                        nui.message = Some(error);
-                    }
+        Some(operation @ (Operation::Rename { .. } | Operation::Create { .. })) => match key.code {
+            KeyCode::Esc => set_operation(nui, None),
+            KeyCode::Enter => {
+                if let Err(error) = approve(nui, focus, cursor, operation) {
+                    nui.message = Some(error);
                 }
-                KeyCode::Backspace => {
-                    if let Some(input) = operation.input_mut() {
-                        input.pop();
-                    }
-                    set_operation(nui, Some(operation));
-                }
-                KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                {
-                    if let Some(input) = operation.input_mut() {
-                        input.push(c);
-                    }
-                    set_operation(nui, Some(operation));
-                }
-                _ => {}
             }
-        }
+            _ => {
+                let nav = nui.navigation.as_mut().unwrap();
+                let input = nav
+                    .operation
+                    .as_mut()
+                    .and_then(Operation::input_mut)
+                    .unwrap();
+                line_input::key(input, &mut nav.caret, key);
+            }
+        },
         Some(operation) => match key.code {
             KeyCode::Esc => set_operation(nui, None),
             KeyCode::Enter => {
@@ -190,12 +183,10 @@ pub fn paste(nui: &mut Nui, text: &str) {
         search::paste(nui, text);
         return;
     }
-    let operation = nui
-        .navigation
-        .as_mut()
-        .and_then(|navigation| navigation.operation.as_mut());
-    if let Some(input) = operation.and_then(Operation::input_mut) {
-        input.extend(text.chars().filter(|c| !c.is_control()));
+    if let Some(nav) = nui.navigation.as_mut()
+        && let Some(input) = nav.operation.as_mut().and_then(Operation::input_mut)
+    {
+        line_input::insert(input, &mut nav.caret, text);
     }
 }
 
@@ -208,6 +199,7 @@ fn create(nui: &mut Nui, focus: Level, cursor: Location, shell: &str) {
     };
     if let Some(navigation) = nui.navigation.as_mut() {
         navigation.cursor = at;
+        navigation.caret = None;
         navigation.operation = Some(Operation::Create {
             input: String::new(),
         });
@@ -241,6 +233,7 @@ fn approve(
         if next.is_some() {
             navigation.focus = focus.step(1);
         }
+        navigation.caret = None;
         navigation.operation = next;
     }
     Ok(())
@@ -248,6 +241,7 @@ fn approve(
 
 fn set_operation(nui: &mut Nui, operation: Option<Operation>) {
     if let Some(navigation) = nui.navigation.as_mut() {
+        navigation.caret = None;
         navigation.operation = operation;
     }
 }
