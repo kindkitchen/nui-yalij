@@ -79,22 +79,13 @@ pub fn container(
 ) -> Rect {
     frame.render_widget(Clear, area);
     let mark = if active { "▸" } else { "·" };
-    let title = match panel.surface {
-        crate::panels::Surface::Navigation => format!(" {mark} {} ", panel.name),
-        crate::panels::Surface::Visits => format!(
-            " {mark} {} · Visiting stack · {}/{} reorder · {} enter ",
-            panel.name,
-            d.hint("raise"),
-            d.hint("lower"),
-            d.hint("enter")
-        ),
-    };
+    let title = format!(" {mark} {} ", panel.name);
     let style = if active {
         Style::new().fg(d.theme.accent).bold()
     } else {
         Style::new().fg(d.theme.muted)
     };
-    let block = if panel.border {
+    let block = if panel.border() {
         Block::bordered()
             .border_type(if active {
                 BorderType::Thick
@@ -566,32 +557,100 @@ fn screen(
     }
 }
 
-/// A second surface over the same base scene; moving its rows never edits a window.
-pub fn visits(frame: &mut Frame, inner: Rect, nui: &Nui, visits: &crate::panels::Visits) {
-    let first = visits
-        .selected
-        .saturating_sub(inner.height.saturating_sub(1) as usize);
-    for (i, p) in visits
+/// A second surface over the same base scene, decorated as navigation: a
+/// tab with the count, the visits on the left half, the terminal of the
+/// selected one previewed on the right half as navigation previews the
+/// hovered pane, and the keys. Reordering the visits never edits a window.
+pub fn visits(
+    frame: &mut Frame,
+    area: Rect,
+    nui: &Nui,
+    runtime: &impl Screens,
+    visits: &crate::panels::Visits,
+    decoration: &Decoration,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let theme = &decoration.theme;
+    let [bar, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let columns: [Rect; 2] = Layout::horizontal([Constraint::Percentage(50), Constraint::Fill(1)])
+        .spacing(1)
+        .areas(body);
+    let places: Vec<Option<Location>> = visits
         .list
         .iter()
-        .enumerate()
-        .skip(first)
-        .take(inner.height as usize)
-    {
-        if let Some(at) = p.resolve(nui, Level::Pane) {
-            let style = if i == visits.selected {
-                Style::new().reversed()
-            } else {
-                Style::new()
-            };
-            frame.buffer_mut().set_stringn(
-                inner.x,
-                inner.y + (i - first) as u16,
-                whereabouts(nui, at),
-                inner.width as usize,
-                style,
-            );
+        .map(|place| place.resolve(nui, Level::Pane))
+        .collect();
+    let count = places.len();
+    let selected = visits.selected.min(count.saturating_sub(1));
+    let buffer = frame.buffer_mut();
+    let hovered = (count > 0).then_some((selected, Style::new().reversed().bold()));
+    let title = Span::raw(" panes").fg(theme.accent).bold();
+    listing(buffer, columns[0], title, count, hovered, |index| {
+        let Some(at) = places[index] else {
+            return Line::raw(" gone").fg(theme.muted);
+        };
+        let label = format!(" {} {}", decoration.icons.terminal(), whereabouts(nui, at));
+        let mut spans = vec![Span::raw(label)];
+        if let Some(pane) = nui.pane(at) {
+            let shown = [(at.session, pane.terminal)];
+            spans.extend(marks(nui, runtime, &shown, true, theme));
         }
+        Line::from(spans)
+    });
+    if count == 0 && columns[0].height > 1 {
+        buffer.set_stringn(
+            columns[0].x,
+            columns[0].y + 1,
+            " No visited panes yet",
+            columns[0].width as usize,
+            theme.muted,
+        );
+    }
+    if let Some(at) = places.get(selected).copied().flatten() {
+        screen(buffer, nui, runtime, at, columns[1], decoration);
+    }
+    rules(buffer, &columns, theme);
+    if !bar.is_empty() {
+        let counter = format!(
+            " {}/{count} panes ",
+            if count == 0 { 0 } else { selected + 1 }
+        );
+        let [tab, number] = Layout::horizontal([
+            Constraint::Fill(1),
+            Constraint::Length(Line::raw(&counter).width() as u16),
+        ])
+        .areas(bar);
+        if tab.width > 1 {
+            let style = Style::new().fg(theme.accent).bold().reversed();
+            buffer.set_stringn(tab.x + 1, tab.y, " visits ", tab.width as usize - 1, style);
+        }
+        buffer.set_stringn(
+            number.x,
+            number.y,
+            counter,
+            number.width as usize,
+            theme.muted,
+        );
+    }
+    if !status.is_empty() {
+        let hints = format!(
+            "{}{} move  {}{} reorder  {} visit  {} back",
+            decoration.hint("next"),
+            decoration.hint("previous"),
+            decoration.hint("lower"),
+            decoration.hint("raise"),
+            decoration.hint("enter"),
+            decoration.hint("back")
+        );
+        let room = status.width.saturating_sub(1) as usize;
+        buffer.set_stringn(status.x + 1, status.y, hints, room, theme.muted);
     }
 }
 
@@ -1205,6 +1264,74 @@ mod tests {
         assert!(rows[10].starts_with("untouched base row"));
         let rows = draw_at(Level::Workspace);
         assert!(rows[1].starts_with(" main│ workspaces"), "{}", rows[1]);
+    }
+
+    #[test]
+    fn visits_list_on_the_left_and_preview_the_selected_pane() {
+        let (events, _) = std::sync::mpsc::channel();
+        let runtime = Runtime::new(events, (24, 80));
+        let mut nui = sample();
+        nui.normalize().unwrap();
+        let top = Location {
+            window: 1,
+            ..Location::default()
+        };
+        let vim = Location {
+            workspace: 1,
+            ..Location::default()
+        };
+        let mut visits = crate::panels::Visits {
+            list: [top, vim]
+                .map(|at| crate::state::Place::at(&nui, Level::Pane, at).unwrap())
+                .to_vec(),
+            open: true,
+            selected: 1,
+        };
+        let rows = |visits: &crate::panels::Visits, width: u16, height: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = frame.area();
+                    super::visits(frame, area, &nui, &runtime, visits, &Decoration::default())
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..height)
+                .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect::<Vec<String>>()
+        };
+        for (width, height) in [(1, 1), (20, 1), (10, 3), (40, 2), (30, 8), (200, 60)] {
+            rows(&visits, width, height);
+        }
+        let shown = rows(&visits, 120, 10);
+        assert!(
+            shown[0].contains(" visits ") && shown[0].contains(" 2/2 panes "),
+            "{}",
+            shown[0]
+        );
+        // the list on the left half; on the right, the selected pane as navigation previews it
+        let left: String = shown[1].chars().take(60).collect();
+        let right: String = shown[1].chars().skip(60).collect();
+        assert!(left.starts_with(" panes"), "{left}");
+        assert!(right.starts_with("│ main › vim"), "{right}");
+        assert!(
+            shown[3].contains("main › vim")
+                && !shown[3].chars().skip(60).any(|c| c != ' ' && c != '│'),
+            "{}",
+            shown[3]
+        );
+        assert!(
+            shown[9].contains("jk move") && shown[9].contains("JK reorder"),
+            "{}",
+            shown[9]
+        );
+        visits.selected = 0;
+        let right: String = rows(&visits, 120, 10)[1].chars().skip(60).collect();
+        assert!(right.starts_with("│ main › sh › top › top"), "{right}");
+        visits.list.clear();
+        let shown = rows(&visits, 120, 10);
+        assert!(shown[0].contains(" 0/0 panes "), "{}", shown[0]);
+        assert!(shown[2].contains("No visited panes"), "{}", shown[2]);
     }
 
     #[test]

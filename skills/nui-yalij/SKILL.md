@@ -198,8 +198,8 @@ scripts warn without removing their definitions. Do not install scripts for a us
 Navigation overlays the terminal. StartLine/EndLine (Home/End, Ctrl+A/E or Command+Left/Right) jump to workspace/active pane. Space
 marks panes or windows; d/y cut/copy them; p/P paste after/before, or append/prepend
 at the parent. Escape clears marks. Cut preserves a process inside its session;
-copy starts fresh terminals. Command+j opens visits; J/K reorder that list only.
-The front container has a `▸` marker. Toggle another to raise it; toggle the front one to close it. Set `border=#true` or `border=#false` per container. Top defaults on, bottom off. Bind a named placement in decoration with `keys { "container:extra" f2 }`.
+copy starts fresh terminals. Command+j opens visits: the list on the left, the selected pane previewed on the right; J/K reorder that list only.
+The front container has a `▸` marker. Toggle another to raise it; toggle the front one to close it. Containers are framed unless they set `border=#false`; a block left as 0.5.1 wrote it follows the defaults. Bind a named placement in decoration with `keys { "container:extra" f2 }`.
 
 Ctrl+Alt+v enters Vimcp with no selection. Move with hjkl/arrows. Select linear text with v or Command+d, or a rectangle with Shift+v or Command+v. Repeating the command keeps the anchor. Ctrl+c or Command+c copies. Dragging copies on release. Escape clears the selection first, then leaves Vimcp.
 

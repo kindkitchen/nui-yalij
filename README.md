@@ -191,7 +191,7 @@ Default keys (overridable by decoration):
 | native | StartLine / EndLine | Jump to the parent workspace / its active pane. Home/End, Ctrl+A/E and Command+Left/Right work by default. |
 | native | Space, d, y | Select panes or windows; cut or copy the selection (or hovered item) |
 | native | p / P | Paste after / before a sibling, or at the end / start of its parent |
-| anywhere | Command+j | Toggle this instance's visiting stack; j/k browse, J/K reorder, Enter visits |
+| anywhere | Command+j | Toggle this instance's visiting stack, the selected pane previewed on the right; j/k browse, J/K reorder, Enter visits |
 | anywhere | Ctrl+Alt+v | Enter Vimcp with no selection (the old shifted shortcut also enters without selecting) |
 | Vimcp | h/j/k/l, arrows | Move across the frozen view |
 | Vimcp | v or Command+d / Shift+v or Command+v | Select linear text / select a rectangle |
@@ -354,8 +354,8 @@ activities {
     on notice { run Notification }
 }
 containers {
-    container top edge=top height=50 border=#true shows=navigation
-    container bottom edge=bottom height=35 border=#false shows=visits
+    container top edge=top height=50 shows=navigation
+    container bottom edge=bottom height=35 shows=visits
 }
 ```
 
@@ -373,8 +373,9 @@ containers {
   Do not open an untrusted catalog.
 - **Placement is separate from content.** Give each container a unique name, a
   `top` or `bottom` edge, a percentage height (1–100), and a surface to show.
-  Set `border=#true` or `border=#false`. With no setting, top-edge containers
-  have a border and bottom-edge ones do not. Each stays at its own coordinates,
+  Every container has a border unless it sets `border=#false`. A block left
+  exactly as 0.5.1 wrote it follows the current defaults; an edited block keeps
+  every setting it states. Each stays at its own coordinates,
   even when they overlap. The base terminal never shrinks.
 - **Only the front container takes input.** Its title starts with `▸`; its
   border, if enabled, is thick and uses the accent color. A shortcut opens a
@@ -383,6 +384,9 @@ containers {
   `panel` and `visits` target the first container for each surface. To bind a
   specific container, use e.g. `keys { "container:extra" f2 }` in decoration.
   Client presence records open names back-to-front, e.g. `overlays bottom top`.
+- **Visits are decorated as navigation.** A tab counts them, the visited panes
+  fill the left half, and the right half previews the selected pane's terminal,
+  as navigation previews the hovered pane. The keys are on the status line.
 - **Visits belong to the instance.** Entering or typing in a pane puts it first.
   Hovering does not. Reordering the stack never moves panes in the tree. Client
   presence stores visits, the cut/copy shelf, and the Vimcp cursor and anchor.

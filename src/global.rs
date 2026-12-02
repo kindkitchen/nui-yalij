@@ -410,10 +410,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_containers_get_borders_by_edge_and_restore_content_order() {
+    fn unset_borders_frame_every_container_and_restore_content_order() {
         let c = Catalog::decode("catalog version=1 { containers { container lower edge=bottom height=80 shows=visits; container upper edge=top height=80 shows=navigation }; session 1; client 2 session=1 { navigation focus=pane session=1 workspace=1 window=1 pane=1; visits open=#true } }").unwrap();
-        assert!(c.panels.named("upper").unwrap().border);
-        assert!(!c.panels.named("lower").unwrap().border);
+        assert!(c.panels.0.iter().all(Panel::border));
         let mut open = c.clients[0].overlays.clone();
         let area = ratatui::layout::Rect::new(0, 0, 80, 20);
         let areas = c.panels.areas(area, &open);
@@ -433,6 +432,25 @@ mod tests {
         open.toggle("upper");
         assert_eq!(c.panels.areas(area, &open), [areas[1]]);
         assert_eq!(Catalog::decode(&c.encode()).unwrap(), c);
+    }
+
+    #[test]
+    fn untouched_051_containers_follow_the_current_defaults() {
+        let written = "catalog version=1 { containers { container top edge=top height=50 border=#true shows=navigation; container bottom edge=bottom height=35 border=#false shows=visits } }";
+        let c = Catalog::decode(written).unwrap();
+        assert_eq!(c.panels, Panels::default());
+        assert!(c.panels.0.iter().all(Panel::border));
+        assert!(!c.encode().contains("border="));
+        // an edited block keeps every setting it states
+        let c = Catalog::decode(&written.replace("height=35", "height=40")).unwrap();
+        assert!(c.panels.named("top").unwrap().border());
+        assert!(!c.panels.named("bottom").unwrap().border());
+        let text = c.encode();
+        assert!(
+            text.contains("border=#false") && text.contains("border=#true"),
+            "{text}"
+        );
+        assert_eq!(Catalog::decode(&text).unwrap(), c);
     }
 
     #[test]

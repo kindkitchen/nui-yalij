@@ -1460,13 +1460,8 @@ fn prototype_native_shelf_and_visits_order() {
     tui.send("echo here\r");
     let before = home.read(1);
     tui.send("\x1b[106;9u");
-    tui.text_is("Visiting stack");
-    assert!(
-        tui.rows()
-            .iter()
-            .skip(15)
-            .any(|s| s.contains("Visiting stack"))
-    );
+    tui.text_is("▸ bottom");
+    assert!(tui.rows().iter().skip(15).any(|s| s.contains("▸ bottom")));
     let visits = || {
         let d: kdl::KdlDocument = catalog().parse().unwrap();
         d.get("catalog")
@@ -1548,15 +1543,62 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     tui.send("\x1bOQ");
     tui.text_is("▸ top");
     tui.text_is("· bottom");
-    assert!(!observer.text().contains("Visiting stack"));
+    assert!(!observer.text().contains("bottom "));
     tui.send("\x14");
     tui.text_is("▸ bottom");
     tui.view();
     tui.send("\x14\x1b[106;9u\r");
     tui.text_is("▸ top");
-    assert!(!tui.text().contains("Visiting stack"));
+    assert!(!tui.text().contains("▸ bottom") && !tui.text().contains("· bottom"));
     tui.send("\x1b");
     tui.view();
+}
+
+#[test]
+fn visits_preview_the_selected_pane_as_navigation_does() {
+    let home = Home::new("visits-preview");
+    home.write(
+        &home.global(),
+        r#"session main {
+        terminal 1 command="/bin/sh"; terminal 2 command="/bin/sh"
+        workspace { window first { pane one terminal=1 }; window second { pane two terminal=2 } }
+    }"#,
+    );
+    let mut tui = Tui::start(&home, &["attach", "main"]);
+    tui.prompt();
+    tui.send("echo first-marker\r");
+    tui.text_is("first-marker");
+    tui.send("\x14");
+    tui.text_is(" native ");
+    tui.send("hj\r\r");
+    tui.view();
+    tui.send("echo second-marker\r");
+    tui.text_is("second-marker");
+    tui.send("\x1b[106;9u");
+    tui.text_is("▸ bottom");
+    // Framed as the top container is; the visits left, the selected one previewed right.
+    let bottom = |t: &Tui| t.rows()[ROWS as usize - 10..].to_vec();
+    tui.wait("a thick frame around the focused bottom container", |t| {
+        bottom(t)[0].starts_with('┏') && bottom(t)[9].starts_with('┗')
+    });
+    let right = |t: &Tui| {
+        bottom(t)
+            .iter()
+            .map(|r| r.chars().skip(COLS as usize / 2 + 1).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    tui.wait("the preview of the selected visit", |t| {
+        right(t).contains("second-marker") && bottom(t)[1].contains(" 1/2 panes ")
+    });
+    tui.send("j");
+    tui.wait("the preview follows the selection", |t| {
+        right(t).contains("first-marker") && !right(t).contains("second-marker")
+    });
+    tui.send("\r");
+    tui.wait("entered the selected visit", |t| {
+        !t.text().contains("▸ bottom") && t.rows()[1].starts_with("first-marker")
+    });
 }
 
 #[test]

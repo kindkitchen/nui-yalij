@@ -1778,7 +1778,9 @@ impl App {
                                 &c.shelf,
                                 active,
                             ),
-                            Surface::Visits => ui::visits(frame, area, &nui, &c.visits),
+                            Surface::Visits => {
+                                ui::visits(frame, area, &nui, &screens, &c.visits, d)
+                            }
                         }
                     }
                     if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {

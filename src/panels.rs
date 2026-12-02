@@ -17,27 +17,34 @@ pub enum Surface {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panel {
     pub name: String,
-    pub border: bool,
+    /// Unset follows the default, so a later default still reaches it.
+    border: Option<bool>,
     bottom: bool,
     percent: u16,
     pub surface: Surface,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panels(pub Vec<Panel>);
+impl Panel {
+    /// Every container is framed unless its placement says otherwise.
+    pub fn border(&self) -> bool {
+        self.border.unwrap_or(true)
+    }
+}
 impl Default for Panels {
     fn default() -> Self {
         Self(vec![
             Panel {
                 name: "top".into(),
                 bottom: false,
-                border: true,
+                border: None,
                 percent: 50,
                 surface: Surface::Navigation,
             },
             Panel {
                 name: "bottom".into(),
                 bottom: true,
-                border: false,
+                border: None,
                 percent: 35,
                 surface: Surface::Visits,
             },
@@ -49,20 +56,22 @@ impl Panels {
         self.0
             .iter()
             .fold(node("containers"), |n, p| {
+                let mut c = node("container")
+                    .arg(p.name.as_str())
+                    .prop("edge", if p.bottom { "bottom" } else { "top" })
+                    .prop("height", i128::from(p.percent));
+                if let Some(border) = p.border {
+                    c = c.prop("border", border);
+                }
                 n.child(
-                    node("container")
-                        .arg(p.name.as_str())
-                        .prop("edge", if p.bottom { "bottom" } else { "top" })
-                        .prop("height", i128::from(p.percent))
-                        .prop("border", p.border)
-                        .prop(
-                            "shows",
-                            match p.surface {
-                                Surface::Navigation => "navigation",
-                                Surface::Visits => "visits",
-                            },
-                        )
-                        .0,
+                    c.prop(
+                        "shows",
+                        match p.surface {
+                            Surface::Navigation => "navigation",
+                            Surface::Visits => "visits",
+                        },
+                    )
+                    .0,
                 )
             })
             .0
@@ -102,8 +111,7 @@ impl Panels {
             let border = p
                 .get("border")
                 .map(|v| v.as_bool().ok_or("container border must be boolean"))
-                .transpose()?
-                .unwrap_or(!bottom);
+                .transpose()?;
             panels.push(Panel {
                 name: name.into(),
                 border,
@@ -111,6 +119,28 @@ impl Panels {
                 percent,
                 surface,
             });
+        }
+        // 0.5.1 wrote its defaults out, a borderless visits container among
+        // them; an untouched block of those follows the defaults of today.
+        let written = [
+            ("top", false, 50, Surface::Navigation, true),
+            ("bottom", true, 35, Surface::Visits, false),
+        ];
+        if panels.len() == written.len()
+            && panels
+                .iter()
+                .zip(written)
+                .all(|(p, (name, bottom, percent, surface, border))| {
+                    p.name == name
+                        && p.bottom == bottom
+                        && p.percent == percent
+                        && p.surface == surface
+                        && p.border == Some(border)
+                })
+        {
+            for p in &mut panels {
+                p.border = None;
+            }
         }
         Ok(Self(panels))
     }
