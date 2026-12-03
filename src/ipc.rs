@@ -29,7 +29,10 @@ use crate::{
     store::mkdir,
 };
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
+pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
+pub const PROTOCOL_MISMATCH: &str = "client/server protocol mismatch";
+pub const RELEASE_MISMATCH: &str = "client/server release mismatch";
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 /// Clears the screen without scrolling it into the history, as `CSI 2 J`
 /// does in terminals such as zellij.
@@ -42,6 +45,9 @@ const PUSHED: usize = 256 << 10;
 pub enum Request {
     Attach {
         version: u32,
+        // Old clients can still be decoded, then rejected before creating a session.
+        #[serde(default)]
+        release: String,
         session: Option<String>,
         profile: Option<String>,
         config: PathBuf,
@@ -91,6 +97,19 @@ pub enum Response {
     Screen(bool),
     Result(Result<String, String>),
     Closed,
+}
+
+/// Defaults and behavior live on the server, not just the wire format.
+pub fn check_attach(version: u32, release: &str) -> Result<(), String> {
+    if version != VERSION {
+        return Err(format!("{PROTOCOL_MISMATCH}; server release is {RELEASE}"));
+    }
+    if release != RELEASE {
+        return Err(format!(
+            "{RELEASE_MISMATCH}: client {release}, server {RELEASE}"
+        ));
+    }
+    Ok(())
 }
 
 pub fn send<T: Serialize>(writer: &mut impl Write, value: &T) -> io::Result<()> {
@@ -501,6 +520,28 @@ mod tests {
         assert!(history(&mut outer).is_empty());
         assert_eq!(render.push([]), 0);
         assert!(render.take().is_empty());
+    }
+
+    #[test]
+    fn attach_requires_the_same_protocol_and_release() {
+        let old = r#"{"Attach":{"version":5,"session":null,"profile":null,"config":"/tmp/config","cwd":null,"size":[30,110]}}"#;
+        let Request::Attach {
+            version, release, ..
+        } = serde_json::from_str(old).unwrap()
+        else {
+            panic!("expected a legacy attach request");
+        };
+        assert!(
+            check_attach(version, &release)
+                .unwrap_err()
+                .starts_with(PROTOCOL_MISMATCH)
+        );
+        assert!(
+            check_attach(VERSION, "0.0.0")
+                .unwrap_err()
+                .starts_with(RELEASE_MISMATCH)
+        );
+        assert!(check_attach(VERSION, RELEASE).is_ok());
     }
 
     #[test]

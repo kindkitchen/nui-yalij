@@ -12,6 +12,7 @@ use std::{
 };
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use unicode_width::UnicodeWidthStr;
 
 const BIN: &str = env!("CARGO_BIN_EXE_nui-yalij");
 // Keyboard reports for the default container shortcuts.
@@ -1103,10 +1104,10 @@ fn shutdown_restarts_from_independent_session_states() {
     assert_eq!(unsafe { libc::kill(second as i32, 0) }, -1);
 
     let mut again = Tui::start(&home, &["attach", "main"]);
-    again.wait("client ready", |tui| tui.raw().contains("\x1b[>7u"));
-    again.send(PANEL_KEY);
+    again.text_is(" native ");
     again.text_is("exited");
     assert!(home.read(1).contains("exit=5"));
+    assert!(home.pid(1, 1).is_none());
     let mut other = Tui::start(&home, &["attach", "other"]);
     other.prompt();
     assert_ne!(home.pid(2, 1), Some(second));
@@ -1121,6 +1122,25 @@ fn shutdown_restarts_from_independent_session_states() {
     home.wait("Q stops every owner", || {
         !home.read(1).contains("pid=") && !home.read(2).contains("pid=")
     });
+}
+
+#[test]
+fn stopped_pane_without_navigation_shows_the_configured_restart_key() {
+    let home = Home::new("no-navigation");
+    home.write(
+        &home.global(),
+        "catalog version=1 { session 1; containers {} }",
+    );
+    home.write(
+        &home.session(1),
+        "session main id=1 { terminal 1 command=\"/bin/sh\" status=stopped; workspace { window { pane terminal=1 } } }",
+    );
+    home.write(&home.config().join("decoration.kdl"), "keys { restart f1 }");
+    let mut tui = Tui::start(&home, &[]);
+    tui.text_is("stopped · f1: restart");
+    assert!(home.pid(1, 1).is_none());
+    tui.send("\x1bOP");
+    tui.prompt();
 }
 
 #[test]
@@ -1504,11 +1524,22 @@ fn name_prompts_edit_in_the_middle_and_move_the_visible_cursor() {
     tui.prompt();
     tui.send(&format!("{PANEL_KEY}r\x15abcd"));
     tui.text_is("abcd");
+    let (row, start) = tui
+        .rows()
+        .iter()
+        .enumerate()
+        .find_map(|(y, row)| {
+            let (before, _) = row.split_once("abcd")?;
+            Some((y as u16, before.width() as u16))
+        })
+        .unwrap();
     let cursor = |t: &Tui| t.screen.lock().unwrap().screen().cursor_position();
-    let (row, end) = cursor(&tui);
+    tui.wait("cursor at the end of the prompt", |t| {
+        cursor(t) == (row, start + 4)
+    });
     tui.send("\x1b[D\x1b[D");
     tui.wait("cursor moved two cells left", |t| {
-        cursor(t) == (row, end - 2)
+        cursor(t) == (row, start + 2)
     });
     tui.send("\x1b[3~\x1b[200~é!\x1b[201~\x1b[1;7D<\x1b[1;7C>\r");
     home.wait("edited name saved", || home.read(1).contains("<abé!d>"));

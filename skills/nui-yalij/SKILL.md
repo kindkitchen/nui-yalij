@@ -178,6 +178,11 @@ inside a pane opens navigation. Double Escape also raises navigation from a cont
 arrows move; Enter enters; Escape returns to the original attachment.
 `r`, `a`, `x`, `s` rename/add/remove/stop in native navigation.
 `q` disconnects only this instance; **`Q` stops the entire catalog**.
+If the active terminal has stopped or exited before attach, navigation opens
+at that pane. Enter restarts it; move to another pane to leave it stopped.
+A client from another release cannot attach to a running server. Use the same
+release or stop that catalog's server before reopening it. Stopping a server
+ends its running pane programs.
 
 `/` in either representation starts a live pane search across every session.
 It is literal text during rename/create prompts. Search matches names at every

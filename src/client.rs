@@ -342,6 +342,7 @@ pub fn attach(
     let (cols, rows) = terminal::size().map_err(|error| error.to_string())?;
     let request = Request::Attach {
         version: ipc::VERSION,
+        release: ipc::RELEASE.into(),
         session,
         profile: options.profile.clone(),
         config: options.config.clone(),
@@ -352,10 +353,25 @@ pub fn attach(
         tty: tty(),
     };
     ipc::send(&mut stream, &request).map_err(|error| error.to_string())?;
-    match ipc::receive(&mut stream).map_err(|error| error.to_string())? {
-        Response::Ready { version, .. } if version == ipc::VERSION => {}
+    let mismatch = match ipc::receive(&mut stream).map_err(|error| error.to_string())? {
+        Response::Ready { version, .. } if version == ipc::VERSION => None,
+        Response::Ready { .. } => Some(ipc::PROTOCOL_MISMATCH.into()),
+        Response::Result(Err(error))
+            if error.starts_with(ipc::PROTOCOL_MISMATCH)
+                || error.starts_with(ipc::RELEASE_MISMATCH) =>
+        {
+            Some(error)
+        }
         Response::Result(Err(error)) => return Err(error),
-        _ => return Err("unexpected attach response (old server?)".into()),
+        _ => return Err("unexpected attach response".into()),
+    };
+    if let Some(error) = mismatch {
+        return Err(format!(
+            "{error}. Client release {} needs a matching server. To upgrade this catalog, \
+             run `nui-yalij kill --apply` with the same --state, then attach again. \
+             This stops running pane programs.",
+            ipc::RELEASE
+        ));
     }
     let _guard = TerminalGuard::enter(rows)?;
     crate::server::signals();

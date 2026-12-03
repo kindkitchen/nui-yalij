@@ -913,6 +913,7 @@ impl App {
         match request {
             Request::Attach {
                 version,
+                release,
                 session,
                 profile,
                 config,
@@ -923,9 +924,7 @@ impl App {
                 if self.catalog.client(id).is_some() {
                     return Err("already attached".into());
                 }
-                if version != ipc::VERSION {
-                    return Err("client/server protocol mismatch; stop the old server".into());
-                }
+                ipc::check_attach(version, &release)?;
                 if config != self.library.root {
                     return Err("this catalog's server uses another --config directory".into());
                 }
@@ -953,6 +952,7 @@ impl App {
                     .unwrap_or_default();
                 outer.tty = tty;
                 self.visit_active(id);
+                self.reveal_unavailable_pane(id, session);
                 self.reply(
                     id,
                     Response::Ready {
@@ -1019,6 +1019,7 @@ impl App {
                 presence.session = target;
                 presence.navigation = None;
                 self.visit_active(client);
+                self.reveal_unavailable_pane(client, target);
                 self.reply(id, Response::Result(Ok("instance switched".into())));
                 self.dirty = true;
             }
@@ -1083,6 +1084,21 @@ impl App {
             .get(&(session, terminal))
             .copied()
             .filter(|id| self.catalog.client(*id).is_some())
+    }
+
+    /// A pane can have exited before this viewer attached. Offer navigation
+    /// without changing the session's active pane or restarting anything.
+    fn reveal_unavailable_pane(&mut self, client: u64, session: u64) {
+        let state = &self.owners[&session].state;
+        if state
+            .active_terminal()
+            .and_then(|id| state.terminal(id))
+            .is_some_and(|t| t.status != Status::Running)
+        {
+            let mut nui = self.projection(Some(client));
+            nav::open(&mut nui);
+            self.catalog.client_mut(client).unwrap().navigation = nui.navigation;
+        }
     }
 
     fn visit_active(&mut self, client: u64) {
@@ -1975,7 +1991,7 @@ impl App {
                 let panels = self.catalog.panels.areas(area, &c.overlays);
                 let shells = &mut self.shells;
                 render.draw(|frame| {
-                    ui::view(frame, &nui, &screens, &scene, panels.is_empty());
+                    ui::view(frame, &nui, &screens, &scene, panels.is_empty(), &base);
                     for shown in &scene.panes {
                         if let Some((name, event)) =
                             Place::at(&nui, Level::Pane, shown.at).and_then(|p| welcome.get(&p))

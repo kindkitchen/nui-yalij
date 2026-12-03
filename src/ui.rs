@@ -51,20 +51,39 @@ fn hints(d: &Decoration, representation: StateRepresentation) -> String {
 }
 
 /// The view: the scene of the attached session, with the cursor of the
-/// focused pane.
+/// focused pane. Show how to restart it when there is no screen left.
 pub fn view(
     frame: &mut Frame,
     nui: &Nui,
     runtime: &impl Screens,
     scene: &Scene,
     cursor_visible: bool,
+    d: &Decoration,
 ) {
     let here = nui.location();
     for shown in &scene.panes {
         let focused = cursor_visible && Some(shown.at) == here;
-        let cursor = pane(frame.buffer_mut(), nui, runtime, shown);
+        let buffer = frame.buffer_mut();
+        let cursor = pane(buffer, nui, runtime, shown);
         if let Some(cursor) = cursor.filter(|_| focused) {
             frame.set_cursor_position(cursor);
+        } else if focused
+            && !shown.area.is_empty()
+            && let Some(terminal) = nui.shown(shown.at).filter(|t| t.status != Status::Running)
+            && runtime.screen_at(shown.at.session, terminal.id).is_none()
+        {
+            let (mut text, color) = status(terminal, &d.theme);
+            let key = d.hint("restart");
+            if key != "unbound" {
+                text.push_str(&format!(" · {key}: restart"));
+            }
+            buffer.set_stringn(
+                shown.area.x,
+                shown.area.y,
+                text,
+                shown.area.width as usize,
+                Style::new().fg(color),
+            );
         }
     }
     draws(frame.buffer_mut(), &scene.draws);
@@ -1447,7 +1466,7 @@ mod tests {
     }
 
     #[test]
-    fn stopped_and_exited_panes_show_status_only_in_navigation() {
+    fn stopped_and_exited_panes_show_a_restart_hint_when_no_screen_remains() {
         let (events, _) = std::sync::mpsc::channel();
         let runtime = Runtime::new(events, (24, 80));
         let mut nui = sample();
@@ -1467,20 +1486,18 @@ mod tests {
                 area,
                 &mut |_, c| layout::tabs(c),
             );
+            let d = Decoration::default();
             let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
             terminal
-                .draw(|frame| view(frame, &nui, &runtime, &scene, true))
+                .draw(|frame| view(frame, &nui, &runtime, &scene, true, &d))
                 .unwrap();
-            assert!(
-                terminal
-                    .backend()
-                    .buffer()
-                    .content()
-                    .iter()
-                    .all(|cell| cell.symbol() == " ")
-            );
+            let top: String = terminal.backend().buffer().content()[..area.width as usize]
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert_eq!(top.trim_end(), format!("{text} · enter: restart"));
             crate::nav::open(&mut nui);
-            let (_, rows) = draw(&nui, &Decoration::default(), 200, 12);
+            let (_, rows) = draw(&nui, &d, 200, 12);
             assert!(rows.iter().any(|row| row.contains(text)), "{rows:?}");
         }
     }

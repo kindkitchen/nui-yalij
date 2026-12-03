@@ -36,9 +36,10 @@ Run these **outside nui-yalij panes**. Update uses `cargo install --locked --for
 it verifies the replacement before stopping old servers. Failed installation
 leaves the old servers running. Configuration and persisted session structure
 stay; running programs stop, and the next attachment starts the new server.
-Versions 0.3.0, 0.4.0 and 0.5.0 change the client/server protocol: stop an old
-coordinator before attaching with the new binary; `update --apply` already
-handles this.
+Client and server must use the same release. If you rebuild or install by
+hand, stop the old coordinator with `nui-yalij kill --apply` before attaching
+with the new binary. Use the same `--state` if you set one. This stops running
+pane programs. `update --apply` already handles it.
 
 **Uninstall is destructive, with no retained settings or backup.** It stops all
 servers in the current user's runtime locations, unregisters the managed Cargo
@@ -102,8 +103,9 @@ does not install anything, stop an old coordinator, or upgrade an existing catal
 cargo run --locked --target-dir target/prototype -- --state ./target/lab/global.kdl --config ./target/lab/config attach lab
 ```
 
-This checkout uses client protocol 5. Do not mix it with the installed 0.4 client or
-point the old server at a catalog already written by this prototype.
+If that test catalog already has a server from a different release, stop it
+first with `--state ./target/lab/global.kdl kill --apply`. The main catalog is
+not affected.
 
 ## Commands
 
@@ -225,9 +227,12 @@ keeps its layout, active pane, and any sharing between its copied panes.
 When the focused terminal's process exits, navigation opens for its viewers:
 `exit`, EOF (`ctrl-d`), nonzero exits and signals all work the same way. Exiting
 a nested shell or finishing a command inside a live shell does not switch views.
-Existing navigation and viewers of other terminals are left alone. The terminal's
-screen stays unobstructed; stopped/exited status is shown in navigation, where
-enter restarts the hovered pane's terminal.
+Existing navigation and viewers of other terminals are left alone. Attaching
+to a session whose active terminal has stopped or exited also opens navigation
+at that pane. Press Enter to restart it, or move to another pane. This does not
+restart anything by itself. A pane keeps its last screen while the server is
+running. If that screen is gone and navigation is hidden or disabled, the pane
+shows its status and restart key instead of a blank screen.
 
 ## Navigation: representations of the state
 
