@@ -14,16 +14,11 @@
 //! override the built-in ones. `print` reaches the person as the message; the
 //! global `nui` holds helpers, see `globals`.
 
-use std::{
-    cell::RefCell,
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    rc::Rc,
-    str::FromStr,
-};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, str::FromStr, sync::Arc};
 
 use mlua::{
-    Function, Lua, LuaSerdeExt, Table, Value, Variadic, serde::ser::Options as SerializeOptions,
+    Function, HookTriggers, Lua, LuaSerdeExt, Table, Value, Variadic,
+    serde::ser::Options as SerializeOptions,
 };
 use ratatui::{
     layout::Rect,
@@ -40,12 +35,33 @@ pub struct ClientContext {
     pub profile: Option<String>,
 }
 
+/// The code accepted with a decoration, not a path to re-read during drawing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Source {
+    pub path: String,
+    code: Option<Arc<str>>,
+}
+
+impl Source {
+    pub fn new(path: String) -> Self {
+        Self { path, code: None }
+    }
+
+    pub fn capture(&mut self) -> Result<(), String> {
+        self.code = Some(
+            std::fs::read_to_string(&self.path)
+                .map_err(|error| format!("plugin {}: {error}", self.path))?
+                .into(),
+        );
+        Ok(())
+    }
+}
+
 pub struct Plugins {
     lua: Lua,
     /// The loaded plugins with their paths, in the order of the state.
     loaded: Vec<(String, Table)>,
-    /// The paths of the last load, to load again when the state lists others.
-    paths: Vec<String>,
+    sources: Vec<Source>,
     /// For the person: what plugins printed, and their errors.
     notices: Rc<RefCell<Vec<String>>>,
     shell: String,
@@ -60,7 +76,7 @@ impl Plugins {
         Plugins {
             lua: vm(&notices, &shell),
             loaded: Vec::new(),
-            paths: Vec::new(),
+            sources: Vec::new(),
             notices,
             shell,
             theme: BTreeMap::new(),
@@ -68,46 +84,71 @@ impl Plugins {
         }
     }
 
-    /// Load the plugins the state lists, when the list changed: in a new VM,
-    /// as unloading is starting over. Relative paths start from `base`.
-    pub fn sync(&mut self, paths: &[String], base: &Path) {
-        if self.paths == paths {
-            return;
+    /// Replace the loaded plugins only if the entire new set loads.
+    pub fn sync(&mut self, sources: &[Source]) -> Result<(), String> {
+        if self.sources == sources {
+            return Ok(());
         }
-        self.loaded.clear();
-        self.lua = vm(&self.notices, &self.shell);
-        self.paths = paths.to_vec();
-        for path in paths {
-            match self.load(&resolve(path, base)) {
-                Ok(plugin) => self.loaded.push((path.clone(), plugin)),
-                Err(error) => self.notice(format!("plugin {path}: {error}")),
-            }
+        let notices = Rc::default();
+        let lua = vm(&notices, &self.shell);
+        let mut loaded = Vec::new();
+        for source in sources {
+            let code = source
+                .code
+                .as_deref()
+                .ok_or("plugin source was not captured")?;
+            let plugin = bounded(&lua, || {
+                let table = lua
+                    .load(code)
+                    .set_name(format!("@{}", source.path))
+                    .eval::<Table>()?;
+                check_exports(&table)?;
+                Ok(table)
+            })
+            .map_err(|error| format!("plugin {}: {error}", source.path))?;
+            loaded.push((source.path.clone(), plugin));
         }
-    }
-
-    fn load(&self, file: &Path) -> Result<Table, String> {
-        let code = std::fs::read_to_string(file)
-            .map_err(|error| format!("{}: {error}", file.display()))?;
-        let chunk = self.lua.load(code).set_name(format!("@{}", file.display()));
-        chunk.eval::<Table>().map_err(|error| error.to_string())
+        self.lua = lua;
+        self.loaded = loaded;
+        self.notices = notices;
+        self.sources = sources.to_vec();
+        Ok(())
     }
 
     /// Place a container with the plugin layout `name`; none when no plugin
     /// has it, or it failed.
     pub fn layout(&self, name: &str, container: &Container) -> Option<Placement> {
-        let found = self.loaded.iter().rev().find_map(|(plugin, table)| {
-            let layouts = table.get::<Option<Table>>("layouts").ok()??;
-            Some((plugin, layouts.get::<Option<Function>>(name).ok()??))
-        });
-        let Some((plugin, function)) = found else {
-            if name != DEFAULT_LAYOUT {
+        match self.checked_layout(name, container) {
+            Ok(None) if name != DEFAULT_LAYOUT => {
                 self.notice(format!("unknown layout {name}, placed as {DEFAULT_LAYOUT}"));
+                None
             }
-            return None;
-        };
-        self.place(&function, container)
-            .map_err(|error| self.notice(format!("plugin {plugin}, layout {name}: {error}")))
-            .ok()
+            Ok(placement) => placement,
+            Err(error) => {
+                self.notice(error);
+                None
+            }
+        }
+    }
+
+    pub fn checked_layout(
+        &self,
+        name: &str,
+        container: &Container,
+    ) -> Result<Option<Placement>, String> {
+        for (plugin, table) in self.loaded.iter().rev() {
+            let found = table
+                .get::<Option<Table>>("layouts")
+                .ok()
+                .flatten()
+                .and_then(|layouts| layouts.get::<Option<Function>>(name).ok().flatten());
+            if let Some(function) = found {
+                return bounded(&self.lua, || self.place(&function, container))
+                    .map(Some)
+                    .map_err(|error| format!("plugin {plugin}, layout {name}: {error}"));
+            }
+        }
+        Ok(None)
     }
 
     fn place(&self, function: &Function, container: &Container) -> mlua::Result<Placement> {
@@ -191,16 +232,9 @@ impl Plugins {
 
     fn transform(&self, function: &Function, nui: &Nui, context: Value) -> mlua::Result<Nui> {
         let state = to_lua(&self.lua, nui)?;
-        let next: Value = function.call((state.clone(), context))?;
+        let next: Value = bounded(&self.lua, || function.call((state.clone(), context)))?;
         self.lua
             .from_value(if next.is_nil() { state } else { next })
-    }
-
-    /// Re-read scripts even when their paths stayed the same (explicit reload).
-    pub fn reload(&mut self) {
-        self.paths.clear();
-        self.loaded.clear();
-        self.lua = vm(&self.notices, &self.shell);
     }
 
     /// Take the notices for the person.
@@ -211,6 +245,47 @@ impl Plugins {
     fn notice(&self, text: String) {
         self.notices.borrow_mut().push(text);
     }
+}
+
+/// A loop in a plugin must not freeze the coordinator or config validation.
+fn bounded<T>(lua: &Lua, call: impl FnOnce() -> mlua::Result<T>) -> mlua::Result<T> {
+    lua.set_hook(
+        HookTriggers::new().every_nth_instruction(1_000_000),
+        |_, _| {
+            Err(mlua::Error::runtime(
+                "plugin exceeded its instruction limit",
+            ))
+        },
+    )?;
+    let result = call();
+    lua.remove_hook();
+    result
+}
+
+fn check_exports(table: &Table) -> mlua::Result<()> {
+    table.get::<Option<Function>>("update")?;
+    if let Some(layouts) = table.get::<Option<Table>>("layouts")? {
+        for layout in layouts.pairs::<String, Function>() {
+            layout?;
+        }
+    }
+    if let Some(keys) = table.get::<Option<Table>>("keys")? {
+        for mode in keys.pairs::<String, Table>() {
+            let (mode, bindings) = mode?;
+            if !matches!(mode.as_str(), "view" | "navigate") {
+                return Err(mlua::Error::runtime(format!("unknown key mode {mode}")));
+            }
+            for binding in bindings.pairs::<String, Function>() {
+                let (key, _) = binding?;
+                if crate::keys::canonical(&key).as_deref() != Some(&key) {
+                    return Err(mlua::Error::runtime(format!(
+                        "non-canonical plugin key {key}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A Lua VM with the `nui` helpers, and `print` going to the person.
@@ -349,17 +424,6 @@ fn style(table: Option<Table>) -> mlua::Result<Style> {
     Ok(style)
 }
 
-/// A plugin path: `~/` is the home; a relative one starts from `base`.
-fn resolve(path: &str, base: &Path) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_default()
-            .join(rest),
-        None => base.join(path),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,7 +437,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("plugin.lua"), code).unwrap();
         let mut plugins = Plugins::new("sh".into());
-        plugins.sync(&["plugin.lua".into()], &dir);
+        let mut source = Source::new(dir.join("plugin.lua").to_string_lossy().into());
+        source.capture().unwrap();
+        plugins.sync(&[source]).unwrap();
         assert!(plugins.take_notices().is_empty());
         plugins
     }
@@ -463,10 +529,18 @@ mod tests {
     }
 
     #[test]
+    fn runaway_plugin_code_is_rejected() {
+        let lua = Lua::new();
+        let error = bounded(&lua, || lua.load("while true do end").exec()).unwrap_err();
+        assert!(error.to_string().contains("instruction limit"));
+        assert_eq!(lua.load("return 42").eval::<i32>().unwrap(), 42);
+    }
+
+    #[test]
     fn errors_are_reported() {
         let plugins =
             plugins("return { keys = { view = { x = function(state) state.sessions = 7 end } } }");
         let error = plugins.key("view", "x", &sample()).unwrap().unwrap_err();
-        assert!(error.starts_with("plugin plugin.lua, key x"), "{error}");
+        assert!(error.contains("plugin.lua, key x"), "{error}");
     }
 }

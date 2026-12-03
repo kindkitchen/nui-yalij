@@ -140,17 +140,26 @@ Configuration and agent help, without starting a server:
 
 ```nu
 nui-yalij config path             # Selected file (also the default config action)
-nui-yalij config show             # File contents, or a default template if missing
-nui-yalij config init             # Preview creating a starter
-nui-yalij config init --apply     # Create it; never overwrite an existing file
-nui-yalij config check            # Validate global and all profile files
+nui-yalij config show             # Pending draft, latest revision, or starter
+nui-yalij config init             # Preview creating an editable draft
+nui-yalij config init --apply     # Create a draft; never overwrite a file
+nui-yalij config check            # Check global and profile drafts without saving
 nui-yalij --profile work config path  # Select profiles/work.kdl instead
 nui-yalij skill                   # Print the bundled agent skill as Markdown
 ```
 
-Edit the file from `config path`, validate it, then run `nui-yalij reload` to
-apply global/profile changes to a running server. `config check` checks KDL and
-the selected profile, not plugin execution or session overrides (checked live).
+Inside nui-yalij, **Control+Option+,** (Control+Alt+, on other keyboards) opens
+the global config in a private editor that fills the entire client. It works
+over panes, containers, and navigation. The starter begins with `editor "vi"`.
+Use a different executable and optional arguments, for example
+`editor "nvim" "-f"`. Save and exit to validate and apply. A rejected edit leaves
+the live config alone and keeps the draft in `<config>/.edits/`.
+
+For manual edits, start with the text from `config show` and edit the file
+from `config path`. Run `nui-yalij reload` to apply a global or profile draft.
+`config check` checks syntax, settings, key conflicts, and plugin loading.
+A running server also checks session overrides and rehearses active layouts
+and automatic hooks before applying.
 
 [`skills/nui-yalij/SKILL.md`](skills/nui-yalij/SKILL.md) explains the application,
 config schema, layers, navigation and safe agent workflows. `nui-yalij skill`
@@ -187,6 +196,8 @@ Default keys (overridable by decoration):
 
 | Where      | Key         | Action |
 |------------|-------------|--------|
+| anywhere in nui-yalij | Ctrl+Alt+, | Edit global settings in a private fullscreen editor |
+| view / containers | Ctrl+Alt+T / F / B | Open native navigation, the file tree, or visits fullscreen, without a container |
 | view / containers | Ctrl+Alt+Command+Space | Open, raise, or close the container showing navigation (`t` in a pane does too) |
 | view / containers | Ctrl+Alt+H/J/K/L | Toggle the left/bottom/top/right container |
 | view / containers | Esc twice | Open or raise navigation without closing other containers (300 ms) |
@@ -194,6 +205,7 @@ Default keys (overridable by decoration):
 | container  | i / Esc     | Show its own shell / hide it and return to normal content |
 | container  | mouse wheel | Scroll its shell's output back; typing returns to the bottom |
 | containers | drag the inner edge | Resize it; the attached session keeps the size |
+| view       | wheel / Ctrl+Alt+Page Up or Page Down | Scroll this pane’s history |
 | view       | enter       | Restart the focused stopped/exited terminal |
 | navigation | [ / ]       | Show the previous/next representation |
 | navigation | h/l, ←/→    | Focus the section left/right |
@@ -213,6 +225,11 @@ Default keys (overridable by decoration):
 | Vimcp | y / Escape | Copy / clear selection, or leave if there is none |
 | navigation | q           | Disconnect **this instance only** |
 | navigation | Q           | Stop **all session servers and clients in this catalog** |
+
+The native list, file tree, search, and visits show a dim directory line below
+each pane name. Fullscreen navigation uses the same keys as the container.
+Escape returns to the view. The Welcome activity groups shortcuts and includes
+a glossary.
 
 Adding creates one of every child level down to a new shell, in the hovered
 terminal's directory. Enter takes a typed name and continues naming the next
@@ -454,9 +471,9 @@ panes in native navigation; it does nothing in Vimcp. Press `y` to copy to
 Resizing drops the snapshot.
 
 Dragging across cells copies on mouse release in Vimcp and panels. Set
-`mouse selection` in decoration for drag-to-copy in the plain terminal too.
-The default, `mouse native`, leaves ordinary terminal selection and the scroll
-wheel to the outer terminal when no interactive overlay needs the mouse.
+`mouse selection` for drag-to-copy in the pane view too. With the default
+`mouse native`, the wheel scrolls the pane under the pointer. To select with
+the outer terminal, hold its mouse override key (usually Shift) or use Vimcp.
 
 Pi and Noopi completion notices appear at the top right for eight seconds each.
 If several arrive at once, they queue. A click dismisses the notice and focuses
@@ -486,16 +503,30 @@ Old singleton `attached`/`navigation`/`message` presence is not restored.
 
 ## Decoration: global → profile → session
 
-All three levels have the same KDL schema:
+| Layer | Editable file | When accepted |
+|-------|---------------|---------------|
+| global | `$XDG_CONFIG_HOME/nui-yalij/decoration.kdl` (`~/.config/...`) | Fullscreen editor, explicit `reload`, or first import |
+| profile | `<config>/profiles/<name>.kdl` | Explicit `reload` or first import |
+| session | `<global.kdl>.sessions/<id>/decoration.kdl` | Live |
 
-| Layer | File | When read |
-|-------|------|-----------|
-| global | `$XDG_CONFIG_HOME/nui-yalij/decoration.kdl` (`~/.config/...`) | Server start / explicit `reload` |
-| profile | `<config>/profiles/<name>.kdl` | Server start / explicit `reload` |
-| session | `<global.kdl>.sessions/<id>/decoration.kdl` | Live, including deletion |
+Each layer keeps numbered files in a sibling directory: `decoration.kdl.history/`
+or `<name>.kdl.history/`. The highest working revision is used. Inspect the
+numbered files and delete the newer ones to roll back. No command is needed.
+Deleting a draft does not delete accepted versions. With no global versions or
+draft to import, the app creates a starter. Optional layers with no versions
+inherit their settings. Existing editable files are imported without being
+overwritten. Lua source files are not copied into history.
+
+`editor` and the `edit-config` shortcut are global only. Otherwise the three
+layers use the same schema.
 
 ```kdl
+editor "vi"
 keys {
+    edit-config "ctrl-alt-,"
+    direct-nav ctrl-alt-t
+    direct-files ctrl-alt-f
+    direct-visits ctrl-alt-b
     panel ctrl-alt-super-space
     left h left
     right l right
@@ -546,7 +577,9 @@ profile's commands are written into a session, but a call only works for the
 calling instance's own; `reload` and live session edits rewrite them. Plugin
 lists accumulate, later entries take precedence, and duplicate paths load
 once. Paths are relative to **their decoration file**, or start with `~/`.
-Unknown nodes, actions, properties, keys and colors are errors.
+Unknown nodes, actions, properties, keys and colors are errors. Two actions
+that use the same key in the same mode are checked for conflicts. An explicit
+global shortcut can take precedence over a local default.
 
 Escape gestures **open or raise**, never toggle, navigation. Double Escape
 works in the terminal view and containers. Hold works only in the terminal view.
@@ -604,13 +637,13 @@ client asks the terminal around it on attach, giving everything back on exit:
 - **In navigation:** progress shows by its pane (and the containers above it)
   as a percentage or `working`, a bell nobody saw as `bell` until the pane is
   focused.
-- **History:** what the main screen of the focused pane's terminal scrolls
-  away goes into the history of the terminal around, as if the program ran
-  there. Its own scrolling and search reach it: zellij's scroll and search
-  modes, the mouse wheel, a terminal's find. A program on the alternate screen
-  (vim, less) gets the alternate screen around, so the wheel sends it arrows,
-  as zellij and terminals do. A program clearing its history (`CSI 3 J`, as
-  `clear` and Pi's redraws do) clears it around.
+- **History:** the main screen keeps 10,000 rows per terminal. Each viewer
+  scrolls each pane independently, even when two panes show the same terminal.
+  New output does not move a scrolled view. Typing or pasting into the pane
+  returns that viewer to the bottom. The wheel still goes to a program that
+  asks for it, or sends arrows on its alternate screen. The focused terminal's
+  history also goes to the outer terminal, so its find still works. A program
+  clearing history (`CSI 3 J`) clears the pane and the outer history.
 
 The client draws on the main screen of the terminal around: attaching, what
 the screen showed scrolls into the history; detaching clears the screen and
@@ -743,5 +776,5 @@ around (keys, focus, colors, clipboard, titles, progress, history, screens).
 
 PTY content stays in memory: disconnect/reconnect preserves it, server restart
 does not. State persists and starts the terminals that should run again. No
-network transport. The plain view keeps the outer terminal's scrolling with the default mouse setting.
+network transport. Scroll positions are kept in memory per connected viewer.
 For background startup errors, see `<global.kdl>.server.log`.

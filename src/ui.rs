@@ -1,6 +1,11 @@
 //! Drawing: shared session state and client presence, styled by decoration.
 
-use std::{cmp::Ordering, path::Path};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, VecDeque},
+    num::NonZeroU16,
+    path::Path,
+};
 
 use ratatui::{
     Frame,
@@ -15,9 +20,10 @@ use crate::decoration::{Decoration, Theme};
 use crate::folders::{self, Item, Tree, View};
 use crate::layout::{Draw, Scene, Shown};
 use crate::line_input;
-use crate::runtime::{Screens, lock};
+use crate::runtime::{History, Mark, Screens, lock};
 use crate::state::{
-    Level, Location, Navigation, Nui, Operation, Search, StateRepresentation, Status, Terminal,
+    Level, Location, Navigation, Nui, Operation, Place, Search, StateRepresentation, Status,
+    Terminal,
 };
 
 /// The keys of a representation: the fs one is only moved in.
@@ -59,12 +65,14 @@ pub fn view(
     scene: &Scene,
     cursor_visible: bool,
     d: &Decoration,
+    scrolls: &HashMap<Place, Mark>,
 ) {
     let here = nui.location();
     for shown in &scene.panes {
         let focused = cursor_visible && Some(shown.at) == here;
         let buffer = frame.buffer_mut();
-        let cursor = pane(buffer, nui, runtime, shown);
+        let scroll = Place::at(nui, Level::Pane, shown.at).and_then(|at| scrolls.get(&at).copied());
+        let cursor = pane(buffer, nui, runtime, shown, scroll);
         if let Some(cursor) = cursor.filter(|_| focused) {
             frame.set_cursor_position(cursor);
         } else if focused
@@ -156,17 +164,7 @@ pub fn panel_terminal(
     let cursor = draw_screen(frame.buffer_mut(), area, screen, false);
     let scrolled = screen.scrollback();
     if scrolled > 0 {
-        // how far back it shows, as terminals mark it
-        let mark = format!(" ↑{scrolled}/{} ", screen.scrollback_len());
-        let width = mark.chars().count() as u16;
-        if width <= area.width {
-            frame.buffer_mut().set_string(
-                area.right() - width,
-                area.y,
-                mark,
-                Style::new().add_modifier(Modifier::REVERSED),
-            );
-        }
+        scroll_mark(frame.buffer_mut(), area, scrolled, screen.scrollback_len());
     } else if active
         && !screen.hide_cursor()
         && let Some(cursor) = cursor
@@ -176,46 +174,184 @@ pub fn panel_terminal(
 }
 
 /// Creation help is an overlay. It never writes help text to a shared terminal.
-pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, decoration: &Decoration) {
-    if area.width < 5 || area.height < 3 {
+pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decoration) {
+    if area.width < 5 || area.height < 4 {
         return;
     }
-    let bindings = decoration
-        .bindings()
-        .filter(|(_, keys)| !keys.is_empty())
-        .map(|(action, keys)| format!("{} {}", keys.join("/"), action))
-        .collect::<Vec<_>>()
-        .join("   ");
-    let mut lines = vec![
-        "Session → Workspace → Window → Pane".to_owned(),
-        "Pane → Terminal (the running program)".into(),
-        format!("Activity: {name} · builtin=welcome · on={event}"),
+    let heading = Style::new().fg(d.theme.accent).bold();
+    let muted = Style::new().fg(d.theme.muted);
+    let glossary = [
+        ("Session", "owns running terminals"),
+        ("Workspace", "groups windows"),
+        ("Window", "lays out panes"),
+        ("Pane", "shows a terminal"),
+        ("Terminal", "runs a program"),
     ];
-    let room = usize::from(area.width.saturating_sub(2));
-    let mut line = String::new();
-    for binding in bindings.split("   ") {
-        if line.chars().count() + binding.chars().count() + 2 > room && !line.is_empty() {
-            lines.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push_str("  ");
-        }
-        line.push_str(binding);
+    let width = area.width.saturating_sub(4);
+    let columns = width >= 70;
+    let key_width = if columns { width * 3 / 5 } else { width };
+    let mut keys = vec![Line::styled("Keybindings", heading)];
+    let open = &[
+        ("edit-config", "Settings"),
+        ("direct-nav", "Navigate"),
+        ("direct-files", "Files"),
+        ("direct-visits", "Visits"),
+        ("panel", "Panel"),
+    ];
+    keys.extend(key_lines(d, open, key_width));
+    if !columns {
+        keys.extend([
+            Line::styled("Glossary", heading),
+            Line::raw("Session › Workspace › Window › Pane"),
+            Line::styled("A pane shows a running terminal.", muted),
+        ]);
     }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(1));
-    let area = Rect::new(area.x, area.bottom() - height, area.width, height);
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(lines.join("\n")).block(
-            Block::bordered()
-                .title(" Welcome · type to dismiss ")
-                .border_style(decoration.theme.accent),
+    for (name, group) in [
+        (
+            "Browse",
+            &[
+                ("previous", "Up"),
+                ("next", "Down"),
+                ("left", "Left"),
+                ("right", "Right"),
+                ("previous-tab", "Previous tab"),
+                ("next-tab", "Next tab"),
+                ("enter", "Open"),
+                ("search", "Find"),
+                ("back", "Back"),
+            ][..],
         ),
-        area,
-    );
+        (
+            "Panes",
+            &[
+                ("add", "Add"),
+                ("rename", "Rename"),
+                ("stop", "Stop"),
+                ("remove", "Remove"),
+                ("select", "Mark"),
+                ("cut", "Cut"),
+                ("copy", "Copy"),
+                ("paste", "Paste"),
+            ],
+        ),
+        (
+            "History and text",
+            &[
+                ("scroll-up", "Page up"),
+                ("scroll-down", "Page down"),
+                ("vimcp", "Text selection"),
+                ("select-block", "Select block"),
+                ("copy-text", "Copy text"),
+            ],
+        ),
+        (
+            "Containers",
+            &[
+                ("container:left", "Left"),
+                ("container:bottom", "Bottom"),
+                ("container:top", "Top"),
+                ("container:right", "Right"),
+            ],
+        ),
+        ("Leave", &[("detach", "Detach"), ("quit", "Shut down")]),
+    ] {
+        let lines = key_lines(d, group, key_width);
+        if !lines.is_empty() {
+            keys.push(Line::styled(name, heading));
+            keys.extend(lines);
+        }
+    }
+
+    let height = (keys.len() as u16 + 2).min(area.height.saturating_sub(1));
+    let area = Rect::new(area.x, area.bottom() - height, area.width, height);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .title(Line::styled(" Welcome ", heading))
+        .title_top(Line::styled(" type to dismiss ", muted).right_aligned())
+        .title_bottom(Line::styled(format!(" Activity: {name} · {event} "), muted))
+        .padding(ratatui::widgets::Padding::horizontal(1))
+        .border_style(Style::new().fg(d.theme.accent));
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if columns {
+        let [left, right] =
+            Layout::horizontal([Constraint::Length(key_width), Constraint::Fill(1)])
+                .spacing(2)
+                .areas(inner);
+        let mut definitions = vec![Line::styled("Glossary", heading)];
+        definitions.extend(glossary.map(|(term, meaning)| {
+            Line::from(vec![
+                Span::raw(term).bold(),
+                Span::styled(format!(" — {meaning}"), muted),
+            ])
+        }));
+        frame.render_widget(Paragraph::new(keys), left);
+        frame.render_widget(Paragraph::new(definitions), right);
+    } else {
+        frame.render_widget(Paragraph::new(keys), inner);
+    }
+}
+
+fn key_lines(d: &Decoration, actions: &[(&str, &str)], width: u16) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (action, label) in actions {
+        let key = d.hint(action);
+        if key == "unbound" {
+            continue;
+        }
+        let key = Span::raw(display_key(key)).fg(d.theme.active).bold();
+        let label = Span::raw(format!(" {label}"));
+        let size = key.width() + label.width();
+        if used > 0 && used + 3 + size > usize::from(width) {
+            lines.push(Line::from(std::mem::take(&mut spans)));
+            used = 0;
+        }
+        if used > 0 {
+            spans.push(Span::raw("   "));
+            used += 3;
+        }
+        used += size;
+        spans.extend([key, label]);
+    }
+    if !spans.is_empty() {
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn display_key(mut key: &str) -> String {
+    let mut text = String::new();
+    for (prefix, name) in [
+        ("ctrl-", "Ctrl+"),
+        ("alt-", "Alt+"),
+        (
+            "super-",
+            if cfg!(target_os = "macos") {
+                "Cmd+"
+            } else {
+                "Super+"
+            },
+        ),
+        ("shift-", "Shift+"),
+    ] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            text.push_str(name);
+            key = rest;
+        }
+    }
+    match key {
+        "pageup" => text.push_str("Page Up"),
+        "pagedown" => text.push_str("Page Down"),
+        "space" => text.push_str("Space"),
+        "esc" => text.push_str("Esc"),
+        "enter" => text.push_str("Enter"),
+        _ if !text.is_empty() => text.push_str(&key.to_ascii_uppercase()),
+        _ => text.push_str(key),
+    }
+    text
 }
 
 /// The navigation panel: the tabs of the representations of the state, the
@@ -370,7 +506,8 @@ fn search_panel(
                 decoration.icons.terminal(),
                 hit.label
             ))];
-            if let Some(at) = hit.resolve(nui) {
+            let at = hit.resolve(nui);
+            if let Some(at) = at {
                 spans.extend(marks(
                     nui,
                     runtime,
@@ -379,7 +516,7 @@ fn search_panel(
                     theme,
                 ));
             }
-            Line::from(spans)
+            Entry::pane(Line::from(spans), nui, at, theme)
         },
     );
     if search.results.is_empty() && columns[0].height > 1 {
@@ -525,17 +662,20 @@ fn section(
         } else {
             nui.descend(level, navigation.cursor.with(level, index))
         };
-        let line = item(nui, runtime, level, at, index, theme);
+        let mut line = item(nui, runtime, level, at, index, theme);
         if shelf.level == Some(level)
             && crate::state::Place::at(nui, level, at).is_some_and(|p| shelf.list.contains(&p))
         {
-            line.fg(match shelf.mode {
+            line = line.fg(match shelf.mode {
                 crate::editing::Mode::Select => theme.accent,
                 crate::editing::Mode::Cut => theme.error,
                 crate::editing::Mode::Copy => theme.active,
-            })
+            });
+        }
+        if level == Level::Pane {
+            Entry::pane(line, nui, Some(at), theme)
         } else {
-            line
+            line.into()
         }
     });
 }
@@ -594,6 +734,7 @@ fn native(
     let at = navigation.cursor;
     if navigation.focus == Level::Session {
         folded(buffer, columns[4], &nui.label(Level::Pane, at), theme);
+        path_line(buffer, below(columns[4]), &pane_path(nui, Some(at), theme));
     } else {
         screen(buffer, nui, runtime, at, columns[4], decoration);
     }
@@ -624,17 +765,14 @@ fn screen(
     let title = tail(&whereabouts(nui, at), area.width.saturating_sub(1));
     let title = Span::raw(format!(" {title}")).fg(decoration.theme.muted);
     buffer.set_span(area.x, area.y, &title, area.width);
-    let area = Rect::new(
-        area.x + 1,
-        area.y + 1,
-        area.width.saturating_sub(1),
-        area.height - 1,
-    );
+    let area = below(area);
+    path_line(buffer, area, &pane_path(nui, Some(at), &decoration.theme));
+    let area = below(area);
     if let Some(terminal) = nui.pane(at).map(|pane| pane.terminal)
         && !area.is_empty()
     {
         let shown = Shown { at, terminal, area };
-        pane(buffer, nui, runtime, &shown);
+        pane(buffer, nui, runtime, &shown, None);
     }
 }
 
@@ -675,7 +813,7 @@ pub fn visits(
     let title = Span::raw(" panes").fg(theme.accent).bold();
     listing(buffer, columns[0], title, count, hovered, |index| {
         let Some(at) = places[index] else {
-            return Line::raw(" gone").fg(theme.muted);
+            return Line::raw(" gone").fg(theme.muted).into();
         };
         let label = format!(" {} {}", decoration.icons.terminal(), whereabouts(nui, at));
         let mut spans = vec![Span::raw(label)];
@@ -683,7 +821,7 @@ pub fn visits(
             let shown = [(at.session, pane.terminal)];
             spans.extend(marks(nui, runtime, &shown, true, theme));
         }
-        Line::from(spans)
+        Entry::pane(Line::from(spans), nui, Some(at), theme)
     });
     if count == 0 && columns[0].height > 1 {
         buffer.set_stringn(
@@ -801,35 +939,147 @@ fn fs(
     }
 }
 
-/// A list under its title, the hovered item marked and kept in sight.
+struct Entry {
+    label: Line<'static>,
+    path: Option<Span<'static>>,
+}
+
+impl From<Line<'static>> for Entry {
+    fn from(label: Line<'static>) -> Self {
+        Self { label, path: None }
+    }
+}
+
+impl Entry {
+    fn pane(label: Line<'static>, nui: &Nui, at: Option<Location>, theme: &Theme) -> Self {
+        Self {
+            label,
+            path: Some(pane_path(nui, at, theme)),
+        }
+    }
+
+    fn height(&self) -> u16 {
+        1 + u16::from(self.path.is_some())
+    }
+}
+
+fn pane_path(nui: &Nui, at: Option<Location>, theme: &Theme) -> Span<'static> {
+    let path = at
+        .and_then(|at| nui.shown(at))
+        .and_then(|terminal| terminal.cwd.as_deref())
+        .filter(|cwd| !cwd.is_empty())
+        .map_or_else(
+            || "path unknown".to_owned(),
+            |cwd| {
+                folders::home()
+                    .and_then(|home| {
+                        Path::new(cwd).strip_prefix(home).ok().map(|relative| {
+                            if relative.as_os_str().is_empty() {
+                                "~".to_owned()
+                            } else {
+                                format!("~/{}", relative.display())
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| cwd.to_owned())
+            },
+        );
+    let text = path
+        .chars()
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect::<String>();
+    Span::styled(text, Style::new().fg(theme.muted).dim())
+}
+
+/// An entire row of location, with the distinguishing end kept in sight.
+fn path_line(buffer: &mut Buffer, area: Rect, path: &Span) {
+    if !area.is_empty() {
+        let inset = area.width.saturating_sub(1).min(2);
+        let width = area.width - inset;
+        buffer.set_span(
+            area.x + inset,
+            area.y,
+            &Span::styled(tail(&path.content, width), path.style),
+            width,
+        );
+    }
+}
+
+fn below(area: Rect) -> Rect {
+    if area.height == 0 {
+        return area;
+    }
+    Rect {
+        y: area.y + 1,
+        height: area.height - 1,
+        ..area
+    }
+}
+
+/// A list under its title. Keep the hovered entry and its second line visible.
 fn listing(
     buffer: &mut Buffer,
     area: Rect,
     title: Span,
     count: usize,
     hovered: Option<(usize, Style)>,
-    item: impl Fn(usize) -> Line<'static>,
+    item: impl Fn(usize) -> Entry,
 ) {
     if area.is_empty() {
         return;
     }
     buffer.set_span(area.x, area.y, &title, area.width);
-    let list = Rect {
-        y: area.y + 1,
-        height: area.height - 1,
-        ..area
-    };
-    let first = hovered.map_or(0, |(index, _)| scroll(index, list.height));
-    for (row, index) in (first..count).enumerate().take(list.height as usize) {
-        let line = Rect {
-            y: list.y + row as u16,
-            height: 1,
-            ..list
+    let list = below(area);
+    if list.is_empty() || count == 0 {
+        return;
+    }
+    let focus = hovered.map_or(0, |(idx, _)| idx.min(count - 1));
+    let mut entries = VecDeque::new();
+    let mut room = list.height;
+    for index in (0..=focus).rev().chain(focus + 1..count) {
+        if room == 0 {
+            break;
+        }
+        let entry = item(index);
+        let height = entry.height().min(list.height);
+        if height > room {
+            if index < focus {
+                break;
+            }
+            continue;
+        }
+        room -= height;
+        if index <= focus {
+            entries.push_front((index, entry));
+        } else {
+            entries.push_back((index, entry));
+        }
+    }
+    let mut y = list.y;
+    for (index, entry) in entries {
+        let compact = entry.path.is_some() && list.height == 1;
+        let width = if compact {
+            list.width.div_ceil(2)
+        } else {
+            list.width
         };
         if let Some((_, style)) = hovered.filter(|(hovered, _)| *hovered == index) {
-            buffer.set_style(line, style);
+            buffer.set_style(Rect::new(list.x, y, width, 1), style);
         }
-        buffer.set_line(line.x, line.y, &item(index), line.width);
+        buffer.set_line(list.x, y, &entry.label, width);
+        if let Some(path) = entry.path {
+            if compact {
+                path_line(
+                    buffer,
+                    Rect::new(list.x + width, y, list.width - width, 1),
+                    &path,
+                );
+            } else {
+                y += 1;
+                path_line(buffer, Rect::new(list.x, y, list.width, 1), &path);
+            }
+        }
+        y += 1;
     }
 }
 
@@ -848,11 +1098,6 @@ fn tail(text: &str, width: u16) -> String {
         start = index;
     }
     format!("…{}", &text[start..])
-}
-
-/// The first item shown, so the hovered one stays in a list of `height`.
-fn scroll(hovered: usize, height: u16) -> usize {
-    (hovered + 1).saturating_sub(height.max(1) as usize)
 }
 
 /// An item: a dot when its parent shows it, its label, whether its terminals
@@ -899,7 +1144,7 @@ fn fs_item(
     node: usize,
     home: Option<&Path>,
     decoration: &Decoration,
-) -> Line<'static> {
+) -> Entry {
     let (theme, icons) = (&decoration.theme, decoration.icons);
     let Item::Terminal(at) = tree.item(node) else {
         let icon = Span::raw(icons.folder()).fg(theme.accent);
@@ -907,7 +1152,7 @@ fn fs_item(
         let inside = tree.terminals(nui, node);
         let mut spans = vec!["   ".into(), icon, " ".into(), name.into()];
         spans.extend(marks(nui, runtime, &inside, false, theme));
-        return Line::from(spans);
+        return Line::from(spans).into();
     };
     let session = &nui.sessions[at.session];
     let id = nui.pane(*at).map_or(0, |pane| pane.terminal);
@@ -922,7 +1167,7 @@ fn fs_item(
         spans.push(Span::styled(format!(" · {}", session.name), theme.muted));
     }
     spans.extend(marks(nui, runtime, &[(at.session, id)], true, theme));
-    Line::from(spans)
+    Entry::pane(Line::from(spans), nui, Some(*at), theme)
 }
 
 /// What the terminals inside an item tell, by session and id: how the one of
@@ -1005,9 +1250,16 @@ fn prompt(
         return None;
     }
     let hovered = navigation.cursor.get(navigation.focus);
-    let row = column.y + 1 + (hovered - scroll(hovered, column.height.saturating_sub(1))) as u16;
+    let height = column.height.saturating_sub(1).max(1);
+    let entry = if navigation.focus == Level::Pane {
+        height.min(2)
+    } else {
+        1
+    };
+    let first = (hovered + 1).saturating_sub(usize::from(height / entry));
+    let row = column.y + 1 + (hovered - first) as u16 * entry;
     let width = column.width.max(32).min(top.width);
-    let y = (row + 1).min(top.bottom() - 3);
+    let y = (row + entry).min(top.bottom() - 3);
     let popup = Rect::new(column.x.min(top.right() - width), y, width, 3);
     let (shown, cell) = line_input::view(input, navigation.caret, width - 2);
     let cursor = Position::new(popup.x + 1 + cell, popup.y + 1);
@@ -1082,16 +1334,78 @@ fn popup_block<'a>(title: &'a str, theme: &Theme) -> Block<'a> {
 
 /// A pane: the screen of its terminal, dimmed when it doesn't run.
 /// Returns the cursor of a running terminal, when in sight.
-fn pane(buffer: &mut Buffer, nui: &Nui, runtime: &impl Screens, shown: &Shown) -> Option<Position> {
+fn pane(
+    buffer: &mut Buffer,
+    nui: &Nui,
+    runtime: &impl Screens,
+    shown: &Shown,
+    scroll: Option<Mark>,
+) -> Option<Position> {
     let terminal = nui.shown(shown.at)?;
     let running = terminal.status == Status::Running;
     runtime
         .screen_at(shown.at.session, terminal.id)
         .and_then(|screen| {
             let parser = lock(screen);
+            if let Some(mark) = scroll.filter(|_| !parser.screen().alternate_screen()) {
+                let history = &parser.callbacks().history;
+                let offset = history.offset(mark);
+                if offset > 0 && !shown.area.is_empty() {
+                    draw_history(
+                        buffer,
+                        shown.area,
+                        parser.screen(),
+                        history,
+                        offset,
+                        !running,
+                    );
+                    return None;
+                }
+            }
             let cursor = draw_screen(buffer, shown.area, parser.screen(), !running);
             cursor.filter(|_| running && !parser.screen().hide_cursor())
         })
+}
+
+/// Keep only one copy of the history. Decode the visible rows, with their
+/// colors, into a small temporary screen. At the end, show the live rows.
+fn draw_history(
+    buffer: &mut Buffer,
+    area: Rect,
+    live: &vt100::Screen,
+    history: &History,
+    offset: usize,
+    dim: bool,
+) {
+    let count = offset.min(usize::from(area.height));
+    let height = count as u16;
+    let mut older = vt100::Parser::new(
+        NonZeroU16::new(height).unwrap(),
+        NonZeroU16::new(area.width).unwrap(),
+        0,
+    );
+    for (index, row) in history.rows_from(offset).take(count).enumerate() {
+        if index != 0 {
+            older.process(b"\x1b[m\r\n");
+        }
+        if let Some(row) = vt100::capture::basic_formatted_rows(row, area.width).next() {
+            older.process(row.as_bytes());
+        }
+    }
+    draw_screen_at(buffer, Rect { height, ..area }, older.screen(), dim, 0);
+    if height < area.height {
+        let rest = Rect::new(area.x, area.y + height, area.width, area.height - height);
+        draw_screen_at(buffer, rest, live, dim, 0);
+    }
+    scroll_mark(buffer, area, offset, history.len());
+}
+
+fn scroll_mark(buffer: &mut Buffer, area: Rect, offset: usize, len: usize) {
+    let mark = format!(" ↑{offset}/{len} ");
+    let width = mark.chars().count() as u16;
+    if width <= area.width && area.height > 0 {
+        buffer.set_string(area.right() - width, area.y, mark, Style::new().reversed());
+    }
 }
 
 /// How a terminal is, in words and color: an exit is an error only with a
@@ -1114,8 +1428,8 @@ fn draw_screen(
     screen: &vt100::Screen,
     dim: bool,
 ) -> Option<Position> {
-    let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
-    let (cursor_row, cursor_col) = screen.cursor_position();
+    let rows = screen.size().0.get();
+    let (cursor_row, _) = screen.cursor_position();
     let top = if rows > area.height {
         (cursor_row + 1)
             .saturating_sub(area.height)
@@ -1123,6 +1437,18 @@ fn draw_screen(
     } else {
         0
     };
+    draw_screen_at(buffer, area, screen, dim, top)
+}
+
+fn draw_screen_at(
+    buffer: &mut Buffer,
+    area: Rect,
+    screen: &vt100::Screen,
+    dim: bool,
+    top: u16,
+) -> Option<Position> {
+    let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
+    let (cursor_row, cursor_col) = screen.cursor_position();
     for y in 0..area.height.min(rows - top) {
         let mut x = 0;
         while x < area.width.min(cols) {
@@ -1281,6 +1607,65 @@ mod tests {
     }
 
     #[test]
+    fn named_panes_have_a_dim_path_on_the_next_line() {
+        let mut nui = sample();
+        let first = Location::default();
+        let id = nui.pane(first).unwrap().terminal;
+        nui.sessions[0]
+            .terminals
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .cwd = Some("/tmp/pane-location".into());
+        nui.sessions[0].workspaces[0].windows[0].panes[0].name = Some("named".into());
+        crate::nav::open(&mut nui);
+        for view in [StateRepresentation::Native, StateRepresentation::Fs] {
+            nui.representation = view;
+            let (buffer, rows) = draw(&nui, &Decoration::default(), 180, 30);
+            let name = rows.iter().position(|row| row.contains("named")).unwrap();
+            assert!(rows[name + 1].contains("pane-location"), "{rows:?}");
+            assert!(marked(&buffer, &rows, name + 1, "pane-location").contains(Modifier::DIM));
+        }
+        crate::search::start(&mut nui);
+        let rows = draw(&nui, &Decoration::default(), 180, 30).1;
+        assert!(
+            rows[2].contains("named") && rows[3].contains("/tmp/pane-location"),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn welcome_groups_the_keys_and_glossary() {
+        for (width, height) in [(110, 30), (55, 20), (12, 4)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    welcome(
+                        frame,
+                        frame.area(),
+                        "Welcome",
+                        "pane-created",
+                        &Decoration::default(),
+                    )
+                })
+                .unwrap();
+            if width > 20 {
+                let b = terminal.backend().buffer();
+                let text: String = b.content.iter().map(|cell| cell.symbol()).collect();
+                for label in [
+                    "Keybindings",
+                    "Glossary",
+                    "Ctrl+Alt+,",
+                    "Ctrl+Alt+T",
+                    "Activity: Welcome",
+                ] {
+                    assert!(text.contains(label), "{label}: {text}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn search_shows_results_and_origin_and_handles_any_size() {
         let mut nui = sample();
         crate::nav::open(&mut nui);
@@ -1390,10 +1775,10 @@ mod tests {
         assert!(left.starts_with(" panes"), "{left}");
         assert!(right.starts_with("│ main › vim"), "{right}");
         assert!(
-            shown[3].contains("main › vim")
-                && !shown[3].chars().skip(60).any(|c| c != ' ' && c != '│'),
+            shown[4].contains("main › vim")
+                && !shown[4].chars().skip(60).any(|c| c != ' ' && c != '│'),
             "{}",
-            shown[3]
+            shown[4]
         );
         assert!(
             shown[9].contains("jk move") && shown[9].contains("JK reorder"),
@@ -1511,7 +1896,7 @@ mod tests {
             let d = Decoration::default();
             let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
             terminal
-                .draw(|frame| view(frame, &nui, &runtime, &scene, true, &d))
+                .draw(|frame| view(frame, &nui, &runtime, &scene, true, &d, &Default::default()))
                 .unwrap();
             let top: String = terminal.backend().buffer().content()[..area.width as usize]
                 .iter()

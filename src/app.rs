@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, mpsc::Sender},
     time::{Duration, Instant},
 };
@@ -13,7 +13,8 @@ use std::{
 use ratatui::crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::{
-    decoration::{Decoration, Layer, Library},
+    config::{self, Edit, Mode, Stamp},
+    decoration::{Decoration, Layer, Library, Prepared},
     gestures::{Action, Escapes},
     global::{Catalog, Client},
     ipc::{self, Peer, Render, Request, Response},
@@ -46,6 +47,7 @@ pub struct App {
     store: Store,
     owners: HashMap<u64, SessionServer>,
     library: Library,
+    config_stamp: Vec<(PathBuf, Stamp)>,
     peers: HashMap<u64, Peer>,
     views: HashMap<(u64, u64), Plugins>,
     last_input: HashMap<(u64, u64), u64>,
@@ -75,11 +77,14 @@ struct Outer {
     escapes: Escapes,
     pending_back: Option<(String, Instant)>,
     shells: HashMap<String, PanelShell>,
+    editor: Option<Editor>,
     welcome: HashMap<Place, (String, String)>,
     glass: Option<ratatui::buffer::Buffer>,
     drag: Option<(ratatui::layout::Position, bool)>,
     resize: Option<Resize>,
-    mouse_reports: bool,
+    mouse_drag: Option<bool>,
+    panes: Vec<(ratatui::layout::Rect, Place)>,
+    scrolls: HashMap<Place, Mark>,
     notices: crate::notification::Notices,
     /// It told it lost the focus.
     unfocused: bool,
@@ -92,6 +97,11 @@ struct Outer {
     tty: Option<String>,
     /// What it has of the histories of the terminals it watched.
     seen: Seen,
+}
+
+struct Editor {
+    id: u64,
+    draft: Edit,
 }
 
 struct PanelShell {
@@ -109,6 +119,17 @@ struct Resize {
 }
 
 impl Outer {
+    fn mouse_reports(&mut self, drag: bool, switched: bool) {
+        if self.mouse_drag != Some(drag) || switched {
+            self.bytes.extend_from_slice(if drag {
+                b"\x1b[?1000l\x1b[?1002h\x1b[?1006h"
+            } else {
+                b"\x1b[?1002l\x1b[?1000h\x1b[?1006h"
+            });
+            self.mouse_drag = Some(drag);
+        }
+    }
+
     fn shown_shell(&self, panel: &str) -> Option<u64> {
         self.shells.get(panel).filter(|s| s.insert).map(|s| s.id)
     }
@@ -134,7 +155,7 @@ impl Screens for SessionScreens<'_> {
 impl App {
     pub fn open(
         mut store: Store,
-        library: Library,
+        config: PathBuf,
         events: Sender<Event>,
         shell: String,
         legacy: Option<&Path>,
@@ -182,6 +203,35 @@ impl App {
                 seed.insert(session.id, session);
             }
         }
+        let mut starting = Vec::new();
+        for id in &catalog.sessions {
+            let path = crate::global::session_path(store.path(), *id);
+            let session = match fs::read_to_string(&path) {
+                Ok(text) => crate::session::decode(&text, *id)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => seed
+                    .get(id)
+                    .cloned()
+                    .ok_or_else(|| format!("{}: {error}", path.display()))?,
+                Err(error) => return Err(format!("{}: {error}", path.display())),
+            };
+            starting.push(session);
+        }
+        if starting.is_empty() {
+            let mut fresh = Nui::default();
+            fresh.add_session("main", &shell, None);
+            starting = fresh.sessions;
+        }
+        let (library, warnings) = Library::prepare_checked(config, Mode::Start, |candidate| {
+            for state in &starting {
+                candidate.validate_session(&Layer::default(), state, &shell)?;
+            }
+            Ok(())
+        })?
+        .accept()?;
+        for warning in warnings {
+            eprintln!("config kept its last working version: {warning}");
+        }
+        let config_stamp = Library::history_stamp(&library.root)?;
         // Presence belongs to live transports, never to a previous daemon run.
         catalog.clients.clear();
         let mut owners = HashMap::new();
@@ -215,6 +265,7 @@ impl App {
             store,
             owners,
             library,
+            config_stamp,
             peers: HashMap::new(),
             views: HashMap::new(),
             last_input: HashMap::new(),
@@ -338,6 +389,9 @@ impl App {
             for shell in outer.shells.into_values() {
                 self.shells.remove(shell.id);
             }
+            if let Some(editor) = outer.editor {
+                self.shells.remove(editor.id);
+            }
             if let Some(tty) = outer.tty {
                 self.seen.insert(tty, outer.seen);
             }
@@ -436,11 +490,10 @@ impl App {
 
     fn shell_effects(&mut self) {
         for (id, effect) in self.shells.take_effects() {
-            if let Some(outer) = self
-                .outer
-                .values_mut()
-                .find(|o| o.shells.values().any(|s| s.id == id))
-            {
+            if let Some(outer) = self.outer.values_mut().find(|o| {
+                o.editor.as_ref().is_some_and(|s| s.id == id)
+                    || o.shells.values().any(|s| s.id == id)
+            }) {
                 match effect {
                     Effect::Bell => outer.bytes.push(7),
                     Effect::Copy(bytes) | Effect::Notify(bytes) => outer.bytes.extend(bytes),
@@ -523,10 +576,15 @@ impl App {
             .catalog
             .clients
             .iter()
-            .filter(|client| client.visual.is_none())
             .filter_map(|client| {
                 let outer = self.outer.get(&client.id)?;
                 if outer.unfocused {
+                    return None;
+                }
+                if let Some(editor) = &outer.editor {
+                    return Some((0, editor.id));
+                }
+                if client.visual.is_some() || client.direct.is_some() {
                     return None;
                 }
                 if let Some(panel) = client.overlays.front() {
@@ -756,6 +814,7 @@ impl App {
         added.sort_by_key(|p| (p.session, p.uid));
         for outer in self.outer.values_mut() {
             outer.welcome.retain(|p, _| current.contains(p));
+            outer.scrolls.retain(|p, _| current.contains(p));
         }
         self.known_panes = current;
         let clients: Vec<_> = self.catalog.clients.iter().map(|c| c.id).collect();
@@ -848,12 +907,19 @@ impl App {
                 session: 0,
                 id,
                 generation,
-                ..
+                code,
             } => {
                 if self.shells.exited(id, generation) {
                     self.shells.remove(id);
-                    for outer in self.outer.values_mut() {
+                    let mut finished = None;
+                    for (client, outer) in &mut self.outer {
                         outer.shells.retain(|_, shell| shell.id != id);
+                        if outer.editor.as_ref().is_some_and(|editor| editor.id == id) {
+                            finished = outer.editor.take().map(|editor| (*client, editor.draft));
+                        }
+                    }
+                    if let Some((client, draft)) = finished {
+                        self.finish_editor(client, draft, code);
                     }
                     self.dirty = true;
                 }
@@ -954,6 +1020,7 @@ impl App {
                     shelf: Default::default(),
                     visits: Default::default(),
                     overlays: Default::default(),
+                    direct: None,
                     message: None,
                 });
                 self.peers.get_mut(&id).unwrap().render = Some(render);
@@ -1055,21 +1122,8 @@ impl App {
             }
             Request::List => self.reply(id, Response::Result(Ok(self.list()))),
             Request::Reload => {
-                // Parse everything first; a broken reload keeps the previous snapshot.
-                let library = Library::load(self.library.root.clone())?;
-                for client in &self.catalog.clients {
-                    library.effective(
-                        client.profile.as_deref(),
-                        &self.owners[&client.session].layer,
-                    )?;
-                }
-                self.library = library;
-                self.views.clear();
-                for owner in self.owners.values_mut() {
-                    owner.reload();
-                    owner.write_commands(&self.library);
-                    owner.commit(owner.state.clone(), &self.library)?;
-                }
+                let pending = Library::prepare(self.library.root.clone(), Mode::Reload)?;
+                self.apply_configuration(pending, true)?;
                 self.reply(id, Response::Result(Ok("decoration reloaded".into())));
                 self.dirty = true;
             }
@@ -1088,6 +1142,79 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// No running decoration, plugin set or session is touched until every
+    /// affected layer has passed validation and its revision is stored.
+    fn apply_configuration(
+        &mut self,
+        pending: Prepared,
+        reload_sessions: bool,
+    ) -> Result<(), String> {
+        let mut sessions = Vec::new();
+        for (id, owner) in &self.owners {
+            if reload_sessions {
+                sessions.push((
+                    *id,
+                    owner.stage_decoration(Mode::Reload, &pending.library, &self.shell)?,
+                ));
+            } else {
+                pending
+                    .library
+                    .validate_session(&owner.layer, &owner.state, &self.shell)?;
+            }
+        }
+        for client in &self.catalog.clients {
+            pending
+                .library
+                .effective(client.profile.as_deref(), &Layer::default())?;
+        }
+        let (library, warnings) = pending.accept()?;
+        for (_, plan) in &sessions {
+            plan.accept()?;
+        }
+        self.config_stamp = Library::history_stamp(&library.root)?;
+        for (id, plan) in sessions {
+            self.owners.get_mut(&id).unwrap().use_decoration(plan.layer);
+        }
+        self.library = library;
+        self.views.clear();
+        for owner in self.owners.values_mut() {
+            owner.write_commands(&self.library);
+        }
+        for warning in warnings {
+            self.broadcast(warning);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn poll_configuration(&mut self) -> Result<(), String> {
+        let stamp = Library::history_stamp(&self.library.root)?;
+        if self.config_stamp != stamp {
+            self.config_stamp = stamp;
+            let pending = Library::prepare(self.library.root.clone(), Mode::History)?;
+            self.apply_configuration(pending, false)?;
+        }
+        Ok(())
+    }
+
+    fn poll_session_configuration(&mut self) {
+        let mut errors = Vec::new();
+        for (id, owner) in &mut self.owners {
+            match owner.poll_decoration(&self.library, &self.shell) {
+                Ok(true) => {
+                    self.views.retain(|(_, session), _| session != id);
+                    owner.write_commands(&self.library);
+                    self.dirty = true;
+                }
+                Ok(false) => {}
+                Err(error) => errors.push(error),
+            }
+        }
+        for error in errors {
+            self.broadcast(error);
+        }
     }
 
     /// The connected instance that typed into a terminal last.
@@ -1194,6 +1321,12 @@ impl App {
         if !area.contains(p) {
             return Ok(());
         }
+        if let Some(editor) = self.editor_terminal(id) {
+            if matches!(m.kind, ScrollUp | ScrollDown) {
+                self.dirty |= self.shells.wheel(editor, m.kind == ScrollUp, (p.x, p.y));
+            }
+            return Ok(());
+        }
         match m.kind {
             ScrollUp | ScrollDown => self.wheel(id, area, p, m.kind == ScrollUp),
             Down(Left) => {
@@ -1213,6 +1346,7 @@ impl App {
                             self.end_visual(id);
                             let presence = self.catalog.client_mut(id).unwrap();
                             presence.visits.open = false;
+                            presence.direct = None;
                             presence.overlays = Default::default();
                             self.outer.entry(id).or_default().pending_back = None;
                             nui.focus(at);
@@ -1307,7 +1441,10 @@ impl App {
         area: ratatui::layout::Rect,
         p: ratatui::layout::Position,
     ) -> Option<(Panel, ratatui::layout::Rect)> {
-        let c = self.catalog.client(client).filter(|c| c.visual.is_none())?;
+        let c = self
+            .catalog
+            .client(client)
+            .filter(|c| c.visual.is_none() && c.direct.is_none())?;
         let panels = self.panels(client);
         panels
             .areas(area, &c.overlays)
@@ -1329,7 +1466,8 @@ impl App {
             .map(|(panel, _)| panel)
     }
 
-    /// The wheel over a container scrolls the shell it shows.
+    /// Over a container, the wheel belongs to its shell. Otherwise it
+    /// bookmarks the pane under the mouse, independently for each viewer.
     fn wheel(
         &mut self,
         client: u64,
@@ -1337,24 +1475,93 @@ impl App {
         p: ratatui::layout::Position,
         up: bool,
     ) {
-        let Some((panel, at)) = self.panel_at(client, area, p) else {
+        if let Some((panel, at)) = self.panel_at(client, area, p) {
+            if let Some(id) = self
+                .outer
+                .get(&client)
+                .and_then(|o| o.shown_shell(&panel.name))
+            {
+                let inner = ui::panel_inner(at, &panel);
+                let cell = (
+                    p.x.saturating_sub(inner.x)
+                        .min(inner.width.saturating_sub(1)),
+                    p.y.saturating_sub(inner.y)
+                        .min(inner.height.saturating_sub(1)),
+                );
+                self.dirty |= self.shells.wheel(id, up, cell);
+            }
             return;
-        };
-        let Some(id) = self
+        }
+        if self
+            .catalog
+            .client(client)
+            .is_none_or(|c| c.direct.is_some() || c.visual.is_some())
+        {
+            return;
+        }
+        let Some((area, place)) = self
             .outer
             .get(&client)
-            .and_then(|o| o.shown_shell(&panel.name))
+            .and_then(|outer| outer.panes.iter().rev().find(|(area, _)| area.contains(p)))
+            .copied()
         else {
             return;
         };
-        let inner = ui::panel_inner(at, &panel);
-        let cell = (
-            p.x.saturating_sub(inner.x)
-                .min(inner.width.saturating_sub(1)),
-            p.y.saturating_sub(inner.y)
-                .min(inner.height.saturating_sub(1)),
+        let delta = crate::runtime::WHEEL as isize * if up { 1 } else { -1 };
+        self.scroll_pane(
+            client,
+            place,
+            delta,
+            Some((up, (p.x - area.x, p.y - area.y))),
         );
-        self.dirty |= self.shells.wheel(id, up, cell);
+    }
+
+    fn scroll_pane(
+        &mut self,
+        client: u64,
+        place: Place,
+        delta: isize,
+        wheel: Option<(bool, (u16, u16))>,
+    ) {
+        let Some(owner) = self.owners.get(&place.session) else {
+            return;
+        };
+        let Some(pane) = owner
+            .state
+            .workspaces
+            .iter()
+            .flat_map(|w| &w.windows)
+            .flat_map(|w| &w.panes)
+            .find(|pane| pane.uid == place.uid)
+        else {
+            return;
+        };
+        let Some(screen) = owner.runtime.screen(pane.terminal) else {
+            return;
+        };
+        let parser = lock(screen);
+        let outer = self.outer.entry(client).or_default();
+        let mark = outer.scrolls.get(&place).copied();
+        let history = &parser.callbacks().history;
+        let alternate = parser.screen().alternate_screen();
+        if let Some((up, p)) = wheel
+            && (alternate || mark.is_none_or(|mark| history.offset(mark) == 0))
+            && (alternate
+                || parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None)
+        {
+            drop(parser);
+            owner.runtime.program_wheel(pane.terminal, up, p);
+            return;
+        }
+        if !alternate {
+            if let Some(next) = history.scroll(mark, delta) {
+                outer.scrolls.insert(place, next);
+                outer.welcome.remove(&place);
+                self.dirty |= Some(next) != mark;
+            } else {
+                self.dirty |= outer.scrolls.remove(&place).is_some();
+            }
+        }
     }
 
     /// A container dragged to `percent` keeps it in the client's session.
@@ -1380,11 +1587,9 @@ impl App {
         if next.navigation.is_none() {
             nav::open(&mut next);
         }
-        self.catalog
-            .client_mut(client)
-            .unwrap()
-            .overlays
-            .raise(&name);
+        let c = self.catalog.client_mut(client).unwrap();
+        c.direct = None;
+        c.overlays.raise(&name);
         self.commit(client, next)
     }
 
@@ -1398,6 +1603,91 @@ impl App {
         let mut next = self.projection(Some(client));
         self.catalog.toggle_panel(client, &panel, &mut next);
         self.commit(client, next)
+    }
+
+    fn direct_surface(
+        &mut self,
+        client: u64,
+        surface: Surface,
+        representation: Option<StateRepresentation>,
+    ) -> Result<(), String> {
+        let mut next = self.projection(Some(client));
+        let c = self
+            .catalog
+            .client_mut(client)
+            .ok_or("client is not attached")?;
+        let same =
+            c.direct == Some(surface) && representation.is_none_or(|r| next.representation == r);
+        if c.direct == Some(Surface::Navigation) && (same || surface != Surface::Navigation) {
+            nav::close(&mut next);
+        }
+        c.direct = (!same).then_some(surface);
+        if !same && let Some(representation) = representation {
+            next.representation = representation;
+            if next.navigation.is_none() {
+                nav::open(&mut next);
+            }
+        }
+        let outer = self.outer.entry(client).or_default();
+        outer.pending_back = None;
+        outer.escapes.reset();
+        self.commit(client, next)
+    }
+
+    fn editor_terminal(&self, client: u64) -> Option<u64> {
+        Some(self.outer.get(&client)?.editor.as_ref()?.id)
+    }
+
+    fn open_editor(&mut self, client: u64) -> Result<(), String> {
+        let draft = self.library.edit()?;
+        let (program, args) = self.library.editor();
+        let executable = config::editor_path(program, &self.library.root)?;
+        let mut args = args.to_vec();
+        args.push(draft.path.to_string_lossy().into());
+        let id = self.next_shell;
+        self.next_shell += 1;
+        let area = self.peers[&client]
+            .render
+            .as_ref()
+            .ok_or("no client screen")?
+            .cells()
+            .area;
+        self.shells.size = (area.height, area.width);
+        self.shells.spawn(&crate::state::Terminal {
+            id,
+            command: executable.to_string_lossy().into(),
+            args,
+            cwd: Some(self.library.root.to_string_lossy().into()),
+            ..Default::default()
+        })?;
+        let outer = self.outer.entry(client).or_default();
+        outer.editor = Some(Editor { id, draft });
+        outer.escapes.reset();
+        outer.pending_back = None;
+        outer.drag = None;
+        outer.resize = None;
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn finish_editor(&mut self, client: u64, mut draft: Edit, code: i32) {
+        let result = (|| {
+            if let Some(text) = draft.text()? {
+                if code != 0 {
+                    return Err(format!("editor exited with status {code}"));
+                }
+                let pending = self.library.edited(&draft, text)?;
+                self.apply_configuration(pending, false)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            draft.keep();
+            self.notice(
+                client,
+                format!("Config unchanged: {error}. Draft: {}", draft.path.display()),
+            );
+        }
     }
 
     fn front_shell(&self, client: u64) -> Option<u64> {
@@ -1452,6 +1742,22 @@ impl App {
     }
 
     fn key(&mut self, client: u64, key: KeyEvent) -> Result<(), String> {
+        if let Some(id) = self.editor_terminal(client) {
+            if key.kind != KeyEventKind::Release {
+                self.shells.reset_scroll(id);
+                self.shells
+                    .write(id, &keys::encode(&key, self.shells.keys(id)));
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        if keys::notation(&key).is_some_and(|k| self.library.is_config_key(&k)) {
+            return if key.kind == KeyEventKind::Press {
+                self.open_editor(client)
+            } else {
+                Ok(())
+            };
+        }
         let escape = key.code == KeyCode::Esc && key.modifiers.is_empty();
         let now = Instant::now();
         if self
@@ -1470,9 +1776,11 @@ impl App {
 
     fn key_inner(&mut self, client: u64, key: KeyEvent, gestures: bool) -> Result<(), String> {
         let front = self.catalog.front(client).cloned();
-        let surface = front.as_ref().map(|p| p.surface);
+        let direct = self.catalog.client(client).and_then(|c| c.direct);
+        let surface = direct.or_else(|| front.as_ref().map(|p| p.surface));
         let (session, decoration) = self.decoration(client, surface)?;
         if gestures
+            && direct.is_none()
             && self
                 .catalog
                 .client(client)
@@ -1559,7 +1867,7 @@ impl App {
             }
             return Ok(());
         }
-        if front.is_none()
+        if surface.is_none()
             && let Some(place) = next
                 .location()
                 .and_then(|at| Place::at(&next, Level::Pane, at))
@@ -1568,6 +1876,28 @@ impl App {
             self.dirty = true;
         }
         if let Some(k) = keys::notation(&key) {
+            if let Some((_, surface, repr)) = [
+                (
+                    "direct-nav",
+                    Surface::Navigation,
+                    Some(StateRepresentation::Native),
+                ),
+                (
+                    "direct-files",
+                    Surface::Navigation,
+                    Some(StateRepresentation::Fs),
+                ),
+                ("direct-visits", Surface::Visits, None),
+            ]
+            .into_iter()
+            .find(|(action, _, _)| decoration.binds(action, &k))
+            {
+                return if key.kind == KeyEventKind::Press {
+                    self.direct_surface(client, surface, repr)
+                } else {
+                    Ok(())
+                };
+            }
             let toggle = if let Some(name) = decoration.container_key(&k) {
                 self.catalog.panels.named(name)
             } else if decoration.binds("panel", &k) {
@@ -1638,8 +1968,11 @@ impl App {
                         next.enter(at);
                         next.navigation = nav;
                     }
-                    let panel = self.catalog.front(client).unwrap().clone();
-                    self.catalog.toggle_panel(client, &panel, &mut next);
+                    if direct == Some(Surface::Visits) {
+                        self.catalog.client_mut(client).unwrap().direct = None;
+                    } else if let Some(panel) = front.as_ref() {
+                        self.catalog.toggle_panel(client, panel, &mut next);
+                    }
                     self.commit(client, next)?;
                     if at.is_some() {
                         self.visit_active(client);
@@ -1660,6 +1993,30 @@ impl App {
         let Some(notation) = keys::notation(&key) else {
             return Ok(());
         };
+        if surface.is_none()
+            && let Some(place) = next
+                .location()
+                .and_then(|at| Place::at(&next, Level::Pane, at))
+            && (decoration.binds("scroll-up", &notation)
+                || decoration.binds("scroll-down", &notation))
+        {
+            let outer = self.outer.entry(client).or_default();
+            let rows = outer
+                .panes
+                .iter()
+                .find(|(_, at)| at == &place)
+                .map_or(24, |(area, _)| area.height)
+                .saturating_sub(1)
+                .max(1);
+            let delta = isize::try_from(rows).unwrap()
+                * if decoration.binds("scroll-up", &notation) {
+                    1
+                } else {
+                    -1
+                };
+            self.scroll_pane(client, place, delta, None);
+            return Ok(());
+        }
         // plugin keys of navigation act on the native representation
         if next.navigation.as_ref().is_none_or(|nav| {
             nav.operation.is_none()
@@ -1670,7 +2027,7 @@ impl App {
                 .views
                 .entry((client, session))
                 .or_insert_with(|| Plugins::new(self.shell.clone()));
-            plugins.sync(&decoration.plugins, self.library.root.as_path());
+            plugins.sync(&decoration.plugins)?;
             plugins.client = Some(ClientContext {
                 id: client,
                 session,
@@ -1764,6 +2121,9 @@ impl App {
             let session = next.sessions[at.session].id;
             self.input_owner(session, terminal.id, client);
             if terminal.status == Status::Running {
+                if let Some(place) = Place::at(&next, Level::Pane, at) {
+                    self.outer.entry(client).or_default().scrolls.remove(&place);
+                }
                 let runtime = &self.owners[&session].runtime;
                 let mode = runtime.keys(terminal.id);
                 runtime.write(terminal.id, &keys::encode(&key, mode));
@@ -1777,6 +2137,12 @@ impl App {
     }
 
     fn paste(&mut self, client: u64, text: &str) -> Result<(), String> {
+        if let Some(id) = self.editor_terminal(client) {
+            self.shells.reset_scroll(id);
+            self.shells.paste(id, text);
+            self.dirty = true;
+            return Ok(());
+        }
         self.finish_back(client)?;
         self.outer.entry(client).or_default().escapes.reset();
         if self
@@ -1793,8 +2159,13 @@ impl App {
             return Ok(());
         }
         let mut next = self.projection(Some(client));
-        if let Some(panel) = self.catalog.front(client) {
-            if panel.surface == Surface::Navigation {
+        let surface = self
+            .catalog
+            .client(client)
+            .and_then(|c| c.direct)
+            .or_else(|| self.catalog.front(client).map(|p| p.surface));
+        if let Some(surface) = surface {
+            if surface == Surface::Navigation {
                 nav::paste(&mut next, text);
                 return self.commit(client, next);
             }
@@ -1811,7 +2182,9 @@ impl App {
         };
         let session = next.sessions[at.session].id;
         if let Some(place) = Place::at(&next, Level::Pane, at) {
-            self.outer.entry(client).or_default().welcome.remove(&place);
+            let outer = self.outer.entry(client).or_default();
+            outer.welcome.remove(&place);
+            outer.scrolls.remove(&place);
         }
         self.input_owner(session, terminal.id, client);
         self.owners[&session].runtime.paste(terminal.id, text);
@@ -1924,21 +2297,8 @@ impl App {
                 }
                 self.dirty = true;
             }
-            if self
-                .owners
-                .get_mut(&id)
-                .is_some_and(SessionServer::poll_decoration)
-            {
-                self.views.retain(|(_, session), _| *session != id);
-                if let Some(owner) = self.owners.get_mut(&id) {
-                    owner.write_commands(&self.library);
-                    if let Err(error) = owner.commit(owner.state.clone(), &self.library) {
-                        self.broadcast(error);
-                    }
-                }
-                self.dirty = true;
-            }
         }
+        self.poll_session_configuration();
         self.cleanup();
     }
 
@@ -1968,11 +2328,11 @@ impl App {
             .map(|(id, _)| *id)
             .collect();
         for id in pending {
-            if self
-                .catalog
-                .client(id)
-                .is_none_or(|client| client.overlays.front().is_some() || client.visual.is_some())
-            {
+            if self.catalog.client(id).is_none_or(|client| {
+                client.direct.is_some()
+                    || client.overlays.front().is_some()
+                    || client.visual.is_some()
+            }) {
                 continue;
             }
             let Ok((_, decoration)) = self.decoration(id, None) else {
@@ -1993,6 +2353,9 @@ impl App {
 
     pub fn tick(&mut self) {
         self.poll_files();
+        if let Err(error) = self.poll_configuration() {
+            self.broadcast(error);
+        }
         let mut errors = Vec::new();
         let mut released = Vec::new();
         for (id, owner) in &mut self.owners {
@@ -2040,6 +2403,10 @@ impl App {
             else {
                 continue;
             };
+            if let Some(id) = self.editor_terminal(client) {
+                self.draw_editor(client, id, render);
+                continue;
+            }
             let nui = self.projection(Some(client));
             let Ok((_, decoration)) = self.decoration(client, Some(Surface::Navigation)) else {
                 continue;
@@ -2064,7 +2431,7 @@ impl App {
                 .views
                 .entry((client, base_session))
                 .or_insert_with(|| Plugins::new(self.shell.clone()));
-            plugins.sync(&base.plugins, self.library.root.as_path());
+            let plugin_error = plugins.sync(&base.plugins).err();
             plugins.theme = base.lua_theme();
             let mut place = |name: &str, container: &Container| {
                 plugins
@@ -2111,47 +2478,25 @@ impl App {
                 } else if outer.glass.is_none() {
                     outer.glass = Some(render.cells().clone());
                 }
-                let welcome = &outer.welcome;
                 let reports = base.mouse
                     || outer.notices.current().is_some()
                     || c.visual.is_some()
+                    || c.direct.is_some()
                     || c.overlays.front().is_some();
-                if reports != outer.mouse_reports || switched.is_some() {
-                    outer.bytes.extend_from_slice(if reports {
-                        b"\x1b[?1002h\x1b[?1006h"
-                    } else {
-                        b"\x1b[?1002l\x1b[?1006l"
-                    });
-                    outer.mouse_reports = reports;
-                }
+                outer.mouse_reports(reports, switched.is_some());
+                outer.panes = scene
+                    .panes
+                    .iter()
+                    .filter_map(|shown| {
+                        Place::at(&nui, Level::Pane, shown.at).map(|p| (shown.area, p))
+                    })
+                    .collect();
                 let panels = containers.areas(area, &c.overlays);
                 let shells = &mut self.shells;
                 render.draw(|frame| {
-                    ui::view(frame, &nui, &screens, &scene, panels.is_empty(), &base);
-                    for shown in &scene.panes {
-                        if let Some((name, event)) =
-                            Place::at(&nui, Level::Pane, shown.at).and_then(|p| welcome.get(&p))
-                        {
-                            ui::welcome(frame, shown.area, name, event, &base);
-                        }
-                    }
-                    for (panel, area) in panels {
-                        let active = c.overlays.front() == Some(panel.name.as_str());
-                        let d = if panel.surface == Surface::Navigation {
-                            &decoration
-                        } else {
-                            &base
-                        };
-                        let shell = outer.shown_shell(&panel.name);
-                        let area = ui::container(frame, area, panel, active, shell.is_some(), d);
-                        if let Some(id) = shell {
-                            shells.resize(id, area.height, area.width);
-                            if let Some(screen) = shells.screen(id) {
-                                ui::panel_terminal(frame, area, screen, active);
-                            }
-                            continue;
-                        }
-                        match panel.surface {
+                    if let Some(surface) = c.direct {
+                        let area = frame.area();
+                        match surface {
                             Surface::Navigation => ui::navigation_in(
                                 frame,
                                 &nui,
@@ -2159,12 +2504,62 @@ impl App {
                                 &decoration,
                                 area,
                                 &c.shelf,
-                                active,
+                                true,
                             ),
                             Surface::Visits => {
-                                ui::visits(frame, area, &nui, &screens, &c.visits, d)
+                                ui::visits(frame, area, &nui, &screens, &c.visits, &base)
                             }
                             Surface::Empty => {}
+                        }
+                    } else {
+                        ui::view(
+                            frame,
+                            &nui,
+                            &screens,
+                            &scene,
+                            panels.is_empty(),
+                            &base,
+                            &outer.scrolls,
+                        );
+                        for shown in &scene.panes {
+                            if let Some((name, event)) = Place::at(&nui, Level::Pane, shown.at)
+                                .and_then(|p| outer.welcome.get(&p))
+                            {
+                                ui::welcome(frame, shown.area, name, event, &base);
+                            }
+                        }
+                        for (panel, area) in panels {
+                            let active = c.overlays.front() == Some(panel.name.as_str());
+                            let d = if panel.surface == Surface::Navigation {
+                                &decoration
+                            } else {
+                                &base
+                            };
+                            let shell = outer.shown_shell(&panel.name);
+                            let area =
+                                ui::container(frame, area, panel, active, shell.is_some(), d);
+                            if let Some(id) = shell {
+                                shells.resize(id, area.height, area.width);
+                                if let Some(screen) = shells.screen(id) {
+                                    ui::panel_terminal(frame, area, screen, active);
+                                }
+                                continue;
+                            }
+                            match panel.surface {
+                                Surface::Navigation => ui::navigation_in(
+                                    frame,
+                                    &nui,
+                                    &screens,
+                                    &decoration,
+                                    area,
+                                    &c.shelf,
+                                    active,
+                                ),
+                                Surface::Visits => {
+                                    ui::visits(frame, area, &nui, &screens, &c.visits, d)
+                                }
+                                Surface::Empty => {}
+                            }
                         }
                     }
                     if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {
@@ -2175,7 +2570,7 @@ impl App {
                     }
                 })
             };
-            let notice = plugins.take_notices().pop();
+            let notice = plugin_error.or_else(|| plugins.take_notices().pop());
             if let Some(notice) = notice {
                 self.notice(client, notice);
             }
@@ -2205,6 +2600,42 @@ impl App {
         // the rest of a long history goes with the next drawing
         self.dirty |= waiting;
         self.persist();
+    }
+
+    fn draw_editor(&mut self, client: u64, id: u64, mut render: Render) {
+        let result = (|| {
+            let switched = !render.alternate();
+            if switched {
+                render.switch(true)?;
+            }
+            let area = render.cells().area;
+            self.shells.resize(id, area.height, area.width);
+            render
+                .draw(|frame| {
+                    if let Some(screen) = self.shells.screen(id) {
+                        ui::panel_terminal(frame, frame.area(), screen, true);
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            let outer = self.outer.entry(client).or_default();
+            outer.mouse_reports(false, switched);
+            let mut bytes = std::mem::take(&mut outer.bytes);
+            bytes.extend(render.take());
+            if let Some(peer) = self.peers.get_mut(&client) {
+                peer.render = Some(render);
+            }
+            if switched {
+                self.reply(client, Response::Screen(true));
+            }
+            if !bytes.is_empty() {
+                self.reply(client, Response::Frame(bytes));
+            }
+            Ok::<_, String>(())
+        })();
+        if let Err(error) = result {
+            eprintln!("client {client}: render editor: {error}");
+            self.disconnect(client);
+        }
     }
 
     /// Keep the terminal around an instance as the terminal it watches would
@@ -2317,7 +2748,7 @@ mod tests {
             let (events, _) = mpsc::channel();
             App::open(
                 store,
-                Library::load(dir.join("config")).unwrap(),
+                dir.join("config"),
                 events,
                 "/bin/sh".into(),
                 Some(&legacy),

@@ -30,6 +30,8 @@ pub struct Client {
     pub profile: Option<String>,
     pub visits: crate::panels::Visits,
     pub overlays: Open,
+    /// A live, fullscreen surface that does not need a container.
+    pub direct: Option<Surface>,
     pub shelf: crate::editing::Shelf,
     pub visual: Option<crate::visual::Visual>,
     pub navigation: Option<Navigation>,
@@ -55,7 +57,8 @@ impl Catalog {
     }
 
     pub fn front(&self, id: u64) -> Option<&Panel> {
-        self.panels.named(self.client(id)?.overlays.front()?)
+        let client = self.client(id).filter(|c| c.direct.is_none())?;
+        self.panels.named(client.overlays.front()?)
     }
 
     pub fn surface(&self, id: u64, surface: Surface) -> Option<&Panel> {
@@ -67,14 +70,22 @@ impl Catalog {
 
     pub fn settle_panels(&mut self) {
         for c in &mut self.clients {
-            if self.panels.first(Surface::Navigation).is_none() {
+            if c.direct == Some(Surface::Navigation) && c.navigation.is_none() {
+                c.direct = None;
+            }
+            if self.panels.first(Surface::Navigation).is_none()
+                && c.direct != Some(Surface::Navigation)
+            {
                 c.navigation = None;
             }
             if self.panels.first(Surface::Visits).is_none() {
                 c.visits.open = false;
             }
-            c.overlays
-                .settle(&self.panels, c.navigation.is_some(), c.visits.open);
+            c.overlays.settle(
+                &self.panels,
+                c.navigation.is_some() && c.direct != Some(Surface::Navigation),
+                c.visits.open,
+            );
         }
     }
 
@@ -85,6 +96,10 @@ impl Catalog {
             .iter_mut()
             .find(|c| c.id == id)
             .expect("attached");
+        if c.direct.take() == Some(Surface::Navigation) {
+            c.navigation = None;
+            crate::nav::close(next);
+        }
         c.overlays.toggle(&panel.name);
         let shown = c.overlays.showing(&self.panels, panel.surface).is_some();
         match panel.surface {
@@ -279,6 +294,7 @@ impl Catalog {
                         shelf: shelf.unwrap_or_default(),
                         visits: visits.unwrap_or_default(),
                         overlays: overlays.unwrap_or_default(),
+                        direct: None,
                         navigation: projection.navigation,
                         representation,
                         message: projection.message,
@@ -394,6 +410,7 @@ mod tests {
                 shelf: Default::default(),
                 visits: Default::default(),
                 overlays: Open::decode(&"overlays top".parse().unwrap()).unwrap(),
+                direct: None,
                 message: Some("hello".into()),
                 navigation: Some(Navigation {
                     focus: Level::Pane,

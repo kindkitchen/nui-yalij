@@ -17,6 +17,10 @@ use unicode_width::UnicodeWidthStr;
 const BIN: &str = env!("CARGO_BIN_EXE_nui-yalij");
 // Keyboard reports for the default container shortcuts.
 const PANEL_KEY: &str = "\x1b[32;15u";
+const CONFIG_KEY: &str = "\x1b[44;7u";
+const DIRECT_NAV: &str = "\x1b[116;7u";
+const DIRECT_FILES: &str = "\x1b[102;7u";
+const DIRECT_VISITS: &str = "\x1b[98;7u";
 const LEFT_KEY: &str = "\x1b[104;7u";
 const BOTTOM_KEY: &str = "\x1b[106;7u";
 const TOP_KEY: &str = "\x1b[107;7u";
@@ -633,10 +637,16 @@ fn per_instance_profiles_static_reload_and_live_session_override() {
     work.text_is("panes");
     work.send("\x1b");
     work.view();
-    let code = fs::read_to_string(&plugin)
-        .unwrap()
-        .replace("WORK", "RELOADED");
-    home.write(&plugin, &code);
+    let code = fs::read_to_string(&plugin).unwrap();
+    home.write(
+        &plugin,
+        "return { layouts = { tabs = function() error('bad layout') end } }",
+    );
+    let reload = home.command(&["reload"]);
+    assert!(!reload.status.success());
+    assert!(String::from_utf8_lossy(&reload.stderr).contains("bad layout"));
+    work.text_is("WORK");
+    home.write(&plugin, &code.replace("WORK", "RELOADED"));
     assert!(!work.text().contains("RELOADED"));
     home.ok(&["reload"]);
     work.text_is("RELOADED");
@@ -657,12 +667,66 @@ fn per_instance_profiles_static_reload_and_live_session_override() {
     plain.send("\x1b");
     plain.view();
     assert_eq!(home.pid(1, 1), Some(pid));
-    // Removing a live override restores the previous successful static snapshot.
-    fs::remove_file(home.decoration(1)).unwrap();
+    // Removing the accepted session version restores the inherited layers.
+    fs::remove_file(
+        home.decoration(1)
+            .with_extension("kdl.history")
+            .join("00000001.kdl"),
+    )
+    .unwrap();
     thread::sleep(Duration::from_millis(450));
     plain.detach("\x03");
     work.detach("\x02");
     assert_eq!(home.pid(1, 1), Some(pid));
+}
+
+#[test]
+fn config_history_rejects_bad_drafts_and_rolls_back_after_deletion() {
+    let home = Home::new("config-history");
+    let draft = home.config().join("decoration.kdl");
+    let history = home.config().join("decoration.kdl.history");
+    let one = history.join("00000001.kdl");
+    let two = history.join("00000002.kdl");
+    home.write(&draft, "keys { panel f1 }");
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    assert_eq!(fs::read_to_string(&one).unwrap(), "keys { panel f1 }");
+    home.write(&draft, "keys { panel f2 }");
+    home.ok(&["reload"]);
+    assert_eq!(fs::read_to_string(&two).unwrap(), "keys { panel f2 }");
+
+    for invalid in [
+        "keys {",
+        "keys { panel f1; direct-nav f1 }",
+        "plugin missing.lua",
+    ] {
+        home.write(&draft, invalid);
+        assert!(!home.command(&["reload"]).status.success(), "{invalid}");
+        assert!(!history.join("00000003.kdl").exists());
+    }
+    home.stop();
+    tui.exited();
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.send("\x1bOQ");
+    tui.text_is(" native ");
+    tui.send("\x1bOQ");
+    tui.view();
+
+    // Leaving the last imported draft in place does not resurrect it.
+    home.write(&draft, "keys { panel f2 }");
+    fs::remove_file(&two).unwrap();
+    thread::sleep(Duration::from_millis(450));
+    tui.send("\x1bOP");
+    tui.text_is(" native ");
+    tui.send("\x1bOP");
+    tui.view();
+    fs::remove_file(&one).unwrap();
+    home.wait("a new default config", || {
+        fs::read_to_string(&one).is_ok_and(|text| text.starts_with("editor \"vi\"\n"))
+    });
+    tui.send(PANEL_KEY);
+    tui.text_is(" native ");
 }
 
 #[test]
@@ -856,10 +920,20 @@ fn the_terminal_around_keeps_the_history_of_the_terminal_watched() {
     // what scrolls away goes into its history, in order, once; the rows the
     // screen still shows are not history yet
     tui.send("seq 1000 1099\r");
-    tui.wait("the history", |tui| tui.history().len() == 72);
+    let expected = (1000..=1070).collect::<Vec<_>>();
+    tui.wait("the history", |tui| {
+        numbers(&tui.history(), 1000) == expected
+    });
     let history = tui.history();
-    assert_eq!(history[0].trim_end(), "$ seq 1000 1099");
-    assert_eq!(numbers(&history, 1000), (1000..=1070).collect::<Vec<_>>());
+    // Attachment can also push pre-existing outer rows into history.
+    assert_eq!(
+        history
+            .iter()
+            .filter(|row| row.trim_end() == "$ seq 1000 1099")
+            .count(),
+        1
+    );
+    assert_eq!(numbers(&history, 1000), expected);
     assert!(tui.rows()[0].starts_with("1071") && tui.rows()[29].starts_with('$'));
 
     // a program on the alternate screen gets the alternate screen around,
@@ -1427,9 +1501,9 @@ fn prototype_welcome_runs_for_creation_not_attach_and_skips_a_bad_script() {
     home.write(&home.global(), "catalog version=1 { activities { activity Greet builtin=welcome; activity Broken script=missing; activity Track script=created.sh; on pane-created { run Broken; run Track; run Greet } } }");
     let mut tui = Tui::start(&home, &["--profile", "work", "attach", "main"]);
     tui.prompt();
-    tui.text_is("ctrl-g panel");
+    tui.text_is("Ctrl+G Panel");
     tui.text_is("Activity: Greet");
-    tui.text_is("Session → Workspace");
+    tui.text_is("Glossary");
     let calls = || fs::read_to_string(home.dir.join("global.kdl.calls")).unwrap_or_default();
     home.wait("one creation", || calls().lines().count() == 1);
     assert!(
@@ -1449,7 +1523,11 @@ fn prototype_welcome_runs_for_creation_not_attach_and_skips_a_bad_script() {
     assert!(!other.text().contains("type to dismiss"));
     tui.send("\x07anew\r\r");
     tui.text_is("Activity: Greet");
-    other.text_is("ctrl-alt-super-space panel");
+    other.text_is(if cfg!(target_os = "macos") {
+        "Ctrl+Alt+Cmd+Space Panel"
+    } else {
+        "Ctrl+Alt+Super+Space Panel"
+    });
     home.wait("two creations", || calls().lines().count() == 2);
     assert_ne!(calls().lines().next(), calls().lines().nth(1));
 }
@@ -1524,23 +1602,23 @@ fn name_prompts_edit_in_the_middle_and_move_the_visible_cursor() {
     tui.prompt();
     tui.send(&format!("{PANEL_KEY}r\x15abcd"));
     tui.text_is("abcd");
-    let (row, start) = tui
-        .rows()
-        .iter()
-        .enumerate()
-        .find_map(|(y, row)| {
-            let (before, _) = row.split_once("abcd")?;
-            Some((y as u16, before.width() as u16))
-        })
-        .unwrap();
-    let cursor = |t: &Tui| t.screen.lock().unwrap().screen().cursor_position();
-    tui.wait("cursor at the end of the prompt", |t| {
-        cursor(t) == (row, start + 4)
-    });
+    // The pane label can change when the foreground program is first
+    // observed. Measure the caret relative to its current prompt.
+    let caret = |t: &Tui| {
+        let screen = t.screen.lock().unwrap();
+        let cursor = screen.screen().cursor_position();
+        screen
+            .screen()
+            .rows(0, COLS)
+            .enumerate()
+            .find_map(|(y, row)| {
+                let (before, _) = row.split_once("abcd")?;
+                (cursor.0 == y as u16).then(|| cursor.1.saturating_sub(before.width() as u16))
+            })
+    };
+    tui.wait("cursor at the end of the prompt", |t| caret(t) == Some(4));
     tui.send("\x1b[D\x1b[D");
-    tui.wait("cursor moved two cells left", |t| {
-        cursor(t) == (row, start + 2)
-    });
+    tui.wait("cursor moved two cells left", |t| caret(t) == Some(2));
     tui.send("\x1b[3~\x1b[200~é!\x1b[201~\x1b[1;7D<\x1b[1;7C>\r");
     home.wait("edited name saved", || home.read(1).contains("<abé!d>"));
     tui.send("afrst\x1b[H\x1b[Ci\r");
@@ -1600,6 +1678,86 @@ fn four_sides_stack_and_keep_private_shells_alive_when_hidden() {
     assert!(!watcher.text().contains("▸ left"));
     assert_eq!(home.read(1).matches("terminal 1").count(), 1);
     assert!(!home.read(1).contains("terminal 2"));
+}
+
+#[test]
+fn settings_editor_is_fullscreen_private_and_only_applies_valid_saves() {
+    let home = Home::new("fullscreen-config");
+    let editor = home.dir.join("test-editor");
+    home.write(
+        &editor,
+        r#"#!/bin/sh
+printf 'CONFIG EDITOR: '
+stty size
+head -n 1 "$1"
+IFS= read -r choice
+case "$choice" in
+  good) printf '\nkeys { panel f1 }\n' >> "$1" ;;
+  bad) printf '\nkeys {\n' >> "$1" ;;
+esac
+"#,
+    );
+    fs::set_permissions(&editor, fs::Permissions::from_mode(0o700)).unwrap();
+    home.write(
+        &home.config().join("decoration.kdl"),
+        &format!("editor \"{}\"\n", editor.display()),
+    );
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let observer = Tui::start(&home, &[]);
+    observer.prompt();
+
+    tui.send(&format!("{TOP_KEY}i"));
+    tui.text_is("Esc: normal");
+    tui.send(CONFIG_KEY);
+    tui.text_is("CONFIG EDITOR: 30 110");
+    tui.text_is("editor \"");
+    assert!(!tui.text().contains("Esc: normal"));
+    assert!(!observer.text().contains("CONFIG EDITOR"));
+    tui.send("good\r");
+    tui.text_is("Esc: normal");
+    let history = home.config().join("decoration.kdl.history");
+    assert!(
+        fs::read_to_string(history.join("00000002.kdl"))
+            .unwrap()
+            .contains("panel f1")
+    );
+
+    tui.send(CONFIG_KEY);
+    tui.text_is("CONFIG EDITOR: 30 110");
+    tui.send("bad\r");
+    tui.text_is("Config unchanged");
+    assert!(!history.join("00000003.kdl").exists());
+    tui.send(TOP_KEY);
+    tui.wait("container closed", |t| !t.text().contains("Esc: normal"));
+    tui.send("\x1bOP");
+    tui.text_is("Esc: normal");
+}
+
+#[test]
+fn direct_surfaces_work_without_any_navigation_containers() {
+    let home = Home::new("direct-surfaces");
+    home.write(
+        &home.global(),
+        "catalog version=1 { containers { container left edge=left width=35 } }",
+    );
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.send(DIRECT_NAV);
+    tui.text_is(" native ");
+    assert!(tui.rows()[0].contains(" native "));
+    assert!(!tui.text().contains("i: terminal"));
+    tui.send(DIRECT_FILES);
+    tui.wait("file tree picked", |t| t.rows()[0].contains(" fs "));
+    tui.send(DIRECT_VISITS);
+    tui.text_is(" visits ");
+    tui.send("\r");
+    tui.wait("visits closed", |t| !t.text().contains(" visits "));
+    tui.send(DIRECT_NAV);
+    tui.text_is(" native ");
+    tui.send("\x1b");
+    tui.view();
+    tui.prompt();
 }
 
 #[test]
@@ -1706,6 +1864,64 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     assert!(!tui.text().contains("▸ bottom") && !tui.text().contains("· bottom"));
     tui.send("\x1b");
     tui.view();
+}
+
+#[test]
+fn shared_panes_keep_separate_scroll_positions_for_each_viewer() {
+    let home = Home::new("pane-scrollback");
+    home.write(
+        &home.global(),
+        r#"
+        session main {
+            terminal 1 command="/bin/sh"
+            terminal 2 command="/bin/sh"
+            workspace { window { pane alpha terminal=1; pane beta terminal=2 } }
+        }
+    "#,
+    );
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let mut observer = Tui::start(&home, &[]);
+    observer.prompt();
+    tui.send("i=1; while [ $i -le 90 ]; do printf 'alpha-%03d\\n' \"$i\"; i=$((i+1)); done; printf 'A-LIVE-%d\\n' 123\r");
+    observer.text_is("A-LIVE-123");
+    tui.text_is("A-LIVE-123");
+    tui.send(&"\x1b[<64;5;4M".repeat(12));
+    tui.text_is("↑36/");
+    let old_row = tui.rows()[2].trim_end().to_owned();
+    assert!(old_row.contains("alpha-") && !tui.text().contains("A-LIVE-123"));
+    assert!(!observer.text().contains("↑36/"));
+
+    observer.send("printf 'A-NEW-%d\\n' 456\r");
+    observer.text_is("A-NEW-456");
+    tui.wait("anchor follows new output", |t| {
+        t.rows()[2].trim_end() == old_row && !t.text().contains("↑36/")
+    });
+
+    tui.send(DIRECT_NAV);
+    tui.text_is(" native ");
+    tui.send("j\r");
+    tui.view();
+    tui.prompt();
+    tui.send("i=1; while [ $i -le 65 ]; do printf 'beta-%03d\\n' \"$i\"; i=$((i+1)); done; printf 'B-LIVE-%d\\n' 789\r");
+    tui.text_is("B-LIVE-789");
+    tui.send("\x1b[5;7~");
+    tui.text_is("↑29/");
+
+    tui.send(DIRECT_NAV);
+    tui.text_is(" native ");
+    tui.send("k\r");
+    tui.wait("alpha returns to its bookmarked line", |t| {
+        t.rows()[2].trim_end() == old_row && !t.text().contains(" native ")
+    });
+    observer.text_is("A-NEW-456");
+    tui.send("x");
+    tui.text_is("A-NEW-456");
+    tui.send(DIRECT_NAV);
+    tui.text_is(" native ");
+    tui.send("j\r");
+    tui.text_is("↑29/");
+    assert!(!tui.text().contains("B-LIVE-789"));
 }
 
 #[test]

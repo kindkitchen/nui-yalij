@@ -3,7 +3,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -15,12 +14,20 @@ use ratatui::{
 };
 
 use crate::{
+    config::{self, File, Mode, Plan, Stamp},
     gestures::Gestures,
     global::{check, children},
     keys,
+    plugin::{Plugins, Source},
+    state::{Level, Location, Nui, Session},
 };
 
+const CONFIG_KEY: &str = "ctrl-alt-,";
 const ACTIONS: &[(&str, &[&str])] = &[
+    ("edit-config", &[CONFIG_KEY]),
+    ("direct-nav", &["ctrl-alt-t"]),
+    ("direct-files", &["ctrl-alt-f"]),
+    ("direct-visits", &["ctrl-alt-b"]),
     ("panel", &["ctrl-alt-super-space"]),
     ("container:left", &["ctrl-alt-h"]),
     ("container:bottom", &["ctrl-alt-j"]),
@@ -42,6 +49,8 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("detach", &["q"]),
     ("quit", &["Q"]),
     ("restart", &["enter"]),
+    ("scroll-up", &["ctrl-alt-pageup"]),
+    ("scroll-down", &["ctrl-alt-pagedown"]),
     ("workspace", &["home", "ctrl-a", "ctrl-alt-left"]),
     ("pane", &["end", "ctrl-e", "ctrl-alt-right"]),
     ("visits", &[]),
@@ -60,9 +69,10 @@ const ACTIONS: &[(&str, &[&str])] = &[
 ];
 
 /// The starter file, Welcome, and input dispatch use one action registry.
-pub fn key_block() -> String {
+pub fn key_block(global: bool) -> String {
     let n = ACTIONS
         .iter()
+        .filter(|(action, _)| global || *action != "edit-config")
         .fold(crate::kdl::node("keys"), |n, (name, keys)| {
             n.child(keys.iter().fold(crate::kdl::node(name), |n, k| n.arg(*k)).0)
         });
@@ -70,6 +80,20 @@ pub fn key_block() -> String {
     doc.nodes_mut().push(n.0);
     doc.autoformat();
     doc.to_string()
+}
+
+fn global_action(action: &str) -> bool {
+    matches!(
+        action,
+        "panel"
+            | "visits"
+            | "vimcp"
+            | "vimcp-block"
+            | "edit-config"
+            | "direct-nav"
+            | "direct-files"
+            | "direct-visits"
+    ) || action.starts_with("container:")
 }
 
 /// Commands inside the terminals of a session, as their default names:
@@ -83,7 +107,8 @@ pub struct Layer {
     pub theme: BTreeMap<String, String>,
     pub gestures: BTreeMap<String, u64>,
     pub icons: Option<Icons>,
-    pub plugins: Vec<String>,
+    pub plugins: Vec<Source>,
+    pub editor: Option<Vec<String>>,
     pub columns: Option<[u16; 5]>,
     pub mouse: Option<bool>,
 }
@@ -153,7 +178,7 @@ pub struct Decoration {
     pub icons: Icons,
     pub columns: [u16; 5],
     pub mouse: bool,
-    pub plugins: Vec<String>,
+    pub plugins: Vec<Source>,
 }
 
 /// The bindings of actions, as named by default.
@@ -215,9 +240,9 @@ impl Decoration {
         if let Some(icons) = layer.icons {
             self.icons = icons;
         }
-        for path in &layer.plugins {
-            self.plugins.retain(|known| known != path);
-            self.plugins.push(path.clone());
+        for source in &layer.plugins {
+            self.plugins.retain(|known| known.path != source.path);
+            self.plugins.push(source.clone());
         }
     }
 
@@ -271,9 +296,8 @@ impl Decoration {
         let action = ACTIONS
             .iter()
             .find(|(action, _)| {
-                !action.starts_with("container:")
-                    && *action != "panel"
-                    && *action != "restart"
+                !global_action(action)
+                    && !matches!(*action, "restart" | "scroll-up" | "scroll-down")
                     && self.binds(action, notation)
             })?
             .0;
@@ -298,6 +322,93 @@ impl Decoration {
             _ => return None,
         };
         Some(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn validate_keys(&self) -> Result<(), String> {
+        let mode = |name, local: &[&str], uses_global| {
+            let mut used = BTreeMap::new();
+            for (action, keys) in self.bindings() {
+                if action == "edit-config"
+                    || local.contains(&action)
+                    || uses_global && global_action(action)
+                {
+                    for key in keys {
+                        if let Some(other) = used.insert(key, action) {
+                            let (reserved, local) = if global_action(action) {
+                                (action, other)
+                            } else {
+                                (other, action)
+                            };
+                            // Older configs deliberately reserve keys such as Ctrl+A
+                            // as a global shortcut. An untouched local default yields.
+                            let default_local = ACTIONS.iter().any(|(candidate, defaults)| {
+                                *candidate == local
+                                    && self.keys[local]
+                                        .iter()
+                                        .map(String::as_str)
+                                        .eq(defaults.iter().copied())
+                            });
+                            if global_action(reserved) && !global_action(local) && default_local {
+                                used.insert(key, reserved);
+                            } else {
+                                return Err(format!(
+                                    "{name}: {key} binds both {other} and {action}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        mode("terminal", &["restart", "scroll-up", "scroll-down"], true)?;
+        mode(
+            "navigation",
+            &[
+                "left",
+                "right",
+                "next",
+                "previous",
+                "previous-tab",
+                "next-tab",
+                "add",
+                "rename",
+                "remove",
+                "stop",
+                "search",
+                "enter",
+                "back",
+                "detach",
+                "quit",
+                "workspace",
+                "pane",
+                "select",
+                "cut",
+                "copy",
+                "paste",
+                "paste-before",
+            ],
+            true,
+        )?;
+        mode(
+            "visits",
+            &["next", "previous", "raise", "lower", "enter", "back"],
+            true,
+        )?;
+        mode(
+            "Vimcp",
+            &[
+                "back",
+                "left",
+                "right",
+                "next",
+                "previous",
+                "select-text",
+                "select-block",
+                "copy-text",
+            ],
+            false,
+        )
     }
 
     pub fn lua_theme(&self) -> BTreeMap<&'static str, String> {
@@ -331,6 +442,7 @@ impl Layer {
                 "gestures",
                 "native-columns",
                 "mouse",
+                "editor",
             ]
             .contains(&name)
                 && !blocks.insert(name)
@@ -413,19 +525,36 @@ impl Layer {
                         .ok_or_else(|| format!("{name} is no icons: nerd or plain"))?;
                     layer.icons = Some(icons);
                 }
+                "editor" => {
+                    check(node, "editor", &[], &[], node.entries().len())?;
+                    let mut args = Vec::new();
+                    for entry in node.entries() {
+                        args.push(
+                            entry
+                                .value()
+                                .as_string()
+                                .filter(|s| !s.contains('\0'))
+                                .ok_or("editor needs a command and optional string arguments")?
+                                .to_owned(),
+                        );
+                    }
+                    if args.first().is_none_or(|s| s.trim().is_empty()) {
+                        return Err("editor needs a command".into());
+                    }
+                    layer.editor = Some(args);
+                }
                 "plugin" => {
                     check(node, "plugin", &[], &[], 1)?;
-                    let path = node
-                        .get(0)
-                        .and_then(KdlValue::as_string)
-                        .ok_or("plugin needs a path")?;
+                    let path = crate::activity::arg(node)?;
                     let path = match path.strip_prefix("~/") {
                         Some(rest) => {
                             PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(rest)
                         }
                         None => base.join(path),
                     };
-                    layer.plugins.push(path.to_string_lossy().into_owned());
+                    layer
+                        .plugins
+                        .push(Source::new(path.to_string_lossy().into_owned()));
                 }
                 other => return Err(format!("unknown decoration node {other}")),
             }
@@ -433,20 +562,49 @@ impl Layer {
         Ok(layer)
     }
 
-    fn read(path: &Path) -> Result<Layer, String> {
-        match fs::read_to_string(path) {
-            Ok(text) => Layer::decode(&text, path.parent().unwrap_or(Path::new(".")))
-                .map_err(|error| format!("{}: {error}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Layer::default()),
-            Err(error) => Err(format!("{}: {error}", path.display())),
+    pub fn checked(text: &str, base: &Path, global: bool) -> Result<Layer, String> {
+        let mut layer = Self::decode(text, base)?;
+        if !global && layer.keys.contains_key("edit-config") {
+            return Err("edit-config belongs in the global config".into());
         }
+        if let Some(args) = &layer.editor {
+            if !global {
+                return Err("editor belongs in the global config".into());
+            }
+            if args != &["vi"] {
+                config::editor_path(&args[0], base)?;
+            }
+        }
+        for source in &mut layer.plugins {
+            source.capture()?;
+        }
+        Plugins::new(crate::shell()).sync(&layer.plugins)?;
+        Ok(layer)
     }
 }
 
+#[derive(Clone)]
 pub struct Library {
     pub root: PathBuf,
+    pub global_text: String,
     global: Layer,
     profiles: HashMap<String, Layer>,
+}
+
+pub struct Prepared {
+    pub library: Library,
+    plans: Vec<Plan>,
+}
+
+impl Prepared {
+    pub fn accept(self) -> Result<(Library, Vec<String>), String> {
+        let mut warnings = Vec::new();
+        for plan in self.plans {
+            plan.accept()?;
+            warnings.extend(plan.warning);
+        }
+        Ok((self.library, warnings))
+    }
 }
 
 /// A block of actions, each bound to the names its arguments give, in the
@@ -511,33 +669,102 @@ pub fn valid_profile(name: &str) -> bool {
 }
 
 impl Library {
-    pub fn load(root: PathBuf) -> Result<Library, String> {
-        let global = Layer::read(&root.join("decoration.kdl"))?;
-        let mut profiles = HashMap::new();
-        match fs::read_dir(root.join("profiles")) {
-            Ok(entries) => {
-                for entry in entries {
-                    let path = entry.map_err(|error| error.to_string())?.path();
-                    if path.extension().is_some_and(|ext| ext == "kdl") {
-                        let name = path
-                            .file_stem()
-                            .and_then(|stem| stem.to_str())
-                            .ok_or("non-UTF8 profile name")?;
-                        if !valid_profile(name) {
-                            return Err(format!("invalid profile name {name}"));
-                        }
-                        profiles.insert(name.to_owned(), Layer::read(&path)?);
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        Ok(Library {
+    pub fn prepare(root: PathBuf, mode: Mode) -> Result<Prepared, String> {
+        Self::prepare_checked(root, mode, |_| Ok(()))
+    }
+
+    pub fn prepare_checked(
+        root: PathBuf,
+        mode: Mode,
+        check: impl Fn(&Library) -> Result<(), String>,
+    ) -> Result<Prepared, String> {
+        let empty = Layer::default();
+        let base = Library {
             root,
-            global,
-            profiles,
+            global_text: String::new(),
+            global: Layer::default(),
+            profiles: HashMap::new(),
+        };
+        let global = File::global(&base.root).plan(mode, |layer| {
+            let trial = Library {
+                global: layer.clone(),
+                ..base.clone()
+            };
+            trial.validate(&empty)?;
+            check(&trial)
+        })?;
+        let mut library = Library {
+            global_text: global.text.clone(),
+            global: global.layer.clone(),
+            ..base
+        };
+        let mut plans = vec![global];
+        for (name, file) in config::profiles(&library.root)? {
+            let plan = file.plan(mode, |layer| {
+                let mut trial = library.clone();
+                trial.profiles.insert(name.clone(), layer.clone());
+                trial.validate(&empty)?;
+                check(&trial)
+            })?;
+            library.profiles.insert(name, plan.layer.clone());
+            plans.push(plan);
+        }
+        Ok(Prepared { library, plans })
+    }
+
+    pub fn history_stamp(root: &Path) -> Result<Vec<(PathBuf, Stamp)>, String> {
+        std::iter::once(File::global(root))
+            .chain(config::profiles(root)?.into_values())
+            .map(|file| Ok((file.path.clone(), file.stamp(false)?)))
+            .collect()
+    }
+
+    pub fn editor(&self) -> (&str, &[String]) {
+        self.global
+            .editor
+            .as_deref()
+            .and_then(|words| words.split_first())
+            .map_or(("vi", &[]), |(program, args)| (program.as_str(), args))
+    }
+
+    pub fn is_config_key(&self, key: &str) -> bool {
+        self.global
+            .keys
+            .get("edit-config")
+            .map_or_else(|| key == CONFIG_KEY, |keys| keys.iter().any(|k| k == key))
+    }
+
+    pub fn edit(&self) -> Result<config::Edit, String> {
+        File::global(&self.root).edit(&self.global_text, self.global.editor.is_some())
+    }
+
+    pub fn edited(&self, edit: &config::Edit, text: String) -> Result<Prepared, String> {
+        if self.global_text != edit.base {
+            return Err("active config changed while the editor was open".into());
+        }
+        let plan = File::global(&self.root).edited(edit, text)?;
+        let library = Library {
+            global: plan.layer.clone(),
+            global_text: plan.text.clone(),
+            ..self.clone()
+        };
+        library.validate(&Layer::default())?;
+        Ok(Prepared {
+            library,
+            plans: vec![plan],
         })
+    }
+
+    /// Check every layer combination, even for profiles not currently attached.
+    pub fn validate(&self, session: &Layer) -> Result<(), String> {
+        for profile in std::iter::once(None).chain(self.profiles.keys().map(|p| Some(p.as_str()))) {
+            let d = self.effective(profile, session)?;
+            d.validate_keys().map_err(|error| match profile {
+                Some(name) => format!("profile {name}: {error}"),
+                None => error,
+            })?;
+        }
+        Ok(())
     }
 
     pub fn effective(&self, profile: Option<&str>, session: &Layer) -> Result<Decoration, String> {
@@ -554,6 +781,55 @@ impl Library {
         Ok(decoration)
     }
 
+    /// Rehearse automatic plugins over a copy, before saving a revision or
+    /// replacing any live decoration. Profile hooks never run automatically.
+    pub fn validate_session(
+        &self,
+        session: &Layer,
+        state: &Session,
+        shell: &str,
+    ) -> Result<(), String> {
+        self.validate(session)?;
+        let mut hooks = Plugins::new(shell.into());
+        hooks.sync(&self.hooks(session))?;
+        let id = state.id;
+        let mut state = hooks.update(Nui {
+            sessions: vec![state.clone()],
+            ..Nui::default()
+        })?;
+        state.normalize()?;
+        if state.sessions.len() > 1 || state.sessions.first().is_some_and(|s| s.id != id) {
+            return Err("update hooks may only change their own session".into());
+        }
+        for profile in std::iter::once(None).chain(self.profiles.keys().map(|p| Some(p.as_str()))) {
+            let d = self.effective(profile, session)?;
+            if d.plugins.is_empty() {
+                continue;
+            }
+            let mut plugins = Plugins::new(shell.into());
+            plugins.sync(&d.plugins)?;
+            plugins.theme = d.lua_theme();
+            let mut problem = Ok(());
+            crate::layout::scene(
+                &state,
+                Level::Session,
+                Location::default(),
+                ratatui::layout::Rect::new(0, 0, 80, 24),
+                &mut |name, container| match plugins.checked_layout(name, container) {
+                    Ok(Some(layout)) => layout,
+                    missing => {
+                        if let Err(error) = missing {
+                            problem = Err(error);
+                        }
+                        crate::layout::tabs(container)
+                    }
+                },
+            );
+            problem?;
+        }
+        Ok(())
+    }
+
     /// The names of the commands any viewer of a session may call, of every
     /// profile: each one tells whether a name is its own.
     pub fn commands(&self, session: &Layer) -> BTreeSet<String> {
@@ -565,7 +841,7 @@ impl Library {
     }
 
     /// Automatic hooks never depend on the profile of an attached viewer.
-    pub fn hooks(&self, session: &Layer) -> Vec<String> {
+    pub fn hooks(&self, session: &Layer) -> Vec<Source> {
         let mut decoration = Decoration::default();
         decoration.overlay(&self.global);
         decoration.overlay(session);
@@ -582,6 +858,7 @@ mod tests {
         let layer = |text| Layer::decode(text, Path::new("/config")).unwrap();
         let library = Library {
             root: PathBuf::new(),
+            global_text: String::new(),
             global: layer("keys { panel ctrl-a }\ntheme accent=red\nplugin global.lua"),
             profiles: HashMap::from([(
                 "work".into(),
@@ -594,7 +871,11 @@ mod tests {
         assert_eq!(effective.theme.accent, Color::Green);
         assert_eq!(effective.theme.muted, Color::White);
         assert_eq!(
-            effective.plugins,
+            effective
+                .plugins
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>(),
             [
                 "/config/global.lua",
                 "/config/work.lua",
@@ -602,7 +883,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            library.hooks(&session),
+            library
+                .hooks(&session)
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>(),
             ["/config/global.lua", "/config/session.lua"]
         );
         assert!(library.effective(Some("missing"), &session).is_err());
@@ -613,6 +898,7 @@ mod tests {
         let layer = |text| Layer::decode(text, Path::new(".")).unwrap();
         let library = Library {
             root: PathBuf::new(),
+            global_text: String::new(),
             global: layer("gestures double-escape-ms=250 hold-escape-ms=800"),
             profiles: HashMap::from([(
                 "quiet".into(),
@@ -643,6 +929,7 @@ mod tests {
         // plain for every instance, but the one whose terminal has the font
         let library = Library {
             root: PathBuf::new(),
+            global_text: String::new(),
             global: layer("icons plain"),
             profiles: HashMap::from([("nerd".into(), layer("icons nerd"))]),
         };
@@ -664,6 +951,7 @@ mod tests {
         assert_eq!(key(&plain, "]"), Some(KeyCode::Char(']')));
         let library = Library {
             root: PathBuf::new(),
+            global_text: String::new(),
             global: Layer::decode(
                 "keys { previous-tab \"<\"; next-tab \">\" }",
                 Path::new("."),
@@ -682,6 +970,7 @@ mod tests {
         let layer = |text| Layer::decode(text, Path::new("/config")).unwrap();
         let library = Library {
             root: PathBuf::new(),
+            global_text: String::new(),
             global: Layer::default(),
             profiles: HashMap::from([
                 ("work".into(), layer("commands { panel w nav }")),

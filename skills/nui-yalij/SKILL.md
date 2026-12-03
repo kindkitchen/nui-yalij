@@ -25,9 +25,10 @@ nui-yalij config check
 nui-yalij list
 ```
 
-These commands do not start a server. `config show` prints the selected file
-verbatim, or an editable default template if it is missing. `config check`
-validates global/profile KDL, not plugin execution or session overrides.
+These commands do not start a server. `config show` prints a pending draft,
+the newest revision, or a default template. `config check` checks the global
+and profile syntax, settings, key conflicts, and plugin loading without saving.
+The running server also checks session overrides and active plugin behavior.
 `nui-yalij skill` prints this complete skill without installing or writing it.
 
 Ask which catalog/config directory and profile the user uses. Do not assume
@@ -40,7 +41,8 @@ profiles. Supply `--profile NAME` explicitly when configuring one.
 
 ## Configuration, not session state
 
-Configuration is called **decoration**, with the same KDL schema at each layer:
+Configuration is called **decoration**. The layers have the same KDL schema
+apart from the global-only `editor` and `edit-config` shortcut:
 
 1. Global: `$XDG_CONFIG_HOME/nui-yalij/decoration.kdl`, falling back to
    `~/.config/nui-yalij/decoration.kdl` (or `DIR/decoration.kdl` with `--config`).
@@ -51,9 +53,19 @@ Later layers override individual key/command actions, gesture settings, theme
 fields, and icons. Plugin lists accumulate; later plugins take precedence.
 Missing files/settings use defaults. A session override wins over profiles.
 
-Global/profile files load at server start and with `nui-yalij reload`.
-Session decoration is read live, including deletion. Invalid reloads retain
-the last valid configuration. Editing Lua source also needs `reload`.
+Control+Alt+, opens the global config in a private fullscreen editor. The
+first line of the starter is `editor "vi"`; use a program and optional
+arguments there. Save and exit to validate and apply. Invalid edits leave the
+live config intact. The failed editor draft remains under `DIR/.edits/`.
+
+For manual edits, use the draft paths above. Global/profile drafts are imported
+once, or applied with `nui-yalij reload`. Session drafts are checked live.
+Editing Lua source also needs `reload`. Each accepted draft gets a numbered
+file in a sibling `.kdl.history/` directory, for example
+`DIR/decoration.kdl.history/00000001.kdl`. Delete newer revisions to roll back.
+Deleting the editable draft does not remove its accepted versions. If global
+history is empty, the app creates a starter. Profiles and sessions inherit
+settings when their history is empty.
 
 Before any edit, inspect the existing file and preserve unrelated settings.
 Get approval before creating/changing files, attaching, reloading, or executing
@@ -95,6 +107,12 @@ colors are errors; do not invent settings.
 
 ```kdl
 keys {
+    edit-config "ctrl-alt-,"
+    direct-nav ctrl-alt-t
+    direct-files ctrl-alt-f
+    direct-visits ctrl-alt-b
+    scroll-up ctrl-alt-pageup
+    scroll-down ctrl-alt-pagedown
     panel ctrl-alt-super-space
     "container:left" ctrl-alt-h
     "container:bottom" ctrl-alt-j

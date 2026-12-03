@@ -59,7 +59,7 @@ const MAX_COPY: usize = 1 << 20;
 /// did not see them yet.
 pub const HISTORY: usize = 10_000;
 /// The rows a notch of the mouse wheel scrolls.
-const WHEEL: usize = 3;
+pub const WHEEL: usize = 3;
 /// Sequences resetting what the emulator keeps beyond the screen: a full
 /// reset (RIS) what programs asked, a clear of the saved lines the history.
 const RESETS: [&[u8]; 2] = [b"\x1bc", b"\x1b[3J"];
@@ -356,17 +356,35 @@ impl Runtime {
         }
     }
 
-    /// The mouse wheel over a terminal, `at` the cell under it: to a program
-    /// asking for the mouse, as arrows on the alternate screen, else through
-    /// the rows its screen keeps of what scrolled away. True when the view
-    /// moved.
+    /// A private terminal keeps its own viewport. Shared panes instead use
+    /// the viewer's bookmark in the terminal's captured history.
     pub fn wheel(&self, id: u64, up: bool, at: (u16, u16)) -> bool {
+        if self.program_wheel(id, up, at) {
+            return false;
+        }
+        let Some(screen) = self.screen(id) else {
+            return false;
+        };
+        let mut parser = lock(screen);
+        let before = parser.screen().scrollback();
+        let after = if up {
+            before.saturating_add(WHEEL)
+        } else {
+            before.saturating_sub(WHEEL)
+        };
+        parser.screen_mut().set_scrollback(after);
+        parser.screen().scrollback() != before
+    }
+
+    /// The wheel belongs to a program asking for the mouse. A program on
+    /// the alternate screen that did not ask gets arrows instead.
+    pub fn program_wheel(&self, id: u64, up: bool, at: (u16, u16)) -> bool {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use vt100::{MouseProtocolEncoding, MouseProtocolMode};
         let Some(screen) = self.screen(id) else {
             return false;
         };
-        let mut parser = lock(screen);
+        let parser = lock(screen);
         let screen = parser.screen();
         let bytes = if screen.mouse_protocol_mode() != MouseProtocolMode::None {
             let (button, x, y) = (
@@ -398,18 +416,11 @@ impl Runtime {
             );
             keys::encode(&arrow, parser.callbacks().keys(screen)).repeat(WHEEL)
         } else {
-            let before = screen.scrollback();
-            let after = if up {
-                before + WHEEL
-            } else {
-                before.saturating_sub(WHEEL)
-            };
-            parser.screen_mut().set_scrollback(after);
-            return parser.screen().scrollback() != before;
+            return false;
         };
         drop(parser);
         self.write(id, &bytes);
-        false
+        true
     }
 
     /// Show the screen again instead of what scrolled away, as typing does in
@@ -823,6 +834,34 @@ impl History {
 
     pub fn count(&self) -> u64 {
         self.count
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Distance from a bookmarked top row to the live screen. It grows as
+    /// new output arrives, so a viewer keeps seeing the same row.
+    pub fn offset(&self, mark: Mark) -> usize {
+        if self.run != mark.run || self.clears != mark.clears {
+            return 0;
+        }
+        self.count
+            .saturating_sub(mark.count)
+            .min(self.rows.len() as u64) as usize
+    }
+
+    pub fn scroll(&self, mark: Option<Mark>, delta: isize) -> Option<Mark> {
+        let offset = mark.map_or(0, |mark| self.offset(mark));
+        let offset = offset.saturating_add_signed(delta).min(self.rows.len());
+        (offset != 0).then(|| self.mark(self.count - offset as u64))
+    }
+
+    pub fn rows_from(&self, offset: usize) -> impl Iterator<Item = &str> {
+        self.rows
+            .iter()
+            .skip(self.rows.len().saturating_sub(offset))
+            .map(|row| &**row)
     }
 }
 
@@ -1298,6 +1337,37 @@ mod tests {
                 Effect::Notify(b"\x1b]777;notify;Pi;done\x07".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn history_bookmarks_hold_their_top_row_and_expire_on_clear_or_restart() {
+        let mut history = History {
+            run: 1,
+            ..History::default()
+        };
+        for row in 0..10 {
+            history.scratch = row.to_string();
+            history.keep();
+        }
+        let mark = history.scroll(None, 4).unwrap();
+        assert_eq!(history.rows_from(history.offset(mark)).next(), Some("6"));
+        history.scratch = "new".into();
+        history.keep();
+        assert_eq!(history.offset(mark), 5);
+        assert_eq!(history.rows_from(history.offset(mark)).next(), Some("6"));
+        for _ in 0..HISTORY {
+            history.keep();
+        }
+        assert_eq!(history.len(), HISTORY);
+        assert_eq!(history.offset(mark), HISTORY);
+        history.clear();
+        history.keep();
+        assert_eq!(history.offset(mark), 0);
+        let other = History {
+            run: 2,
+            ..History::default()
+        };
+        assert_eq!(other.offset(mark), 0);
     }
 
     #[test]

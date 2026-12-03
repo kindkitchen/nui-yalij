@@ -14,7 +14,6 @@ use std::{
 
 use crate::{
     app::App,
-    decoration::Library,
     ipc::{self, Peer},
     store::Store,
 };
@@ -52,7 +51,6 @@ pub fn serve(state: PathBuf, config: PathBuf, legacy: Option<PathBuf>) -> Result
     if !store.lock()? {
         return Err(format!("a coordinator already owns {}", state.display()));
     }
-    let library = Library::load(config)?;
     let socket = ipc::socket_path(&state);
     ipc::prepare_socket(&socket)?;
     let listener =
@@ -66,7 +64,7 @@ pub fn serve(state: PathBuf, config: PathBuf, legacy: Option<PathBuf>) -> Result
     let (events, received) = mpsc::channel();
     let mut app = App::open(
         store,
-        library,
+        config,
         events.clone(),
         crate::shell(),
         legacy.as_deref(),

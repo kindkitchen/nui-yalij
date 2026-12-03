@@ -8,6 +8,7 @@ use std::{
 use crate::{
     agent,
     app::Event,
+    config::{File, Mode, Plan, Stamp},
     decoration::{Layer, Library},
     global, kdl,
     plugin::Plugins,
@@ -23,7 +24,8 @@ pub struct SessionServer {
     pub removed: bool,
     pub notice: Option<String>,
     pub store: Store,
-    decoration: Store,
+    decoration: File,
+    config_stamp: Stamp,
     hooks: Plugins,
     /// A registered capability belongs to a foreground process group, not to the shell forever.
     agents: std::collections::HashMap<u64, i32>,
@@ -56,12 +58,12 @@ impl SessionServer {
             None => initial
                 .ok_or_else(|| format!("session {id}: {} is missing", store.path().display()))?,
         };
-        let mut decoration = Store::new(store.dir().join("decoration.kdl"));
-        let layer = decoration
-            .load()?
-            .map(|text| Layer::decode(&text, decoration.dir()))
-            .transpose()?
-            .unwrap_or_default();
+        let decoration = File::other(store.dir().join("decoration.kdl"));
+        let config_stamp = decoration.stamp(true)?;
+        let plan = decoration.plan(Mode::SessionStart, |layer| {
+            library.validate_session(layer, &state, shell)
+        })?;
+        plan.accept()?;
         let mut runtime = Runtime::new(events, (24, 80));
         runtime.owner = id;
         runtime.global = Some(global.to_path_buf());
@@ -70,11 +72,12 @@ impl SessionServer {
         let mut server = Self {
             state: state.clone(),
             runtime,
-            layer,
+            layer: plan.layer,
             removed: false,
-            notice: None,
+            notice: plan.warning,
             store,
             decoration,
+            config_stamp,
             hooks: Plugins::new(shell.into()),
             agents: Default::default(),
         };
@@ -104,8 +107,7 @@ impl SessionServer {
         };
         for _ in 0..4 {
             nui.normalize()?;
-            self.hooks
-                .sync(&library.hooks(&self.layer), self.store.dir());
+            self.hooks.sync(&library.hooks(&self.layer))?;
             let hooked = self
                 .hooks
                 .update(nui.clone())
@@ -164,32 +166,37 @@ impl SessionServer {
         Some(result)
     }
 
-    pub fn poll_decoration(&mut self) -> bool {
-        // Deleting a session override restores the inherited decoration.
-        let deleted = !self.decoration.path().exists();
-        let read = self.decoration.poll();
-        let next = if deleted {
-            Some(Ok(Layer::default()))
-        } else {
-            read.map(|result| result.and_then(|text| Layer::decode(&text, self.decoration.dir())))
-        };
-        match next {
-            Some(Ok(layer)) if layer != self.layer => {
-                self.layer = layer;
-                self.hooks.reload();
-                true
-            }
-            Some(Err(error)) => {
-                self.decoration.reject();
-                self.notice = Some(format!("session decoration: {error}"));
-                false
-            }
-            _ => false,
-        }
+    pub fn stage_decoration(
+        &self,
+        mode: Mode,
+        library: &Library,
+        shell: &str,
+    ) -> Result<Plan, String> {
+        self.decoration.plan(mode, |layer| {
+            library.validate_session(layer, &self.state, shell)
+        })
     }
 
-    pub fn reload(&mut self) {
-        self.hooks.reload();
+    pub fn use_decoration(&mut self, layer: Layer) -> bool {
+        let changed = self.layer != layer;
+        self.layer = layer;
+        changed
+    }
+
+    pub fn poll_decoration(&mut self, library: &Library, shell: &str) -> Result<bool, String> {
+        let stamp = self.decoration.stamp(true)?;
+        if self.config_stamp == stamp {
+            return Ok(false);
+        }
+        let mode = if stamp.draft != self.config_stamp.draft && stamp.draft.is_some() {
+            Mode::Reload
+        } else {
+            Mode::History
+        };
+        self.config_stamp = stamp;
+        let plan = self.stage_decoration(mode, library, shell)?;
+        plan.accept()?;
+        Ok(self.use_decoration(plan.layer))
     }
 
     pub fn agent(
