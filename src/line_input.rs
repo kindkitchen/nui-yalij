@@ -38,6 +38,7 @@ pub fn key(text: &mut String, caret: &mut Option<usize>, key: &KeyEvent) -> bool
     let at = position(text, *caret);
     let modifiers = key.modifiers;
     let ctrl = modifiers == KeyModifiers::CONTROL;
+    let ctrl_alt = modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT);
     let plain = (modifiers - KeyModifiers::SHIFT).is_empty();
     match key.code {
         Left if plain => move_to(text, caret, edges(text).rfind(|i| *i < at).unwrap_or(0)),
@@ -48,8 +49,8 @@ pub fn key(text: &mut String, caret: &mut Option<usize>, key: &KeyEvent) -> bool
         ),
         Home if plain => move_to(text, caret, 0),
         End if plain => *caret = None,
-        Left if modifiers == KeyModifiers::SUPER => move_to(text, caret, 0),
-        Right if modifiers == KeyModifiers::SUPER => *caret = None,
+        Left if ctrl_alt => move_to(text, caret, 0),
+        Right if ctrl_alt => *caret = None,
         Char('a') if ctrl => move_to(text, caret, 0),
         Char('e') if ctrl => *caret = None,
         Char('u') if ctrl => {

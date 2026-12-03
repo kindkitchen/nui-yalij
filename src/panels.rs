@@ -225,9 +225,6 @@ impl Open {
             .filter_map(|name| panels.named(name))
             .find(|p| p.surface == surface)
     }
-    pub fn contains(&self, name: &str) -> bool {
-        self.0.iter().any(|n| n == name)
-    }
     pub fn raise(&mut self, name: &str) {
         self.0.retain(|n| n != name);
         self.0.push(name.into());

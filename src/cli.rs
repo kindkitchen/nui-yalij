@@ -51,10 +51,11 @@ asks Apply? (N/y). Nothing executes before y, even with --apply.
 
 State: $XDG_STATE_HOME/nui-yalij/global-state.kdl (~/.local/state/...).
 Decoration: $XDG_CONFIG_HOME/nui-yalij (~/.config/...). Profiles are per
-instance; active windows/panes are shared state. ctrl-t, double/held esc, or t
-inside a pane opens navigation; / searches panes. q disconnects only this
-instance; Q stops this catalog's servers. config defaults to path; --profile
-selects its profile file. init never overwrites; check validates global/profiles.
+instance; active windows/panes are shared state. ctrl-alt-super-space, double
+or held esc, or t inside a pane opens navigation. / searches panes.
+q disconnects only this instance; Q stops this catalog's servers.
+config defaults to path; --profile selects its profile file.
+init never overwrites; check validates global/profiles.
 ";
 
 const COMMANDS: [&str; 15] = [

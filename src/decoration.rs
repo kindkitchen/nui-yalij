@@ -21,11 +21,11 @@ use crate::{
 };
 
 const ACTIONS: &[(&str, &[&str])] = &[
-    ("panel", &["ctrl-t"]),
-    ("container:left", &["super-h"]),
-    ("container:bottom", &["super-j"]),
-    ("container:top", &["super-k"]),
-    ("container:right", &["super-l"]),
+    ("panel", &["ctrl-alt-super-space"]),
+    ("container:left", &["ctrl-alt-h"]),
+    ("container:bottom", &["ctrl-alt-j"]),
+    ("container:top", &["ctrl-alt-k"]),
+    ("container:right", &["ctrl-alt-l"]),
     ("left", &["h", "left"]),
     ("right", &["l", "right"]),
     ("next", &["j", "down"]),
@@ -42,8 +42,8 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("detach", &["q"]),
     ("quit", &["Q"]),
     ("restart", &["enter"]),
-    ("workspace", &["home", "ctrl-a", "super-left"]),
-    ("pane", &["end", "ctrl-e", "super-right"]),
+    ("workspace", &["home", "ctrl-a", "ctrl-alt-left"]),
+    ("pane", &["end", "ctrl-e", "ctrl-alt-right"]),
     ("visits", &[]),
     ("raise", &["K"]),
     ("lower", &["J"]),
@@ -54,9 +54,9 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("paste-before", &["P"]),
     ("vimcp", &["ctrl-alt-v"]),
     ("vimcp-block", &["ctrl-alt-shift-v"]),
-    ("select-text", &["v", "super-d"]),
-    ("select-block", &["V", "super-v"]),
-    ("copy-text", &["ctrl-c", "super-c"]),
+    ("select-text", &["v", "ctrl-alt-d"]),
+    ("select-block", &["V", "ctrl-alt-v"]),
+    ("copy-text", &["y"]),
 ];
 
 /// The starter file, Welcome, and input dispatch use one action registry.

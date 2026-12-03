@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn starter_configuration_is_valid_and_matches_defaults() {
         let layer = Layer::decode(&template(), Path::new(".")).unwrap();
-        assert_eq!(layer.keys["panel"], ["ctrl-t"]);
+        assert_eq!(layer.keys["panel"], ["ctrl-alt-super-space"]);
         assert_eq!(layer.keys["search"], ["/"]);
         assert_eq!(layer.gestures["double-escape-ms"], 300);
         assert_eq!(layer.gestures["hold-escape-ms"], 600);

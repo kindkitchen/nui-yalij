@@ -152,8 +152,8 @@ typed into that terminal, not every viewer. The spawned shell inherits
 `NUI_YALIJ_STATE`, `NUI_YALIJ_SESSION` and `NUI_YALIJ_TERMINAL` for this routing.
 
 Inside a pane, `t` opens/closes navigation for the instance that last typed
-there, as `ctrl-t` does. It is a command of decoration, not an installed
-program: each session writes its commands as scripts into
+there, as Ctrl+Alt+Command+Space does. It is a command of decoration, not an
+installed program: each session writes its commands as scripts into
 `<global.kdl>.sessions/<id>/bin`, first on the `PATH` of its terminals, so they
 exist nowhere else. A shell alias or function of the same name shadows them.
 
@@ -177,8 +177,8 @@ Default keys (overridable by decoration):
 
 | Where      | Key         | Action |
 |------------|-------------|--------|
-| view / containers | Ctrl+T | Open, raise, or close the container showing navigation (`t` in a pane does too) |
-| view / containers | Command+H/J/K/L | Toggle the left/bottom/top/right container |
+| view / containers | Ctrl+Alt+Command+Space | Open, raise, or close the container showing navigation (`t` in a pane does too) |
+| view / containers | Ctrl+Alt+H/J/K/L | Toggle the left/bottom/top/right container |
 | view / containers | Esc twice | Open or raise navigation without closing other containers (300 ms) |
 | view       | Esc held    | Open navigation (600 ms) |
 | container  | i / Esc     | Show its own shell / hide it and return to normal content |
@@ -191,14 +191,14 @@ Default keys (overridable by decoration):
 | navigation | r/x/s       | Rename/remove/stop hovered item |
 | navigation | enter       | Approve operation; enter pane or next section |
 | navigation | esc         | Cancel operation or return to original attachment |
-| native | StartLine / EndLine | Jump to the parent workspace / its active pane. Home/End, Ctrl+A/E and Command+Left/Right work by default. |
+| native | StartLine / EndLine | Jump to the parent workspace / its active pane. Home/End, Ctrl+A/E and Ctrl+Alt+Left/Right work by default. |
 | native | Space, d, y | Select panes or windows; cut or copy the selection (or hovered item) |
 | native | p / P | Paste after / before a sibling, or at the end / start of its parent |
 | visits | j/k, J/K, Enter | Browse, reorder, or enter a visited pane |
 | anywhere | Ctrl+Alt+v | Enter Vimcp with no selection (the old shifted shortcut also enters without selecting) |
 | Vimcp | h/j/k/l, arrows | Move across the frozen view |
-| Vimcp | v or Command+d / Shift+v or Command+v | Select linear text / select a rectangle |
-| Vimcp | Ctrl+c or Command+c / Escape | Copy / clear selection, or leave if there is none |
+| Vimcp | v or Ctrl+Alt+D / Shift+v or Ctrl+Alt+V | Select linear text / select a rectangle |
+| Vimcp | y / Escape | Copy / clear selection, or leave if there is none |
 | navigation | q           | Disconnect **this instance only** |
 | navigation | Q           | Stop **all session servers and clients in this catalog** |
 
@@ -207,7 +207,7 @@ terminal's directory. Enter takes a typed name and continues naming the next
 level; esc keeps the remaining automatic names (`workspace-2`, `window-1`, etc.).
 
 Rename, create, and search use the same editor. Left/Right moves the caret by
-one grapheme. Home/End, Ctrl+A/E, or Command+Left/Right goes to the start/end.
+one grapheme. Home/End, Ctrl+A/E, or Ctrl+Alt+Left/Right goes to the start/end.
 Delete removes the next grapheme; Backspace removes the previous one.
 Ctrl+U clears the field. Paste inserts at the caret.
 
@@ -397,9 +397,11 @@ containers {
   separately, use e.g. `keys { panel f1; "container:extra" f2 }` in decoration.
   Client presence records open names back-to-front, e.g. `overlays bottom top`.
 - **Each container has one private shell.** Press `i` in normal mode to open
-  it in the current pane's directory. Escape hides it without stopping it.
-  Closing a container also hides its shell. Enter `exit` to end the shell.
-  Other viewers can't see it. It is not saved and ends on disconnect.
+  it in the current pane's directory. Escape returns to normal mode without
+  stopping the shell. Closing or raising the container keeps its mode: a
+  container closed in insert mode shows its shell again when reopened.
+  Enter `exit` to end the shell and return to normal mode. Other viewers
+  can't see it. It is not saved and ends on disconnect.
 - **Visits are decorated as navigation.** A tab counts them, the visited panes
   fill the left half, and the right half previews the selected pane's terminal,
   as navigation previews the hovered pane. The keys are on the status line.
@@ -412,14 +414,13 @@ containers {
 ### Vimcp and notifications
 
 Vimcp freezes the displayed cells, including panels. Entry never starts a
-selection. Inside Vimcp, `v` or Command+D selects linear text across rows;
-Shift+V or Command+V selects a rectangle. These are commands, not toggles.
+selection. Inside Vimcp, `v` or Ctrl+Alt+D selects linear text across rows;
+Shift+V or Ctrl+Alt+V selects a rectangle. These are commands, not toggles.
 Changing shape keeps the original anchor. Escape clears a selection and keeps
 the cursor; another Escape returns to the unchanged view. Space still marks
-panes in native navigation; it does nothing in Vimcp. Copy writes to **that
-viewer’s** terminal clipboard (OSC 52); the outer terminal must allow it.
-Resizing drops the snapshot. Command shortcuts require a terminal
-that forwards the Command modifier; rebind them in `keys` if yours reserves them.
+panes in native navigation; it does nothing in Vimcp. Press `y` to copy to
+**that viewer’s** terminal clipboard (OSC 52); the outer terminal must allow it.
+Resizing drops the snapshot.
 
 Dragging across cells copies on mouse release in Vimcp and panels. Set
 `mouse selection` in decoration for drag-to-copy in the plain terminal too.
@@ -464,7 +465,7 @@ All three levels have the same KDL schema:
 
 ```kdl
 keys {
-    panel ctrl-t
+    panel ctrl-alt-super-space
     left h left
     right l right
     next j down
@@ -500,8 +501,8 @@ StartLine/EndLine terminal reports in such a list, update these two actions:
 
 ```kdl
 keys {
-    workspace StartLine ctrl-a cmd-left
-    pane EndLine ctrl-e cmd-right
+    workspace StartLine ctrl-a ctrl-alt-left
+    pane EndLine ctrl-e ctrl-alt-right
 }
 ```
 
@@ -522,7 +523,7 @@ works in the terminal view and containers. Hold works only in the terminal view.
 **0 disables that gesture independently**. For example:
 
 ```kdl
-// Double Escape off; hold for 800 ms instead. ctrl-t still works.
+// Double Escape off; hold for 800 ms instead. The panel key still works.
 gestures double-escape-ms=0 hold-escape-ms=800
 ```
 
@@ -532,7 +533,8 @@ Escape waits out the double-press window so a double press keeps the stack.
 Precise holds require the outer terminal's kitty keyboard repeat/
 release reports, which the client now requests. Other terminals use a recent
 auto-repeat burst: no repeat means no detectable hold, and rapid presses cannot
-always be distinguished from repeats. `ctrl-t` remains the portable fallback.
+always be distinguished from repeats. If your terminal does not forward
+Ctrl+Alt+Command+Space, use `t` inside a pane or rebind `panel` in `keys`.
 Vimcp retains its own Escape behavior.
 
 A profile decorates its instance; it cannot impose active windows, layout names or
@@ -557,8 +559,8 @@ client asks the terminal around it on attach, giving everything back on exit:
   shift+enter. The client reads keys in any encoding of the terminal around; a
   program asking for neither gets enter.
 - **Layouts:** ctrl, alt or super with a key counts as the key of the base
-  layout, when the terminal around tells it: `ctrl-t` opens navigation on a
-  Ukrainian layout too.
+  layout, when the terminal around tells it: Ctrl+Alt+K toggles the top
+  container on a Ukrainian layout too.
 - **Focus** (DEC 1004), **colors** (OSC 10/11/4) and the **color scheme**
   (`CSI ? 996 n`, DEC 2031): from the terminal around the instance that typed
   there last; a change of scheme reaches the programs asking.

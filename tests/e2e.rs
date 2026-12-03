@@ -14,6 +14,12 @@ use std::{
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 const BIN: &str = env!("CARGO_BIN_EXE_nui-yalij");
+// Keyboard reports for the default container shortcuts.
+const PANEL_KEY: &str = "\x1b[32;15u";
+const LEFT_KEY: &str = "\x1b[104;7u";
+const BOTTOM_KEY: &str = "\x1b[106;7u";
+const TOP_KEY: &str = "\x1b[107;7u";
+const RIGHT_KEY: &str = "\x1b[108;7u";
 const ROWS: u16 = 30;
 const COLS: u16 = 110;
 /// The rows the terminal around a client keeps of its history.
@@ -330,7 +336,7 @@ fn navigation_file_edits_stop_reconnect_and_legacy_migration() {
     assert!(!home.read(1).contains("toggle"));
     tui.send("printf '\\033[21;1Hhello-%s\\n' $((6 * 7))\r");
     tui.text_is("hello-42");
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is("panes");
     assert!(
         tui.rows()
@@ -350,7 +356,7 @@ fn navigation_file_edits_stop_reconnect_and_legacy_migration() {
         &home.session(1),
         &home.read(1).replace("pane logs", "pane edited"),
     );
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is("1 edited");
     home.write(&home.session(1), "session {");
     tui.text_is("session 1:");
@@ -374,7 +380,7 @@ fn navigation_file_edits_stop_reconnect_and_legacy_migration() {
     tui.send("echo after-restart\r");
     tui.text_is("after-restart");
     let pid = home.pid(1, 1).unwrap();
-    tui.detach("\x14");
+    tui.detach(PANEL_KEY);
     assert_eq!(home.pid(1, 1), Some(pid));
     let mut again = Tui::start(&home, &["attach", "dev"]);
     again.text_is("after-restart");
@@ -384,7 +390,7 @@ fn navigation_file_edits_stop_reconnect_and_legacy_migration() {
             .contains("would stop 1 session server(s), 1 connected")
     );
     assert_eq!(home.pid(1, 1), Some(pid));
-    again.detach("\x14");
+    again.detach(PANEL_KEY);
     assert!(
         home.ok(&["list"])
             .contains("dev  id: 1  workspaces: 1  windows: 1  panes: 1")
@@ -403,7 +409,7 @@ fn fs_arranges_terminals_by_folders_and_points_where_native_does() {
         home.read(1).contains(&format!("{dir}/one"))
     });
     // a second terminal where the first is, entered; it goes to two
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is("panes");
     tui.send("rfirst\r");
     home.wait("first named", || home.read(1).contains("pane first"));
@@ -420,7 +426,7 @@ fn fs_arranges_terminals_by_folders_and_points_where_native_does() {
     let original_bottom = bottom(&tui);
     assert!(original_bottom.contains("fixed-under-panel"));
     // The full-size terminal stays at its original coordinates under navigation.
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.wait("second previewed", |tui| {
         top(tui).contains(" windows") && top(tui).contains("cd ../two")
     });
@@ -461,13 +467,13 @@ fn fs_arranges_terminals_by_folders_and_points_where_native_does() {
     tui.send("echo in-$((40 + 2))\r");
     tui.text_is("in-42");
     // the panel opens again on the tab it showed last
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.wait("fs again", |tui| {
         top(tui).contains(" ~/one") && !top(tui).contains(" workspaces")
     });
     tui.send("\x1b");
     tui.view();
-    tui.detach("\x14");
+    tui.detach(PANEL_KEY);
     home.stop();
 }
 
@@ -489,7 +495,7 @@ fn same_and_different_sessions_share_only_session_state() {
     assert!(!c.text().contains("shared-output"));
 
     // Edit a foreign session without entering it, then return to the original.
-    a.send("\x14");
+    a.send(PANEL_KEY);
     a.text_is("panes");
     a.send("hhhjlllrforeign\r");
     home.wait("edit reaches the other owner", || {
@@ -499,14 +505,14 @@ fn same_and_different_sessions_share_only_session_state() {
     a.view();
     a.text_is("shared-output");
     assert_eq!(home.pid(1, 1), Some(pid));
-    c.send("\x14");
+    c.send(PANEL_KEY);
     c.text_is("1 foreign");
     c.send("\x1b");
     c.view();
 
     // Both clients add against the latest authoritative state: no lost update.
-    a.send("\x14");
-    b.send("\x14");
+    a.send(PANEL_KEY);
+    b.send(PANEL_KEY);
     a.text_is("panes");
     b.text_is("panes");
     a.send("aone\r");
@@ -671,7 +677,7 @@ fn plugins_and_inside_attach_route_to_the_typing_instance() {
     tui.wait("two columns", |tui| {
         tui.rows()[0].starts_with('$') && tui.rows()[0].contains("│$")
     });
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is("panes");
     tui.send("n");
     home.wait("third terminal", || home.read(1).contains("terminal 3"));
@@ -695,8 +701,8 @@ fn plugins_and_inside_attach_route_to_the_typing_instance() {
         watcher.rows()[0].contains("│$"),
         "inside attach must not drag other viewers along"
     );
-    watcher.detach("\x14");
-    tui.detach("\x14");
+    watcher.detach(PANEL_KEY);
+    tui.detach(PANEL_KEY);
 }
 
 #[test]
@@ -741,8 +747,8 @@ fn programs_talk_to_the_terminal_around_through_the_client() {
             && raw.contains("\x1b]2;title-45\x07")
             && raw.contains("\x1b]9;4;3;0\x07")
     });
-    // ctrl with the key of t on a Ukrainian layout is ctrl-t; progress shows
-    tui.send("\x1b[1077::116;5u");
+    // Ctrl+Alt+K also toggles the top container on a Ukrainian layout.
+    tui.send("\x1b[1083::107;7u");
     tui.text_is("panes");
     tui.text_is("working");
     tui.send("\x1b[27u");
@@ -754,9 +760,9 @@ fn programs_talk_to_the_terminal_around_through_the_client() {
     plain.wait("questions", |tui| tui.raw().contains("\x1b[c"));
     plain.send("\x1b[?62;22c");
     plain.wait("modifyOtherKeys", |tui| tui.raw().contains("\x1b[>4;2m"));
-    plain.detach("\x14");
+    plain.detach("\x1b\x1b");
     plain.wait("taken back", |tui| tui.raw().contains("\x1b[>4;0m"));
-    tui.detach("\x14");
+    tui.detach(PANEL_KEY);
     tui.wait("taken back", |tui| tui.raw().contains("\x1b[<u"));
 }
 
@@ -825,8 +831,8 @@ fn last_typing_client_owns_shared_terminal_size() {
             .contains("message"),
         "resize must not query a nonexistent server TTY"
     );
-    a.detach("\x14");
-    b.detach("\x14");
+    a.detach(PANEL_KEY);
+    b.detach(PANEL_KEY);
 }
 
 #[test]
@@ -886,10 +892,10 @@ fn the_terminal_around_keeps_the_history_of_the_terminal_watched() {
     other.wait("the history", |tui| {
         numbers(&tui.history(), 2000) == (2000..=2070).collect::<Vec<_>>()
     });
-    other.detach("\x14");
+    other.detach(PANEL_KEY);
 
     // attaching again from the same one: what it has stays once
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is(" native ");
     tui.send("q");
     tui.wait("attached again", |tui| {
@@ -900,7 +906,7 @@ fn the_terminal_around_keeps_the_history_of_the_terminal_watched() {
         numbers(&tui.history(), 2000),
         (2000..=2070).collect::<Vec<_>>()
     );
-    tui.detach("\x14");
+    tui.detach(PANEL_KEY);
 }
 
 #[test]
@@ -928,7 +934,7 @@ fn repl_completes_then_requires_explicit_yes_even_with_apply() {
     accepted.send("y\r");
     accepted.prompt();
     home.wait("session created", || home.read(1).contains("session draft"));
-    accepted.detach("\x14");
+    accepted.detach(PANEL_KEY);
     let pid = home.pid(1, 1).unwrap();
 
     let mut no = Tui::start(&home, &["kill", "--repl", "--apply"]);
@@ -1002,7 +1008,7 @@ fn terminal_exits_open_navigation_but_nested_shells_and_commands_do_not() {
             home.pid(1, 1).is_some_and(|next| next != pid)
         });
     }
-    tui.detach("\x14");
+    tui.detach(PANEL_KEY);
 }
 
 #[test]
@@ -1013,13 +1019,13 @@ fn terminal_exits_only_move_focused_viewers_and_leave_navigation_alone() {
     a.prompt();
     let mut b = Tui::start(&home, &["attach", "main"]);
     b.prompt();
-    b.send("\x14]");
+    b.send(&format!("{PANEL_KEY}]"));
     b.text_is(" native ");
     b.send("\x1b");
     b.view();
     let mut browser = Tui::start(&home, &["attach", "main"]);
     browser.prompt();
-    browser.send("\x14jr");
+    browser.send(&format!("{PANEL_KEY}jr"));
     browser.text_is("Rename:");
     browser.send("draft");
     browser.text_is("twodraft");
@@ -1062,7 +1068,7 @@ fn terminal_exits_only_move_focused_viewers_and_leave_navigation_alone() {
     browser.send("\x1b");
     browser.send("q");
     browser.exited();
-    other.detach("\x14");
+    other.detach(PANEL_KEY);
 }
 
 #[test]
@@ -1098,7 +1104,7 @@ fn shutdown_restarts_from_independent_session_states() {
 
     let mut again = Tui::start(&home, &["attach", "main"]);
     again.wait("client ready", |tui| tui.raw().contains("\x1b[>7u"));
-    again.send("\x14");
+    again.send(PANEL_KEY);
     again.text_is("exited");
     assert!(home.read(1).contains("exit=5"));
     let mut other = Tui::start(&home, &["attach", "other"]);
@@ -1107,7 +1113,7 @@ fn shutdown_restarts_from_independent_session_states() {
     again.send("\r");
     again.prompt();
     assert_ne!(home.pid(1, 1), Some(first));
-    again.send("\x14");
+    again.send(PANEL_KEY);
     again.text_is("panes");
     again.send("Q");
     again.exited();
@@ -1166,7 +1172,7 @@ fn deleting_one_client_node_disconnects_only_that_instance() {
     b.send("echo still-here\r");
     b.text_is("still-here");
     assert_eq!(home.pid(1, 1), Some(pid));
-    b.detach("\x14");
+    b.detach(PANEL_KEY);
 }
 
 #[test]
@@ -1231,7 +1237,7 @@ fn escape_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled()
         tui.text().contains(" native ")
     });
     assert!(!quiet.text().contains(" native "));
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.view();
     quiet.send("\x1b\x1b");
     thread::sleep(Duration::from_millis(750));
@@ -1250,7 +1256,7 @@ fn escape_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled()
     tui.wait("reported double Escape opens navigation", |tui| {
         tui.text().contains(" native ")
     });
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.view();
     tui.send("\x1b[27u");
     tui.wait(
@@ -1286,7 +1292,7 @@ fn escape_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled()
     repeat.wait("legacy hold opens navigation during auto-repeat", |tui| {
         tui.text().contains(" native ")
     });
-    repeat.send("\x14");
+    repeat.send(PANEL_KEY);
     repeat.view();
 
     // Live session decoration overrides all profiles, including precise holds.
@@ -1300,9 +1306,9 @@ fn escape_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled()
     thread::sleep(Duration::from_millis(750));
     assert!(!tui.text().contains(" native "));
     tui.send("\x1b[27;1:3u");
-    tui.detach("\x14");
-    quiet.detach("\x14");
-    repeat.detach("\x14");
+    tui.detach(PANEL_KEY);
+    quiet.detach(PANEL_KEY);
+    repeat.detach(PANEL_KEY);
 }
 
 #[test]
@@ -1326,7 +1332,7 @@ fn slash_search_is_live_then_frozen_across_sessions_without_affecting_other_clie
     watcher.prompt();
     tui.send("printf '\\033[21;1Horiginal-%s\\n' $((40+2))\r");
     tui.text_is("original-42");
-    tui.send("\x14/");
+    tui.send(&format!("{PANEL_KEY}/"));
     tui.text_is("1/4 panes");
     assert!(
         tui.rows()
@@ -1369,7 +1375,7 @@ fn slash_search_is_live_then_frozen_across_sessions_without_affecting_other_clie
     });
     assert!(!watcher.text().contains(" native "));
     assert!(home.read(2).contains("active=2"));
-    tui.send("\x14r/");
+    tui.send(&format!("{PANEL_KEY}r/"));
     tui.text_is("Rename:");
     assert!(!tui.text().contains("Search /"));
     tui.send("\x1b");
@@ -1383,8 +1389,8 @@ fn slash_search_is_live_then_frozen_across_sessions_without_affecting_other_clie
     tui.text_is(" native ");
     tui.send("\x1b");
     tui.prompt();
-    tui.detach("\x14");
-    watcher.detach("\x14");
+    tui.detach(PANEL_KEY);
+    watcher.detach(PANEL_KEY);
 }
 
 #[test]
@@ -1423,7 +1429,7 @@ fn prototype_welcome_runs_for_creation_not_attach_and_skips_a_bad_script() {
     assert!(!other.text().contains("type to dismiss"));
     tui.send("\x07anew\r\r");
     tui.text_is("Activity: Greet");
-    other.text_is("ctrl-t panel");
+    other.text_is("ctrl-alt-super-space panel");
     home.wait("two creations", || calls().lines().count() == 2);
     assert_ne!(calls().lines().next(), calls().lines().nth(1));
 }
@@ -1439,7 +1445,7 @@ fn prototype_native_shelf_and_visits_order() {
     tui.prompt();
     let pid = home.pid(1, 1);
     let catalog = || fs::read_to_string(home.global()).unwrap_or_default();
-    tui.send("\x14d");
+    tui.send(&format!("{PANEL_KEY}d"));
     home.wait("cut mark", || catalog().contains("shelf cut level=pane"));
     tui.send("hjp");
     home.wait("moved, not restarted", || {
@@ -1460,7 +1466,7 @@ fn prototype_native_shelf_and_visits_order() {
     tui.view();
     tui.send("echo here\r");
     let before = home.read(1);
-    tui.send("\x1b[106;9u");
+    tui.send(BOTTOM_KEY);
     tui.text_is("▸ bottom");
     assert!(tui.rows().iter().skip(15).any(|s| s.contains("▸ bottom")));
     let visits = || {
@@ -1496,7 +1502,7 @@ fn name_prompts_edit_in_the_middle_and_move_the_visible_cursor() {
     let home = Home::new("prompt-caret");
     let mut tui = Tui::start(&home, &[]);
     tui.prompt();
-    tui.send("\x14r\x15abcd");
+    tui.send(&format!("{PANEL_KEY}r\x15abcd"));
     tui.text_is("abcd");
     let cursor = |t: &Tui| t.screen.lock().unwrap().screen().cursor_position();
     let (row, end) = cursor(&tui);
@@ -1504,7 +1510,7 @@ fn name_prompts_edit_in_the_middle_and_move_the_visible_cursor() {
     tui.wait("cursor moved two cells left", |t| {
         cursor(t) == (row, end - 2)
     });
-    tui.send("\x1b[3~\x1b[200~é!\x1b[201~\x1b[H<\x1b[F>\r");
+    tui.send("\x1b[3~\x1b[200~é!\x1b[201~\x1b[1;7D<\x1b[1;7C>\r");
     home.wait("edited name saved", || home.read(1).contains("<abé!d>"));
     tui.send("afrst\x1b[H\x1b[Ci\r");
     home.wait("create uses the same input", || {
@@ -1520,14 +1526,21 @@ fn four_sides_stack_and_keep_private_shells_alive_when_hidden() {
     let watcher = Tui::start(&home, &[]);
     watcher.prompt();
 
-    tui.send("\x1b[104;9ui");
+    tui.send(&format!("{LEFT_KEY}i"));
     tui.text_is("▸ left · Esc: normal");
     tui.send("saved=left; printf 'LEFT_%s\\n' READY\r");
     tui.text_is("LEFT_READY");
+    tui.send(LEFT_KEY);
+    tui.wait("left container hidden", |t| !t.text().contains("▸ left"));
+    tui.send(LEFT_KEY);
+    tui.text_is("▸ left · Esc: normal");
+    tui.text_is("LEFT_READY");
     tui.send("\x1b");
     tui.text_is("▸ left · i: terminal");
+    tui.send(&format!("{LEFT_KEY}{LEFT_KEY}"));
+    tui.text_is("▸ left · i: terminal");
 
-    tui.send("\x1b[108;9ui");
+    tui.send(&format!("{RIGHT_KEY}i"));
     tui.text_is("▸ right · Esc: normal");
     tui.send("printf 'RIGHT_%s\\n' \x24{saved:-fresh}\r");
     tui.text_is("RIGHT_fresh");
@@ -1538,15 +1551,15 @@ fn four_sides_stack_and_keep_private_shells_alive_when_hidden() {
         catalog().contains("overlays left right top")
     });
 
-    tui.send("\x1b[106;9u");
+    tui.send(BOTTOM_KEY);
     tui.text_is("▸ bottom");
     tui.send("\x1b\x1b");
     home.wait("double Escape raises existing navigation", || {
         catalog().contains("overlays left right bottom top")
     });
-    tui.send("\x1b[107;9u");
+    tui.send(TOP_KEY);
     tui.text_is("▸ bottom");
-    tui.send("\x1b[104;9ui");
+    tui.send(&format!("{LEFT_KEY}i"));
     tui.text_is("▸ left · Esc: normal");
     tui.send("printf 'STILL_%s\\n' \"$saved\"\r");
     tui.text_is("STILL_left");
@@ -1574,7 +1587,7 @@ fn the_surface_shortcut_follows_navigation_and_can_be_rebound() {
     );
     let mut tui = Tui::start(&home, &[]);
     tui.prompt();
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is("▸ navigator");
     home.write(
         &home.config().join("decoration.kdl"),
@@ -1587,13 +1600,17 @@ fn the_surface_shortcut_follows_navigation_and_can_be_rebound() {
     tui.send("\x1bOQi");
     tui.text_is("▸ navigator · Esc: normal");
     tui.send("\x1bOP");
+    tui.wait("navigator hidden", |t| !t.text().contains("▸ navigator"));
+    tui.send("\x1bOP");
+    tui.text_is("▸ navigator · Esc: normal");
+    tui.send(LEFT_KEY);
+    tui.text_is("▸ left");
+    tui.send("\x1b[27u\x1b[27;1:3u\x1b[27u\x1b[27;1:3u");
+    tui.text_is("▸ navigator · Esc: normal");
+    tui.text_is("· left");
+    tui.send("\x1b");
     tui.text_is("▸ navigator · i: terminal");
     tui.text_is(" native ");
-    tui.send("\x1b[104;9u");
-    tui.text_is("▸ left");
-    tui.send("\x1b\x1b");
-    tui.text_is("▸ navigator");
-    tui.text_is("· left");
 }
 
 #[test]
@@ -1610,13 +1627,13 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     observer.prompt();
     let catalog = || fs::read_to_string(home.global()).unwrap();
     // Visits first: it must neither swallow the navigation toggle nor leave focus behind.
-    tui.send("\x1b[106;9u\x14");
+    tui.send(&format!("{BOTTOM_KEY}{PANEL_KEY}"));
     tui.text_is("▸ top");
     tui.text_is("· bottom");
     assert!(tui.rows()[0].starts_with('┏'));
     for (start, end) in [
         ("\x01", "\x05"),
-        ("\x1b[1;9D", "\x1b[1;9C"),
+        ("\x1b[1;7D", "\x1b[1;7C"),
         ("\x1b[57356u", "\x1b[57357u"),
     ] {
         tui.send(start);
@@ -1627,12 +1644,12 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
         home.wait("EndLine focuses pane", || catalog().contains("focus=pane"));
     }
     // Switching the front container preserves a pending rename and routes paste to it only when focused.
-    tui.send("r\x1b[106;9u");
+    tui.send(&format!("r{BOTTOM_KEY}"));
     tui.text_is("▸ bottom");
     tui.text_is("· top");
     assert!(tui.rows()[0].starts_with('┌'));
     tui.send("\x1b[200~should-not-type\x1b[201~");
-    tui.send("\x14\x1b[200~-kept\x1b[201~\r");
+    tui.send(&format!("{PANEL_KEY}\x1b[200~-kept\x1b[201~\r"));
     home.wait("paste reached the restored rename", || {
         home.read(1).contains("-kept")
     });
@@ -1650,10 +1667,10 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     tui.text_is("▸ top");
     tui.text_is("· bottom");
     assert!(!observer.text().contains("bottom "));
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is("▸ bottom");
     tui.view();
-    tui.send("\x14\x1b[106;9u\r");
+    tui.send(&format!("{PANEL_KEY}{BOTTOM_KEY}\r"));
     tui.text_is("▸ top");
     assert!(!tui.text().contains("▸ bottom") && !tui.text().contains("· bottom"));
     tui.send("\x1b");
@@ -1674,13 +1691,13 @@ fn visits_preview_the_selected_pane_as_navigation_does() {
     tui.prompt();
     tui.send("echo first-marker\r");
     tui.text_is("first-marker");
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is(" native ");
     tui.send("hj\r\r");
     tui.view();
     tui.send("echo second-marker\r");
     tui.text_is("second-marker");
-    tui.send("\x1b[106;9u");
+    tui.send(BOTTOM_KEY);
     tui.text_is("▸ bottom");
     // Framed as the top container is; the visits left, the selected one previewed right.
     let bottom = |t: &Tui| t.rows()[ROWS as usize - 10..].to_vec();
@@ -1727,25 +1744,31 @@ fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
             .get("vimcp")
             .cloned()
     };
-    tui.send("\x1b[118:86;8u \x03");
+    tui.send("\x1b[118:86;8u y");
     home.wait("shifted entry and Space leave no selection", || {
         visual().is_some_and(|v| v.get("anchor-x").is_none() && v.get("block").is_none())
     });
     assert!(!tui.raw().contains("\x1b]52;c;"));
-    tui.send("\x1b[118;2uljV\x03");
+    tui.send("\x1b[118;2uljV\x03\x1b[99;9u");
+    assert!(!tui.raw().contains("\x1b]52;c;"));
+    tui.send("y");
     tui.wait("rectangle copied", |t| {
         t.raw().contains("\x1b]52;c;YWIKMDE=\x07")
     });
-    tui.send("\x1b[100;9uv\x03");
-    tui.wait("Cmd+D then v keep the anchor and copy linear text", |t| {
+    tui.send("\x1b[100;7u");
+    home.wait("Ctrl+Alt+D switches to linear selection", || {
+        visual().is_some_and(|v| v.get("anchor-x").is_some() && v.get("block").is_none())
+    });
+    tui.send("vy");
+    tui.wait("linear selection keeps the anchor when copied", |t| {
         t.raw().contains("\x1b]52;c;YWJjZGVmCjAx\x07")
     });
     tui.send("\x1b");
     home.wait("Escape clears selection only", || {
         visual().is_some_and(|v| v.get("anchor-x").is_none())
     });
-    tui.send("\x1b[118;9u");
-    home.wait("Command+v starts a new rectangle here", || {
+    tui.send("\x1b[118;7u");
+    home.wait("Ctrl+Alt+V starts a new rectangle here", || {
         visual().is_some_and(|v| {
             v.get("block").and_then(|b| b.as_bool()) == Some(true)
                 && v.get("anchor-x").and_then(|n| n.as_integer()) == Some(2)
@@ -1753,7 +1776,7 @@ fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
     });
     tui.send("\x1b\x1b");
     home.wait("second Escape leaves Vimcp", || visual().is_none());
-    tui.send("\x14");
+    tui.send(PANEL_KEY);
     tui.text_is(" native ");
     let rows = tui.rows();
     let y = rows.iter().position(|r| r.contains(" native ")).unwrap();
@@ -1799,7 +1822,7 @@ printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
     source.prompt();
     let mut other = Tui::start(&home, &["attach", "other"]);
     other.prompt();
-    other.send("\x1b[104;9u\x14");
+    other.send(&format!("{LEFT_KEY}{PANEL_KEY}"));
     other.text_is("▸ top");
     // Install no global extension. Resolve the real command from the live pane's path.
     source.send("PATH=\"$PATH:$HOME/agents\"; export PATH; pi --no-extensions\r");

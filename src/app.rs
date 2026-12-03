@@ -95,12 +95,13 @@ struct Outer {
 
 struct PanelShell {
     id: u64,
-    shown: bool,
+    // Mode belongs to the container, even while it is closed.
+    insert: bool,
 }
 
 impl Outer {
     fn shown_shell(&self, panel: &str) -> Option<u64> {
-        self.shells.get(panel).filter(|s| s.shown).map(|s| s.id)
+        self.shells.get(panel).filter(|s| s.insert).map(|s| s.id)
     }
 }
 
@@ -789,14 +790,12 @@ impl App {
             }
         }
         self.catalog.settle_panels();
-        for (id, outer) in &mut self.outer {
-            let client = self.catalog.client(*id);
+        for outer in self.outer.values_mut() {
             outer.shells.retain(|name, shell| {
                 if self.catalog.panels.named(name).is_none() {
                     self.shells.remove(shell.id);
                     return false;
                 }
-                shell.shown &= client.is_some_and(|c| c.overlays.contains(name));
                 true
             });
         }
@@ -1239,9 +1238,6 @@ impl App {
             .unwrap()
             .overlays
             .raise(&name);
-        if let Some(shell) = self.outer.entry(client).or_default().shells.get_mut(&name) {
-            shell.shown = false;
-        }
         self.commit(client, next)
     }
 
@@ -1249,7 +1245,7 @@ impl App {
         let Some(panel) = self.catalog.surface(client, Surface::Navigation).cloned() else {
             return Ok(());
         };
-        if self.catalog.front(client) != Some(&panel) || self.front_shell(client).is_some() {
+        if self.catalog.front(client) != Some(&panel) {
             return self.raise_navigation(client);
         }
         let mut next = self.projection(Some(client));
@@ -1265,7 +1261,7 @@ impl App {
     fn show_shell(&mut self, client: u64, panel: &Panel, nui: &Nui) -> Result<(), String> {
         let outer = self.outer.entry(client).or_default();
         if let Some(shell) = outer.shells.get_mut(&panel.name) {
-            shell.shown = true;
+            shell.insert = true;
         } else {
             let id = self.next_shell;
             self.next_shell += 1;
@@ -1286,7 +1282,7 @@ impl App {
             })?;
             outer
                 .shells
-                .insert(panel.name.clone(), PanelShell { id, shown: true });
+                .insert(panel.name.clone(), PanelShell { id, insert: true });
         }
         self.dirty = true;
         Ok(())
@@ -1453,7 +1449,7 @@ impl App {
                             .shells
                             .get_mut(&panel.name)
                             .unwrap()
-                            .shown = false;
+                            .insert = false;
                     } else {
                         self.shells
                             .write(id, &keys::encode(&key, self.shells.keys(id)));

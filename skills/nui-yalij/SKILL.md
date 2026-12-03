@@ -70,7 +70,7 @@ Prefer small override files rather than copying every default. Example:
 
 ```kdl
 keys {
-    panel ctrl-t
+    panel f1
     search "/"
     next j down
     previous k up
@@ -95,7 +95,11 @@ colors are errors; do not invent settings.
 
 ```kdl
 keys {
-    panel ctrl-t
+    panel ctrl-alt-super-space
+    "container:left" ctrl-alt-h
+    "container:bottom" ctrl-alt-j
+    "container:top" ctrl-alt-k
+    "container:right" ctrl-alt-l
     search "/"
     left h left
     right l right
@@ -112,9 +116,9 @@ keys {
     detach q
     quit Q
     restart enter
-    workspace StartLine ctrl-a super-left
-    pane EndLine ctrl-e super-right
-    visits super-j
+    workspace Home ctrl-a ctrl-alt-left
+    pane End ctrl-e ctrl-alt-right
+    visits
     raise K
     lower J
     select space
@@ -124,9 +128,9 @@ keys {
     paste-before P
     vimcp ctrl-alt-v
     vimcp-block ctrl-alt-shift-v
-    select-text v super-d
-    select-block V super-v
-    copy-text ctrl-c super-c
+    select-text v ctrl-alt-d
+    select-block V ctrl-alt-v
+    copy-text y
 }
 ```
 
@@ -146,7 +150,8 @@ Gestures apply in the terminal view, open rather than toggle, and never delay
 the first Escape sent to the program. Kitty keyboard event reports allow
 precise holds. Other terminals need auto-repeat; holds and rapid repeat presses
 cannot be distinguished perfectly there. A lone Escape must never be treated
-as a hold without release reports. `ctrl-t` remains the portable fallback.
+as a hold without release reports. Use `t` inside a pane or rebind `panel` if
+the terminal does not forward Ctrl+Alt+Command+Space.
 
 ### Other settings
 
@@ -167,8 +172,8 @@ keys, or gestures: those files are authoritative shared session state.
 
 ## Navigation and search
 
-`ctrl-t`, double Escape, held Escape in the main view, or `t` inside a pane
-opens navigation. Double Escape also raises navigation from a container.
+Ctrl+Alt+Command+Space, double Escape, held Escape in the main view, or `t`
+inside a pane opens navigation. Double Escape also raises navigation from a container.
 `[`/`]` switch native hierarchy and filesystem representations. `h/j/k/l` or
 arrows move; Enter enters; Escape returns to the original attachment.
 `r`, `a`, `x`, `s` rename/add/remove/stop in native navigation.
@@ -198,18 +203,24 @@ The catalog contains `activities` and `containers`. Each `on` lists its ordered
 the catalog. Treat catalogs with scripts as trusted code, not just data. Missing
 scripts warn without removing their definitions. Do not install scripts for a user.
 
-Navigation overlays the terminal. StartLine/EndLine (Home/End, Ctrl+A/E or Command+Left/Right) jump to workspace/active pane. Space
-marks panes or windows; d/y cut/copy them; p/P paste after/before, or append/prepend
+Navigation overlays the terminal. Home/End, Ctrl+A/E, or Ctrl+Alt+Left/Right
+jump to the workspace or active pane. Space marks panes or windows; d/y
+cut/copy them; p/P paste after/before, or append/prepend
 at the parent. Escape clears marks. Cut preserves a process inside its session;
-copy starts fresh terminals. Command+H/J/K/L toggles the left/bottom/top/right
+copy starts fresh terminals. Ctrl+Alt+H/J/K/L toggles the left/bottom/top/right
 container. The bottom shows visits by default; J/K reorder that list only.
 The front has a `▸` marker. Toggle another to raise it; toggle the front one to
 close it. Side containers use `width`; top/bottom use `height`. Rebind
 navigation and named placements separately with
 `keys { panel f1; "container:extra" f2 }`. Press `i` to show a container's
-private shell. Escape hides it without stopping it. Shells end on disconnect.
+private shell. Escape returns to normal mode without stopping the shell.
+Closing the container keeps its mode. If it was in insert mode, reopening it
+shows the shell again. Shells end on disconnect.
 
-Ctrl+Alt+v enters Vimcp with no selection. Move with hjkl/arrows. Select linear text with v or Command+d, or a rectangle with Shift+v or Command+v. Repeating the command keeps the anchor. Ctrl+c or Command+c copies. Dragging copies on release. Escape clears the selection first, then leaves Vimcp.
+Ctrl+Alt+V enters Vimcp with no selection. Move with hjkl/arrows. Select
+linear text with `v` or Ctrl+Alt+D, or a rectangle with Shift+V or Ctrl+Alt+V.
+Repeating the command keeps the anchor. Press `y` to copy. Dragging copies on
+release. Escape clears the selection first, then leaves Vimcp.
 
 Normal `pi` and `noopi` launches inside panes load the bundled notice adapter.
 `nui-yalij pi-extension` prints its source. Each settled run shows a clickable
