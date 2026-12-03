@@ -1709,6 +1709,56 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
 }
 
 #[test]
+fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to() {
+    let home = Home::new("container-drag");
+    let mut tui = Tui::start(&home, &["attach", "main"]);
+    tui.prompt();
+    // left: 35% of 110 columns, its grip the 38th; a shell inside the border
+    let column = |t: &Tui, x: usize| {
+        t.rows()
+            .iter()
+            .map(|r| r.chars().nth(x).unwrap_or(' '))
+            .collect::<String>()
+    };
+    tui.send(&format!("{LEFT_KEY}i"));
+    tui.text_is("▸ left · Esc: normal");
+    tui.send("seq 1 100\r");
+    tui.wait("the shell's output", |t| t.rows()[27].starts_with("┃100"));
+    tui.send(&"\x1b[<64;5;10M".repeat(4));
+    tui.wait("the wheel looks back", |t| {
+        t.text().contains("↑12/") && t.rows()[27].starts_with("┃88")
+    });
+    tui.send("\x1b[<65;5;10M");
+    tui.text_is("↑9/");
+    tui.send("x");
+    tui.wait("typing shows the screen again", |t| {
+        !t.text().contains("↑9/") && t.rows()[28].starts_with("┃$ x")
+    });
+    tui.send("\x15");
+    // dragging the grip to the 55th column
+    tui.wait("the grip", |t| column(t, 37).matches('┃').count() == 28);
+    tui.send("\x1b[<0;38;12M\x1b[<32;45;12M\x1b[<32;55;12M\x1b[<0;55;12m");
+    home.wait("the session keeps the width", || {
+        home.read(1).contains("container left width=50")
+    });
+    tui.wait("the container follows", |t| {
+        column(t, 54).matches('┃').count() == 28 && !column(t, 37).contains('┃')
+    });
+    // another instance of the session opens it at that size
+    let mut other = Tui::start(&home, &["attach", "main"]);
+    other.prompt();
+    other.send(LEFT_KEY);
+    other.wait("the size of the session", |t| {
+        column(t, 54).matches('┃').count() == 28
+    });
+    // a program asking for the mouse gets the wheel, where it is inside
+    tui.send("printf '\\033[?1000h\\033[?1006h'; cat\r");
+    thread::sleep(Duration::from_millis(300));
+    tui.send("\x1b[<64;5;10M");
+    tui.text_is("^[[<64;4;9M");
+}
+
+#[test]
 fn visits_preview_the_selected_pane_as_navigation_does() {
     let home = Home::new("visits-preview");
     home.write(

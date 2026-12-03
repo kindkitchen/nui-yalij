@@ -128,12 +128,21 @@ pub fn container(
     inner
 }
 
-pub fn panel_size(area: Rect, panel: &crate::panels::Panel) -> (u16, u16) {
+/// Where a container draws its surface: inside the border, below the title.
+pub fn panel_inner(area: Rect, panel: &crate::panels::Panel) -> Rect {
     let edge = u16::from(panel.border());
-    (
-        area.height.saturating_sub(1 + edge),
+    Rect::new(
+        area.x + edge,
+        area.y + 1,
         area.width.saturating_sub(2 * edge),
+        area.height.saturating_sub(1 + edge),
     )
+    .intersection(area)
+}
+
+pub fn panel_size(area: Rect, panel: &crate::panels::Panel) -> (u16, u16) {
+    let inner = panel_inner(area, panel);
+    (inner.height, inner.width)
 }
 
 pub fn panel_terminal(
@@ -145,7 +154,20 @@ pub fn panel_terminal(
     let parser = lock(screen);
     let screen = parser.screen();
     let cursor = draw_screen(frame.buffer_mut(), area, screen, false);
-    if active
+    let scrolled = screen.scrollback();
+    if scrolled > 0 {
+        // how far back it shows, as terminals mark it
+        let mark = format!(" ↑{scrolled}/{} ", screen.scrollback_len());
+        let width = mark.chars().count() as u16;
+        if width <= area.width {
+            frame.buffer_mut().set_string(
+                area.right() - width,
+                area.y,
+                mark,
+                Style::new().add_modifier(Modifier::REVERSED),
+            );
+        }
+    } else if active
         && !screen.hide_cursor()
         && let Some(cursor) = cursor
     {

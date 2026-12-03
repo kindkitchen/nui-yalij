@@ -3,10 +3,10 @@ use crate::{
     activity::arg,
     global::{check, children, positive},
     kdl::{Node, node},
-    state::{Level, Nui, Place},
+    state::{ContainerSize, Level, Nui, Place},
 };
 use ::kdl::KdlNode;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,14 @@ impl Edge {
             Self::Left | Self::Right => "width",
         }
     }
+
+    /// The size of this edge's containers among the ones of a session.
+    fn size(self, size: &mut ContainerSize) -> &mut Option<u16> {
+        match self {
+            Self::Top | Self::Bottom => &mut size.height,
+            Self::Left | Self::Right => &mut size.width,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,6 +65,46 @@ pub struct Panels(pub Vec<Panel>);
 impl Panel {
     pub fn border(&self) -> bool {
         self.border.unwrap_or(true)
+    }
+
+    /// The row or column facing the terminal, where it is dragged by.
+    pub fn grip(&self, at: Rect, p: Position) -> bool {
+        at.contains(p)
+            && match self.edge {
+                Edge::Top => p.y == at.bottom() - 1,
+                Edge::Bottom => p.y == at.y,
+                Edge::Left => p.x == at.right() - 1,
+                Edge::Right => p.x == at.x,
+            }
+    }
+
+    /// The percentage that brings its grip to `p`: the least one scaling to
+    /// that many cells of `area`.
+    pub fn percent_at(&self, area: Rect, p: Position) -> u16 {
+        let (cells, size) = match self.edge {
+            Edge::Top => ((p.y + 1).saturating_sub(area.y), area.height),
+            Edge::Bottom => (area.bottom().saturating_sub(p.y), area.height),
+            Edge::Left => ((p.x + 1).saturating_sub(area.x), area.width),
+            Edge::Right => (area.right().saturating_sub(p.x), area.width),
+        };
+        (u32::from(cells) * 100)
+            .div_ceil(u32::from(size.max(1)))
+            .clamp(1, 100) as u16
+    }
+
+    /// Keep `percent` as its size in a session.
+    pub fn remember(&self, sizes: &mut Vec<ContainerSize>, percent: u16) {
+        let at = match sizes.iter().position(|s| s.name == self.name) {
+            Some(at) => at,
+            None => {
+                sizes.push(ContainerSize {
+                    name: self.name.clone(),
+                    ..Default::default()
+                });
+                sizes.len() - 1
+            }
+        };
+        *self.edge.size(&mut sizes[at]) = Some(percent);
     }
 
     pub fn area(&self, area: Rect) -> Rect {
@@ -192,6 +240,18 @@ impl Panels {
             }
         }
         Ok(Self(panels))
+    }
+    /// As a session dragged them.
+    pub fn sized(&self, sizes: &[ContainerSize]) -> Self {
+        let mut panels = self.clone();
+        for p in &mut panels.0 {
+            if let Some(mut size) = sizes.iter().find(|s| s.name == p.name).cloned()
+                && let Some(percent) = *p.edge.size(&mut size)
+            {
+                p.percent = percent;
+            }
+        }
+        panels
     }
     pub fn named(&self, name: &str) -> Option<&Panel> {
         self.0.iter().find(|p| p.name == name)
@@ -368,4 +428,79 @@ pub fn read_places(n: &KdlNode) -> Result<Vec<Place>, String> {
         list.push(place);
     }
     Ok(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn containers_are_dragged_by_the_edge_facing_the_terminal() {
+        let area = Rect::new(0, 0, 80, 20);
+        let panels = Panels::default();
+        let at = |name, x, y| {
+            let p = panels.named(name).unwrap();
+            p.grip(p.area(area), Position::new(x, y))
+        };
+        // top: 10 rows, gripped by the last; bottom: 7 rows, by the first
+        assert!(at("top", 40, 9) && !at("top", 40, 0) && !at("top", 40, 10));
+        assert!(at("bottom", 3, 13) && !at("bottom", 3, 19));
+        // sides: 28 columns, by the inner one
+        assert!(at("left", 27, 5) && !at("left", 0, 5));
+        assert!(at("right", 52, 5) && !at("right", 79, 5));
+        // the percentage of the least size reaching the pointer
+        for (name, x, y, percent, cells) in [
+            ("top", 0, 14, 75, 15),
+            ("bottom", 0, 14, 30, 6),
+            ("left", 39, 0, 50, 40),
+            ("right", 79, 0, 2, 1),
+            ("top", 0, 19, 100, 20),
+        ] {
+            let p = panels.named(name).unwrap();
+            let dragged = p.percent_at(area, Position::new(x, y));
+            assert_eq!(dragged, percent, "{name}");
+            let mut sizes = Vec::new();
+            p.remember(&mut sizes, dragged);
+            let sized = panels.sized(&sizes);
+            let r = sized.named(name).unwrap().area(area);
+            assert_eq!(
+                if name == "top" || name == "bottom" {
+                    r.height
+                } else {
+                    r.width
+                },
+                cells,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn sessions_keep_a_size_per_dimension() {
+        let mut sizes = Vec::new();
+        let top = Panels::default().named("top").unwrap().clone();
+        top.remember(&mut sizes, 70);
+        top.remember(&mut sizes, 60);
+        assert_eq!(
+            sizes,
+            [ContainerSize {
+                name: "top".into(),
+                height: Some(60),
+                width: None
+            }]
+        );
+        // moved to a side, it takes the default width there
+        let moved = Panels::decode(
+            &"containers { container top edge=left width=20 }"
+                .parse::<::kdl::KdlDocument>()
+                .unwrap()
+                .nodes()[0],
+        )
+        .unwrap();
+        let area = Rect::new(0, 0, 100, 10);
+        assert_eq!(moved.sized(&sizes).0[0].area(area).width, 20);
+        moved.0[0].remember(&mut sizes, 30);
+        assert_eq!(moved.sized(&sizes).0[0].area(area).width, 30);
+        assert_eq!((sizes[0].height, sizes[0].width), (Some(60), Some(30)));
+    }
 }

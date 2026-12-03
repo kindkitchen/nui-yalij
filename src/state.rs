@@ -48,6 +48,19 @@ pub struct Session {
     /// The processes of the session, shown by panes or detached.
     pub terminals: Vec<Terminal>,
     pub workspaces: Vec<Workspace>,
+    /// The sizes containers of the catalog were dragged to here.
+    pub containers: Vec<ContainerSize>,
+}
+
+/// A container of the catalog as dragged in a session: a percentage of the
+/// height of a top/bottom one and of the width of a side one, each kept apart
+/// so a container moved to another edge takes its own.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContainerSize {
+    pub name: String,
+    pub height: Option<u16>,
+    pub width: Option<u16>,
 }
 
 /// A grouping of windows: a marker of one visualization.
@@ -296,6 +309,7 @@ impl Default for Session {
             active: 0,
             terminals: Vec::new(),
             workspaces: Vec::new(),
+            containers: Vec::new(),
         }
     }
 }
@@ -1019,6 +1033,23 @@ impl Nui {
             if name.trim().is_empty() {
                 return Err("a session needs a name".into());
             }
+            let mut sized = HashSet::new();
+            for size in &session.containers {
+                if size.name.is_empty() || !sized.insert(size.name.as_str()) {
+                    return Err(format!("session {name}: container sizes need unique names"));
+                }
+                if size.height.is_none() && size.width.is_none()
+                    || [size.height, size.width]
+                        .into_iter()
+                        .flatten()
+                        .any(|n| !(1..=100).contains(&n))
+                {
+                    return Err(format!(
+                        "session {name}, container {}: height or width is a percentage from 1 to 100",
+                        size.name
+                    ));
+                }
+            }
             if !names.insert(name.clone()) {
                 return Err(format!("session {name} is there twice"));
             }
@@ -1322,5 +1353,24 @@ pub(crate) mod tests {
         let mut nui = sample();
         nui.sessions[0].workspaces[0].windows[0].panes[0].terminal = 9;
         assert!(nui.normalize().is_err());
+        // container sizes are percentages, one entry per container
+        let size = |name: &str, height| ContainerSize {
+            name: name.into(),
+            height,
+            width: None,
+        };
+        for sizes in [
+            vec![size("top", Some(0))],
+            vec![size("top", Some(101))],
+            vec![size("top", None)],
+            vec![size("top", Some(5)), size("top", Some(6))],
+        ] {
+            let mut nui = sample();
+            nui.sessions[0].containers = sizes;
+            assert!(nui.normalize().is_err());
+        }
+        let mut nui = sample();
+        nui.sessions[0].containers = vec![size("top", Some(100))];
+        nui.normalize().unwrap();
     }
 }

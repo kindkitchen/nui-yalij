@@ -20,7 +20,7 @@ use crate::{
     keys,
     layout::{self, Container},
     nav,
-    panels::{Panel, Surface},
+    panels::{Panel, Panels, Surface},
     plugin::{ClientContext, Plugins},
     runtime::{Effect, Mark, Palette, Runtime, Screen, Screens, lock},
     session::SessionServer,
@@ -78,6 +78,7 @@ struct Outer {
     welcome: HashMap<Place, (String, String)>,
     glass: Option<ratatui::buffer::Buffer>,
     drag: Option<(ratatui::layout::Position, bool)>,
+    resize: Option<Resize>,
     mouse_reports: bool,
     notices: crate::notification::Notices,
     /// It told it lost the focus.
@@ -97,6 +98,14 @@ struct PanelShell {
     id: u64,
     // Mode belongs to the container, even while it is closed.
     insert: bool,
+}
+
+/// A container dragged by its grip. Its session keeps the size on release.
+struct Resize {
+    panel: String,
+    from: ratatui::layout::Position,
+    /// The percentage it is dragged to, once moved off where it was taken.
+    percent: Option<u16>,
 }
 
 impl Outer {
@@ -198,6 +207,9 @@ impl App {
             .max()
             .unwrap_or(0);
         let next_session = maximum.max(catalog.sessions.iter().copied().max().unwrap_or(0)) + 1;
+        // drawn inside the view, they keep what scrolled away themselves
+        let mut shells = Runtime::new(events.clone(), (24, 80));
+        shells.scrollback = crate::runtime::HISTORY;
         let mut app = App {
             catalog,
             store,
@@ -207,7 +219,7 @@ impl App {
             views: HashMap::new(),
             last_input: HashMap::new(),
             outer: HashMap::new(),
-            shells: Runtime::new(events.clone(), (24, 80)),
+            shells,
             next_shell: 1,
             seen: HashMap::new(),
             focused: HashSet::new(),
@@ -1183,7 +1195,10 @@ impl App {
             return Ok(());
         }
         match m.kind {
+            ScrollUp | ScrollDown => self.wheel(id, area, p, m.kind == ScrollUp),
             Down(Left) => {
+                // a release missed outside the screen ends a drag too
+                self.outer.entry(id).or_default().resize = None;
                 let toast = self
                     .outer
                     .get(&id)
@@ -1208,8 +1223,33 @@ impl App {
                     self.dirty = true;
                     return Ok(());
                 }
+                if let Some(panel) = self.grip(id, area, p) {
+                    let outer = self.outer.entry(id).or_default();
+                    outer.drag = None;
+                    outer.resize = Some(Resize {
+                        panel: panel.name,
+                        from: p,
+                        percent: None,
+                    });
+                    return Ok(());
+                }
                 let was = self.catalog.client(id).is_some_and(|c| c.visual.is_some());
                 self.outer.entry(id).or_default().drag = Some((p, was));
+            }
+            Drag(Left) | Up(Left) if self.outer.get(&id).is_some_and(|o| o.resize.is_some()) => {
+                let outer = self.outer.entry(id).or_default();
+                let resize = outer.resize.as_mut().unwrap();
+                if p != resize.from
+                    && let Some(panel) = self.catalog.panels.named(&resize.panel)
+                {
+                    resize.percent = Some(panel.percent_at(area, p));
+                }
+                if matches!(m.kind, Up(_)) {
+                    let resize = outer.resize.take().unwrap();
+                    if let Some(percent) = resize.percent {
+                        self.keep_size(id, &resize.panel, percent)?;
+                    }
+                }
             }
             Drag(Left) | Up(Left) => {
                 let Some((start, was)) = self.outer.entry(id).or_default().drag else {
@@ -1238,6 +1278,97 @@ impl App {
         }
         self.dirty = true;
         Ok(())
+    }
+
+    /// The containers of the catalog, sized as the client's session keeps
+    /// them or as it drags one.
+    fn panels(&self, client: u64) -> Panels {
+        let Some(c) = self.catalog.client(client) else {
+            return self.catalog.panels.clone();
+        };
+        let mut sizes = self
+            .owners
+            .get(&c.session)
+            .map(|o| o.state.containers.clone())
+            .unwrap_or_default();
+        if let Some(resize) = self.outer.get(&client).and_then(|o| o.resize.as_ref())
+            && let Some(percent) = resize.percent
+            && let Some(panel) = self.catalog.panels.named(&resize.panel)
+        {
+            panel.remember(&mut sizes, percent);
+        }
+        self.catalog.panels.sized(&sizes)
+    }
+
+    /// The open container on top at `p`, with its sized area.
+    fn panel_at(
+        &self,
+        client: u64,
+        area: ratatui::layout::Rect,
+        p: ratatui::layout::Position,
+    ) -> Option<(Panel, ratatui::layout::Rect)> {
+        let c = self.catalog.client(client).filter(|c| c.visual.is_none())?;
+        let panels = self.panels(client);
+        panels
+            .areas(area, &c.overlays)
+            .into_iter()
+            .rev()
+            .find(|(_, at)| at.contains(p))
+            .map(|(panel, at)| (panel.clone(), at))
+    }
+
+    /// The container whose grip is at `p`, unless another one covers it.
+    fn grip(
+        &self,
+        client: u64,
+        area: ratatui::layout::Rect,
+        p: ratatui::layout::Position,
+    ) -> Option<Panel> {
+        self.panel_at(client, area, p)
+            .filter(|(panel, at)| panel.grip(*at, p))
+            .map(|(panel, _)| panel)
+    }
+
+    /// The wheel over a container scrolls the shell it shows.
+    fn wheel(
+        &mut self,
+        client: u64,
+        area: ratatui::layout::Rect,
+        p: ratatui::layout::Position,
+        up: bool,
+    ) {
+        let Some((panel, at)) = self.panel_at(client, area, p) else {
+            return;
+        };
+        let Some(id) = self
+            .outer
+            .get(&client)
+            .and_then(|o| o.shown_shell(&panel.name))
+        else {
+            return;
+        };
+        let inner = ui::panel_inner(at, &panel);
+        let cell = (
+            p.x.saturating_sub(inner.x)
+                .min(inner.width.saturating_sub(1)),
+            p.y.saturating_sub(inner.y)
+                .min(inner.height.saturating_sub(1)),
+        );
+        self.dirty |= self.shells.wheel(id, up, cell);
+    }
+
+    /// A container dragged to `percent` keeps it in the client's session.
+    fn keep_size(&mut self, client: u64, name: &str, percent: u16) -> Result<(), String> {
+        let Some(panel) = self.catalog.panels.named(name).cloned() else {
+            return Ok(());
+        };
+        let mut next = self.projection(Some(client));
+        let attached = next.attached;
+        let Some(session) = next.sessions.get_mut(attached) else {
+            return Ok(());
+        };
+        panel.remember(&mut session.containers, percent);
+        self.commit(client, next)
     }
 
     fn raise_navigation(&mut self, client: u64) -> Result<(), String> {
@@ -1275,6 +1406,8 @@ impl App {
     }
 
     fn show_shell(&mut self, client: u64, panel: &Panel, nui: &Nui) -> Result<(), String> {
+        let sized = self.panels(client);
+        let panel = sized.named(&panel.name).unwrap_or(panel);
         let outer = self.outer.entry(client).or_default();
         if let Some(shell) = outer.shells.get_mut(&panel.name) {
             shell.insert = true;
@@ -1467,6 +1600,7 @@ impl App {
                             .unwrap()
                             .insert = false;
                     } else {
+                        self.shells.reset_scroll(id);
                         self.shells
                             .write(id, &keys::encode(&key, self.shells.keys(id)));
                     }
@@ -1653,6 +1787,7 @@ impl App {
             return Ok(());
         }
         if let Some(id) = self.front_shell(client) {
+            self.shells.reset_scroll(id);
             self.shells.paste(id, text);
             self.dirty = true;
             return Ok(());
@@ -1918,6 +2053,7 @@ impl App {
                 }
             };
             waiting |= more;
+            let containers = self.panels(client);
             let c = self.catalog.client(client).unwrap();
             let base_session = c.session;
             let base = self
@@ -1988,7 +2124,7 @@ impl App {
                     });
                     outer.mouse_reports = reports;
                 }
-                let panels = self.catalog.panels.areas(area, &c.overlays);
+                let panels = containers.areas(area, &c.overlays);
                 let shells = &mut self.shells;
                 render.draw(|frame| {
                     ui::view(frame, &nui, &screens, &scene, panels.is_empty(), &base);

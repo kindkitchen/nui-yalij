@@ -57,7 +57,9 @@ const MAX_TEXT: usize = 1024;
 const MAX_COPY: usize = 1 << 20;
 /// The rows a terminal keeps of its history, for the terminals around that
 /// did not see them yet.
-const HISTORY: usize = 10_000;
+pub const HISTORY: usize = 10_000;
+/// The rows a notch of the mouse wheel scrolls.
+const WHEEL: usize = 3;
 /// Sequences resetting what the emulator keeps beyond the screen: a full
 /// reset (RIS) what programs asked, a clear of the saved lines the history.
 const RESETS: [&[u8]; 2] = [b"\x1bc", b"\x1b[3J"];
@@ -92,6 +94,9 @@ pub struct Runtime {
     pub pending: Arc<AtomicBool>,
     /// The size of terminals before a layout gives them one: the whole screen.
     pub size: (u16, u16),
+    /// The rows its screens keep of what scrolled away, for terminals drawn
+    /// inside the view, not handing their history to the terminal around.
+    pub scrollback: usize,
     generation: u64,
     pub owner: u64,
     pub global: Option<PathBuf>,
@@ -130,6 +135,7 @@ impl Runtime {
             events,
             pending: Arc::default(),
             size,
+            scrollback: 0,
             generation: 0,
             owner: 0,
             global: None,
@@ -254,7 +260,7 @@ impl Runtime {
         let screen: Screen = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             dimension(rows),
             dimension(cols),
-            0,
+            self.scrollback,
             Replies::new(self.palette.clone()),
         )));
         let output = Output {
@@ -348,6 +354,74 @@ impl Runtime {
         } else {
             self.write(id, text.as_bytes());
         }
+    }
+
+    /// The mouse wheel over a terminal, `at` the cell under it: to a program
+    /// asking for the mouse, as arrows on the alternate screen, else through
+    /// the rows its screen keeps of what scrolled away. True when the view
+    /// moved.
+    pub fn wheel(&self, id: u64, up: bool, at: (u16, u16)) -> bool {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+        let Some(screen) = self.screen(id) else {
+            return false;
+        };
+        let mut parser = lock(screen);
+        let screen = parser.screen();
+        let bytes = if screen.mouse_protocol_mode() != MouseProtocolMode::None {
+            let (button, x, y) = (
+                64 + u32::from(!up),
+                u32::from(at.0) + 1,
+                u32::from(at.1) + 1,
+            );
+            let encoding = screen.mouse_protocol_encoding();
+            if encoding == MouseProtocolEncoding::Sgr {
+                format!("\x1b[<{button};{x};{y}M").into_bytes()
+            } else {
+                // each a character offset by 32: one byte, or UTF-8 when asked
+                let mut bytes = b"\x1b[M".to_vec();
+                for n in [button, x, y].map(|n| n + 32) {
+                    match char::from_u32(n) {
+                        Some(c) if encoding == MouseProtocolEncoding::Utf8 => {
+                            bytes.extend(c.encode_utf8(&mut [0; 4]).as_bytes())
+                        }
+                        _ if n <= 0xff => bytes.push(n as u8),
+                        _ => return false,
+                    }
+                }
+                bytes
+            }
+        } else if screen.alternate_screen() {
+            let arrow = KeyEvent::new(
+                if up { KeyCode::Up } else { KeyCode::Down },
+                KeyModifiers::NONE,
+            );
+            keys::encode(&arrow, parser.callbacks().keys(screen)).repeat(WHEEL)
+        } else {
+            let before = screen.scrollback();
+            let after = if up {
+                before + WHEEL
+            } else {
+                before.saturating_sub(WHEEL)
+            };
+            parser.screen_mut().set_scrollback(after);
+            return parser.screen().scrollback() != before;
+        };
+        drop(parser);
+        self.write(id, &bytes);
+        false
+    }
+
+    /// Show the screen again instead of what scrolled away, as typing does in
+    /// terminals. True when the view moved.
+    pub fn reset_scroll(&self, id: u64) -> bool {
+        let Some(screen) = self.screen(id) else {
+            return false;
+        };
+        let mut parser = lock(screen);
+        let scrolled = parser.screen().scrollback() != 0;
+        parser.screen_mut().set_scrollback(0);
+        scrolled
     }
 
     pub fn remove(&mut self, id: u64) {
@@ -1305,6 +1379,39 @@ mod tests {
         );
         // SAFETY: signal 0 only probes the child this test spawned.
         assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+    }
+
+    #[test]
+    fn the_wheel_looks_back_where_screens_keep_what_scrolled_away() {
+        // the reader stops once nobody listens
+        let (events, _listening) = mpsc::channel();
+        let mut runtime = Runtime::new(events, (5, 20));
+        runtime.scrollback = 100;
+        runtime
+            .spawn(&Terminal {
+                id: 1,
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), "seq 1 20; exec sleep 30".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        let top = |runtime: &Runtime| {
+            let parser = lock(runtime.screen(1).unwrap());
+            parser.screen().rows(0, 20).next().unwrap()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while top(&runtime) != "17" {
+            assert!(Instant::now() < deadline, "no output: {}", top(&runtime));
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(runtime.wheel(1, true, (0, 0)));
+        assert_eq!(top(&runtime), "14");
+        assert!(runtime.wheel(1, false, (0, 0)) && !runtime.wheel(1, false, (0, 0)));
+        runtime.wheel(1, true, (0, 0));
+        // typing shows the screen again
+        assert!(runtime.reset_scroll(1) && !runtime.reset_scroll(1));
+        assert_eq!(top(&runtime), "17");
+        runtime.shutdown();
     }
 
     #[test]

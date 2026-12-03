@@ -220,7 +220,10 @@ navigation and named placements separately with
 `keys { panel f1; "container:extra" f2 }`. Press `i` to show a container's
 private shell. Escape returns to normal mode without stopping the shell.
 Closing the container keeps its mode. If it was in insert mode, reopening it
-shows the shell again. Shells end on disconnect.
+shows the shell again. Shells end on disconnect. The mouse wheel scrolls a
+container shell back; typing returns to the bottom. Dragging a container's
+inner edge resizes it. The attached session keeps that size in its state file
+(`containers { container top height=70 }`); the catalog size stays the default.
 
 Ctrl+Alt+V enters Vimcp with no selection. Move with hjkl/arrows. Select
 linear text with `v` or Ctrl+Alt+D, or a rectangle with Shift+V or Ctrl+Alt+V.

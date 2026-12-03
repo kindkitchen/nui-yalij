@@ -192,6 +192,8 @@ Default keys (overridable by decoration):
 | view / containers | Esc twice | Open or raise navigation without closing other containers (300 ms) |
 | view       | Esc held    | Open navigation (600 ms) |
 | container  | i / Esc     | Show its own shell / hide it and return to normal content |
+| container  | mouse wheel | Scroll its shell's output back; typing returns to the bottom |
+| containers | drag the inner edge | Resize it; the attached session keeps the size |
 | view       | enter       | Restart the focused stopped/exited terminal |
 | navigation | [ / ]       | Show the previous/next representation |
 | navigation | h/l, ←/→    | Focus the section left/right |
@@ -327,6 +329,9 @@ For a global file `/path/global-state.kdl`, session 4 lives in:
 
 ```kdl
 session main id=4 active=1 {
+    containers {
+        container left width=50
+    }
     terminal 1 command="/bin/zsh" cwd="/home/me" pid=4242 program=vim title="~"
     terminal 2 command=htop status=stopped {
         args "-d" "10"
@@ -341,7 +346,8 @@ session main id=4 active=1 {
 ```
 
 The session id stays fixed across renames and catalog reordering. Terminal ids
-are local to a session. Defaults are `layout=tabs`, `active=1`, `status=running`;
+are local to a session. `containers` holds the sizes its containers were
+dragged to, percentages from 1 to 100; it is written only once one was. Defaults are `layout=tabs`, `active=1`, `status=running`;
 other statuses are `stopped` and `exited`. Unnamed workspaces/windows/panes derive
 their labels from what they show. The earlier shape, sessions of `window`s of
 `tab`s, still reads as the same levels and is written in the current one.
@@ -401,6 +407,14 @@ containers {
   `border=#false`. Untouched 0.5.1/0.5.2 default blocks gain the two sides.
   Edited blocks keep the containers they define. Panels overlap without
   moving or shrinking the base terminal.
+- **Drag a container by its inner edge** to resize it: the row or column
+  facing the terminal, its border by default. The topmost container there
+  wins. The size is kept on release, in the attached session's file:
+  `containers { container top height=70 }`. Every viewer of that session
+  sees it; other sessions keep their own. The catalog's size stays the
+  default. Height and width are kept apart, so a container moved to another
+  edge takes the catalog's size there. Percent steps are coarser than a cell
+  on screens over 100 cells.
 - **Only the front container takes input.** Its title starts with `▸`; its
   border, if enabled, is thick and uses the accent color. A shortcut opens a
   closed container, raises an open one, or closes it if it is already in front.
@@ -415,6 +429,10 @@ containers {
   container closed in insert mode shows its shell again when reopened.
   Enter `exit` to end the shell and return to normal mode. Other viewers
   can't see it. It is not saved and ends on disconnect.
+  The mouse wheel scrolls its output back, up to 10 000 rows. `↑n/m` at
+  the top right tells how far. Typing or pasting returns to the bottom. A
+  program asking for the mouse gets the wheel itself; one on the alternate
+  screen (vim, less) gets arrows.
 - **Visits are decorated as navigation.** A tab counts them, the visited panes
   fill the left half, and the right half previews the selected pane's terminal,
   as navigation previews the hovered pane. The keys are on the status line.
@@ -719,7 +737,8 @@ navigation edits, Escape gestures, live/frozen fuzzy search, config/skill CLI
 commands, concurrent startup, live files, reconnect/restart, per-instance
 profiles, decoration precedence/reload, inside attach and commands, resize
 ownership, REPL confirmation, forced shutdown, the fs representation following
-shells into folders, and the conversations of programs with the terminal
+shells into folders, container shells scrolling and containers dragged to a
+size their session keeps, and the conversations of programs with the terminal
 around (keys, focus, colors, clipboard, titles, progress, history, screens).
 
 PTY content stays in memory: disconnect/reconnect preserves it, server restart
