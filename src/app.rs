@@ -2703,6 +2703,7 @@ impl App {
                                     Surface::Empty => {}
                                 }
                             }
+                            ui::container_joints(frame.buffer_mut(), area, panel);
                             if active
                                 && !searching
                                 && let Some(scope) = row.scope(pane)

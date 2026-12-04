@@ -13,7 +13,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, Paragraph},
+    widgets::{Block, BorderType, Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -23,6 +23,7 @@ use crate::folders::{self, Item, Tree, View};
 use crate::global_search::{COLUMNS, Popup, Results};
 use crate::layout::{Draw, Scene, Shown};
 use crate::line_input;
+use crate::panels::Edge;
 use crate::runtime::{History, Mark, Screens, Viewport, lock};
 use crate::state::{
     Level, Location, Navigation, Nui, Operation, Place, Search, StateRepresentation, Status,
@@ -100,7 +101,7 @@ pub fn view(
     draws(frame.buffer_mut(), &scene.draws);
 }
 
-/// Paint the frame and lay out the global, content and local rows.
+/// Paint the drawer and lay out the global, content and local rows.
 pub fn container(
     frame: &mut Frame,
     area: Rect,
@@ -129,39 +130,80 @@ pub fn container(
     } else {
         Style::new().fg(d.theme.muted)
     };
-    let block = Block::new()
-        .borders(panel.borders())
-        .border_type(if active {
-            BorderType::Thick
-        } else {
-            BorderType::Plain
-        })
-        .border_style(style);
-    let title = Span::styled(title, style);
-    let block = if panel.title_at_bottom() {
-        block.title_bottom(title)
-    } else {
-        block.title_top(title)
-    };
-    frame.render_widget(block, area);
+    let chrome = panel.chrome(area);
+    let buffer = frame.buffer_mut();
+    if let Some(line) = chrome.line {
+        let symbol = match (chrome.edge, active) {
+            (Edge::Top | Edge::Bottom, true) => "━",
+            (Edge::Top | Edge::Bottom, false) => "─",
+            (Edge::Left | Edge::Right, true) => "┃",
+            (Edge::Left | Edge::Right, false) => "│",
+        };
+        for position in line.positions() {
+            buffer[position].set_symbol(symbol).set_style(style);
+        }
+    }
+    if !chrome.title.is_empty() {
+        // On its line, the title starts after one cell of it, as row names do.
+        let indent = u16::from(chrome.line == Some(chrome.title)).min(chrome.title.width);
+        buffer.set_stringn(
+            chrome.title.x + indent,
+            chrome.title.y,
+            title,
+            usize::from(chrome.title.width - indent),
+            style,
+        );
+    }
     container_rows(area, panel, row)
+}
+
+/// Join the rules of the rows to the line facing the terminal, once the rows
+/// are drawn, so a row reads as part of the drawer.
+pub fn container_joints(buffer: &mut Buffer, area: Rect, panel: &crate::panels::Panel) {
+    let chrome = panel.chrome(area);
+    let Some(line) = chrome.line else {
+        return;
+    };
+    for at in line.positions() {
+        // The cell inside, next to the line, and the lines meeting there.
+        let (inside, arms) = match chrome.edge {
+            Edge::Top => (
+                at.y.checked_sub(1).map(|y| Position::new(at.x, y)),
+                ["│", "┃"],
+            ),
+            Edge::Bottom => (Some(Position::new(at.x, at.y + 1)), ["│", "┃"]),
+            Edge::Left => (
+                at.x.checked_sub(1).map(|x| Position::new(x, at.y)),
+                ["─", "━"],
+            ),
+            Edge::Right => (Some(Position::new(at.x + 1, at.y)), ["─", "━"]),
+        };
+        let Some(inside) = inside.filter(|p| chrome.inner.contains(*p)) else {
+            continue;
+        };
+        let Some(heavy) = arms.iter().position(|arm| buffer[inside].symbol() == *arm) else {
+            continue;
+        };
+        // The glyph for the line, light or heavy, met by a light or heavy arm.
+        let joints: [[&str; 2]; 2] = match chrome.edge {
+            Edge::Top => [["┴", "┸"], ["┷", "┻"]],
+            Edge::Bottom => [["┬", "┰"], ["┯", "┳"]],
+            Edge::Left => [["┤", "┥"], ["┨", "┫"]],
+            Edge::Right => [["├", "┝"], ["┠", "┣"]],
+        };
+        let line = match buffer[at].symbol() {
+            "─" | "│" => 0,
+            "━" | "┃" => 1,
+            _ => continue,
+        };
+        buffer[at].set_symbol(joints[line][heavy]);
+    }
 }
 
 /// Reserve a line for each row, then give most of the space to the focused
 /// one. In taller containers the other rows can show some content too.
 pub fn container_rows(area: Rect, panel: &crate::panels::Panel, row: Row) -> [Rect; 3] {
-    let borders = panel.borders();
-    let left = u16::from(borders.contains(Borders::LEFT));
-    let right = u16::from(borders.contains(Borders::RIGHT));
-    // The title shares the inner horizontal border, or takes a line on its own.
-    let top = u16::from(borders.contains(Borders::TOP) || !panel.title_at_bottom());
-    let bottom = u16::from(borders.contains(Borders::BOTTOM) || panel.title_at_bottom());
-    let inner = Rect::new(
-        area.x + left.min(area.width),
-        area.y + top.min(area.height),
-        area.width.saturating_sub(left + right),
-        area.height.saturating_sub(top + bottom),
-    );
+    let inner = panel.chrome(area).inner;
     let mut heights = [0; 3];
     if inner.height < 3 {
         heights[row as usize] = u16::from(inner.height > 0);
@@ -2024,32 +2066,119 @@ mod tests {
     }
 
     #[test]
-    fn containers_are_flush_with_their_screen_edge_and_keep_the_resize_border() {
+    fn containers_are_drawers_with_one_line_facing_the_terminal() {
+        let d = Decoration::default();
+        let unframed = "containers { container top edge=top height=50 border=#false; container bottom edge=bottom height=35 border=#false; container left edge=left width=35 border=#false; container right edge=right width=35 border=#false }";
+        let unframed = crate::panels::Panels::decode(
+            &unframed.parse::<::kdl::KdlDocument>().unwrap().nodes()[0],
+        )
+        .unwrap();
+        let rect = |(x, y, w, h)| Rect::new(x, y, w, h);
+        // title, line, inner; 80x30: top/bottom 15/10 rows, sides 28 columns
+        for (panels, cases) in [
+            (
+                crate::panels::Panels::default(),
+                [
+                    ("top", (0, 0, 80, 1), Some((0, 14, 80, 1)), (0, 1, 80, 13)),
+                    (
+                        "bottom",
+                        (0, 20, 80, 1),
+                        Some((0, 20, 80, 1)),
+                        (0, 21, 80, 9),
+                    ),
+                    ("left", (0, 0, 27, 1), Some((27, 0, 1, 30)), (0, 1, 27, 29)),
+                    (
+                        "right",
+                        (53, 0, 27, 1),
+                        Some((52, 0, 1, 30)),
+                        (53, 1, 27, 29),
+                    ),
+                ],
+            ),
+            (
+                unframed,
+                [
+                    ("top", (0, 0, 80, 1), None, (0, 1, 80, 14)),
+                    ("bottom", (0, 20, 80, 1), None, (0, 21, 80, 9)),
+                    ("left", (0, 0, 28, 1), None, (0, 1, 28, 29)),
+                    ("right", (52, 0, 28, 1), None, (52, 1, 28, 29)),
+                ],
+            ),
+        ] {
+            for (name, title, line, inner) in cases {
+                let panel = panels.named(name).unwrap();
+                let area = panel.area(Rect::new(0, 0, 80, 30));
+                let chrome = panel.chrome(area);
+                assert_eq!(
+                    (chrome.title, chrome.line, chrome.inner),
+                    (rect(title), line.map(rect), rect(inner)),
+                    "{name}"
+                );
+                let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        let [first, _, last] =
+                            container(frame, area, panel, true, Row::Content, false, &d);
+                        assert_eq!((first.x, first.width), (inner.0, inner.2), "{name}");
+                        assert_eq!((first.y, last.bottom()), (inner.1, inner.1 + inner.3));
+                    })
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                // Lines only face the terminal: none along the screen edges.
+                for p in area.positions() {
+                    let on_line = chrome.line.is_some_and(|line| line.contains(p));
+                    let symbol = buffer[p].symbol();
+                    if !on_line {
+                        assert!(!symbol.chars().any(|c| "━─┃│".contains(c)), "{name} {p:?}");
+                    }
+                    if panel.border() {
+                        assert_eq!(panel.grip(area, p), on_line, "{name} {p:?}");
+                    }
+                }
+                let row: String = (chrome.title.left()..chrome.title.right())
+                    .map(|x| buffer[(x, chrome.title.y)].symbol())
+                    .collect();
+                let heading = format!("▸ {name} · ");
+                let at = if chrome.line == Some(chrome.title) {
+                    2
+                } else {
+                    1
+                };
+                let found = row.find(&heading).map(|i| row[..i].chars().count());
+                assert_eq!(found, Some(at), "{name}: {row}");
+            }
+        }
+    }
+
+    #[test]
+    fn rules_inside_join_the_line_facing_the_terminal() {
         let d = Decoration::default();
         let panels = crate::panels::Panels::default();
-        for (name, inner, dock, grip, symbol) in [
-            ("top", Rect::new(1, 0, 78, 14), (40, 0), (60, 14), "━"),
-            ("bottom", Rect::new(1, 21, 78, 9), (40, 29), (60, 20), "━"),
-            ("left", Rect::new(0, 1, 27, 28), (0, 15), (27, 15), "┃"),
-            ("right", Rect::new(53, 1, 27, 28), (79, 15), (52, 15), "┃"),
+        // the cell inside, its glyph, the cell of the line, active and not
+        for (name, inside, arm, at, joints) in [
+            ("top", (40, 13), "│", (40, 14), ["┷", "┴"]),
+            ("top", (41, 13), "┃", (41, 14), ["┻", "┸"]),
+            ("bottom", (40, 21), "│", (40, 20), ["┯", "┬"]),
+            ("left", (26, 5), "─", (27, 5), ["┨", "┤"]),
+            ("left", (26, 9), "━", (27, 9), ["┫", "┥"]),
+            ("right", (53, 5), "─", (52, 5), ["┠", "├"]),
+            // the title row of a side container joins nothing
+            ("left", (26, 0), "─", (27, 0), ["┃", "│"]),
         ] {
-            let panel = panels.named(name).unwrap();
-            let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
-            terminal
-                .draw(|frame| {
-                    let area = panel.area(frame.area());
-                    let [first, _, last] =
-                        container(frame, area, panel, true, Row::Content, false, &d);
-                    let rows = Rect {
-                        height: last.bottom() - first.y,
-                        ..first
-                    };
-                    assert_eq!(rows, inner, "{name}");
-                })
-                .unwrap();
-            let buffer = terminal.backend().buffer();
-            assert_eq!(buffer[dock].symbol(), " ", "{name}");
-            assert_eq!(buffer[grip].symbol(), symbol, "{name}");
+            for (active, joint) in [true, false].into_iter().zip(joints) {
+                let panel = panels.named(name).unwrap();
+                let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+                terminal
+                    .draw(|frame| {
+                        let area = panel.area(frame.area());
+                        container(frame, area, panel, active, Row::Content, false, &d);
+                        frame.buffer_mut()[inside].set_symbol(arm);
+                        container_joints(frame.buffer_mut(), area, panel);
+                    })
+                    .unwrap();
+                let buffer = terminal.backend().buffer();
+                assert_eq!(buffer[at].symbol(), joint, "{name} {inside:?}");
+            }
         }
     }
 

@@ -7,10 +7,7 @@ use crate::{
     state::{Level, Nui, Place},
 };
 use ::kdl::KdlNode;
-use ratatui::{
-    layout::{Position, Rect},
-    widgets::Borders,
-};
+use ratatui::layout::{Position, Rect};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +18,7 @@ pub enum Surface {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Edge {
+pub enum Edge {
     Top,
     Bottom,
     Left,
@@ -63,25 +60,71 @@ pub struct Panel {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Panels(pub Vec<Panel>);
 
+/// A container is a drawer: flush with every screen edge it touches. Only
+/// the line facing the terminal is drawn, and that line is its grip. The
+/// title is the first row, written on the line when that is the first row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chrome {
+    pub edge: Edge,
+    /// Where its rows go.
+    pub inner: Rect,
+    /// Where its title goes.
+    pub title: Rect,
+    /// The line facing the terminal, unless `border=#false`.
+    pub line: Option<Rect>,
+}
+
 impl Panel {
     pub fn border(&self) -> bool {
         self.border.unwrap_or(true)
     }
 
-    pub fn borders(&self) -> Borders {
-        if !self.border() {
-            return Borders::NONE;
+    pub fn chrome(&self, area: Rect) -> Chrome {
+        let border = u16::from(self.border());
+        let Rect {
+            x,
+            y,
+            width: w,
+            height: h,
+        } = area;
+        // The line facing the terminal and the rest. A top container keeps
+        // its first row for the title, so its line needs a second row.
+        let (line, body) = match self.edge {
+            Edge::Top => {
+                let n = border.min(h.saturating_sub(1));
+                (Rect::new(x, y + h - n, w, n), Rect::new(x, y, w, h - n))
+            }
+            Edge::Bottom => {
+                let n = border.min(h);
+                (Rect::new(x, y, w, n), Rect::new(x, y + n, w, h - n))
+            }
+            Edge::Left => {
+                let n = border.min(w);
+                (Rect::new(x + w - n, y, n, h), Rect::new(x, y, w - n, h))
+            }
+            Edge::Right => {
+                let n = border.min(w);
+                (Rect::new(x, y, n, h), Rect::new(x + n, y, w - n, h))
+            }
+        };
+        let line = (!line.is_empty()).then_some(line);
+        let (title, inner) = match line {
+            Some(line) if self.edge == Edge::Bottom => (line, body),
+            _ => {
+                let n = body.height.min(1);
+                let title = Rect { height: n, ..body };
+                (
+                    title,
+                    Rect::new(body.x, body.y + n, body.width, body.height - n),
+                )
+            }
+        };
+        Chrome {
+            edge: self.edge,
+            inner,
+            title,
+            line,
         }
-        Borders::ALL.difference(match self.edge {
-            Edge::Top => Borders::TOP,
-            Edge::Bottom => Borders::BOTTOM,
-            Edge::Left => Borders::LEFT,
-            Edge::Right => Borders::RIGHT,
-        })
-    }
-
-    pub fn title_at_bottom(&self) -> bool {
-        self.edge == Edge::Top
     }
 
     /// The row or column facing the terminal, where it is dragged by.

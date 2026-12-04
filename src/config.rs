@@ -18,10 +18,16 @@ use crate::{
 
 pub const ACTIONS: [&str; 4] = ["path", "show", "init", "check"];
 
+/// The editor of the settings shortcut, as the starter and its drafts begin.
+const EDITOR: &str = r#"editor "vi"
+// To open an alias from your shell config instead, use:
+// editor "lazyvim" shell=#true
+"#;
+
 /// A valid, editable starting point; omitted settings inherit their defaults.
 fn template(global: bool) -> String {
     let mut text = if global {
-        "editor \"vi\"\n".to_owned()
+        EDITOR.to_owned()
     } else {
         String::new()
     };
@@ -308,7 +314,7 @@ impl File {
         let initial = if explicit_editor {
             text.to_owned()
         } else {
-            format!("editor \"vi\"\n{text}")
+            format!("{EDITOR}{text}")
         };
         let dir = self.base().join(".edits");
         mkdir(&dir)?;
@@ -584,11 +590,23 @@ mod tests {
 
     #[test]
     fn starter_configuration_is_valid_and_matches_defaults() {
-        let layer = Layer::decode(&template(true), Path::new(".")).unwrap();
+        let starter = template(true);
+        let layer = Layer::decode(&starter, Path::new(".")).unwrap();
         assert_eq!(layer.keys["panel"], ["ctrl-alt-super-space"]);
         assert_eq!(layer.keys["search"], ["/"]);
         assert_eq!(layer.gestures["double-escape-ms"], 300);
         assert_eq!(layer.gestures["hold-escape-ms"], 600);
+        let editor = layer.editor.unwrap();
+        assert!(!editor.shell && editor.program == "vi");
+        // The commented alternative is valid once it replaces the first line.
+        let (vi, rest) = starter.split_once('\n').unwrap();
+        assert_eq!(vi, r#"editor "vi""#);
+        let alias = rest.lines().nth(1).unwrap().strip_prefix("// ").unwrap();
+        let alias = Layer::decode(alias, Path::new("."))
+            .unwrap()
+            .editor
+            .unwrap();
+        assert!(alias.shell && alias.program == "lazyvim");
     }
 
     #[test]

@@ -152,7 +152,8 @@ nui-yalij skill                   # Print the bundled agent skill as Markdown
 
 Inside nui-yalij, **Control+Option+,** (Control+Alt+, on other keyboards) opens
 the global config in a private editor that fills the entire client. It works
-over panes, containers, and navigation. The starter begins with `editor "vi"`.
+over panes, containers, and navigation. The starter begins with `editor "vi"`,
+followed by a commented `editor "lazyvim" shell=#true` example.
 Use a different executable and optional arguments, for example
 `editor "nvim" "-f"`. This starts the editor directly.
 
@@ -207,7 +208,8 @@ starts a daemon or writes state.
   Those tabs use session-owned terminals but are not panes in the tree.
   Each row starts with a rule. Only the focused row has a heavy colored rule
   and a reversed choice. In insert mode, keys go into the terminal: its rule
-  ends with `INSERT`, and the frame and the rule take the `active` color.
+  ends with `INSERT`, and the container's line and the rule take the
+  `active` color.
 
 Default keys (overridable by decoration):
 
@@ -472,14 +474,15 @@ containers {
 - **Placement is separate from content.** Give each container a unique name
   and an edge. Set `height` for top/bottom or `width` for left/right, from
   1 to 100 percent. Show `navigation`, `visits`, or `empty` (the default
-  when `shows` is omitted). A container sits flush against its screen edge,
-  with a frame on the other three sides unless it sets `border=#false`.
-  The top container puts its title on the lower edge so the top has no gap.
-  Untouched 0.5.1/0.5.2 default blocks gain the two sides.
+  when `shows` is omitted). A container opens like a drawer, flush with
+  every screen edge it touches. It draws a single line on the side facing the
+  terminal, and the rules of its rows join that line. `border=#false` hides
+  the line. The title is the first row; on a bottom container it sits on the
+  line. Untouched 0.5.1/0.5.2 default blocks gain the two sides.
   Edited blocks keep the containers they define. Panels overlap without
   moving or shrinking the base terminal.
 - **Drag a container by its inner edge** to resize it: the row or column
-  facing the terminal, its border by default. The topmost container there
+  facing the terminal, its line by default. The topmost container there
   wins. The size is kept on release, in the attached session's file:
   `containers { container top height=70 }`. Every viewer of that session
   sees it; other sessions keep their own. The catalog's size stays the
@@ -487,7 +490,7 @@ containers {
   edge takes the catalog's size there. Percent steps are coarser than a cell
   on screens over 100 cells.
 - **Only the front container takes input.** Its title starts with `▸`; its
-  border, if enabled, is thick and uses the accent color. A shortcut opens a
+  line, if enabled, is thick and uses the accent color. A shortcut opens a
   closed container, raises an open one, or closes it if it is already in front.
   Closing reveals the previous one with its cursor or prompt intact.
   `panel` and `visits` target the open container for the surface, or the
@@ -586,6 +589,8 @@ layers use the same schema.
 
 ```kdl
 editor "vi"
+// To open an alias from your shell config instead, use:
+// editor "lazyvim" shell=#true
 keys {
     edit-config "ctrl-alt-,"
     global-search "ctrl-alt-/"

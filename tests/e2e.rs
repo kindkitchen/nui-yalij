@@ -2161,8 +2161,10 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     tui.send(&format!("{BOTTOM_KEY}{PANEL_KEY}"));
     tui.text_is("▸ top");
     tui.text_is("· bottom");
-    assert!(tui.rows()[0].contains(" Global "));
-    assert!(tui.rows()[ROWS as usize / 2 - 1].starts_with('┗'));
+    // A drawer: the title on top, one heavy line facing the terminal.
+    let line = |t: &Tui| t.rows()[ROWS as usize / 2 - 1].clone();
+    assert!(tui.rows()[0].starts_with(" ▸ top"));
+    assert!(line(&tui).starts_with('━'));
     for (start, end) in [
         ("\x01", "\x05"),
         ("\x1b[1;7D", "\x1b[1;7C"),
@@ -2179,7 +2181,7 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     tui.send(&format!("r{BOTTOM_KEY}"));
     tui.text_is("▸ bottom");
     tui.text_is("· top");
-    assert!(tui.rows()[ROWS as usize / 2 - 1].starts_with('└'));
+    assert!(line(&tui).starts_with('─') && !line(&tui).contains('━'));
     tui.send("\x1b[200~should-not-type\x1b[201~");
     tui.send(&format!("{PANEL_KEY}\x1b[200~-kept\x1b[201~\r"));
     home.wait("paste reached the restored rename", || {
@@ -2190,11 +2192,7 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     tui.send("\x1bOQ");
     tui.text_is("▸ extra");
     assert!(!tui.text().contains("· bottom"));
-    assert!(
-        tui.rows()
-            .iter()
-            .any(|r| r.starts_with('┏') && r.contains("extra"))
-    );
+    assert!(tui.rows().iter().any(|r| r.starts_with("━ ▸ extra")));
     tui.send("\x1bOQ");
     tui.text_is("▸ top");
     tui.text_is("· bottom");
@@ -2203,8 +2201,11 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     tui.text_is("▸ bottom");
     tui.view();
     tui.send(&format!("{PANEL_KEY}{BOTTOM_KEY}\r"));
-    tui.text_is("▸ top");
-    assert!(!tui.text().contains("▸ bottom") && !tui.text().contains("· bottom"));
+    // Frames in between can show navigation alone or both, so wait for the last.
+    tui.wait("visits closed in front of navigation", |t| {
+        let text = t.text();
+        text.contains("▸ top") && !text.contains("▸ bottom") && !text.contains("· bottom")
+    });
     tui.send("\x1b");
     tui.view();
 }
@@ -2338,13 +2339,15 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     let home = Home::new("container-drag");
     let mut tui = Tui::start(&home, &["attach", "main"]);
     tui.prompt();
-    // left: 35% of 110 columns, its grip the 38th; shell output starts at column one
+    // left: 35% of 110 columns, its line the 38th from top to bottom, with
+    // the rules of the rows joined; shell output starts at column one
     let column = |t: &Tui, x: usize| {
         t.rows()
             .iter()
             .map(|r| r.chars().nth(x).unwrap_or(' '))
             .collect::<String>()
     };
+    let line = |t: &Tui, x: usize| column(t, x).chars().filter(|c| "┃┨┫".contains(*c)).count();
     tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}i"));
     tui.text_is("▸ left · Esc: normal");
     tui.send("seq 1 100\r");
@@ -2364,29 +2367,27 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     });
     tui.send("\x15");
     // dragging the grip to the 55th column
-    tui.wait("the grip", |t| column(t, 37).matches('┃').count() == 28);
+    tui.wait("the grip", |t| line(t, 37) == ROWS as usize);
     tui.send("\x1b[<0;38;12M\x1b[<32;45;12M\x1b[<32;55;12M\x1b[<0;55;12m");
     home.wait("the session keeps the width", || {
         home.read(1).contains("container left width=50")
     });
     tui.wait("the container follows", |t| {
-        column(t, 54).matches('┃').count() == 28 && !column(t, 37).contains('┃')
+        line(t, 54) == ROWS as usize && line(t, 37) == 0
     });
     // another instance of the session opens it at that size
     let mut other = Tui::start(&home, &["attach", "main"]);
     other.prompt();
     other.send(LEFT_KEY);
-    other.wait("the size of the session", |t| {
-        column(t, 54).matches('┃').count() == 28
-    });
+    other.wait("the size of the session", |t| line(t, 54) == ROWS as usize);
     other.resize(18, COLS);
     other.wait("the shorter container has its own live crop", |t| {
         top(t) == Some(live + 8)
     });
     other.send("\x1b[5;7~");
     other.wait(
-        "Page Up uses the 13 visible rows instead of the taller shell",
-        |t| top(t) == Some(live + 8 - 12),
+        "Page Up uses the 14 visible rows instead of the taller shell",
+        |t| top(t) == Some(live + 8 - 13),
     );
     assert_eq!(top(&tui), Some(live));
     // a program asking for the mouse gets the wheel, where it is inside
@@ -2418,10 +2419,10 @@ fn visits_preview_the_selected_pane_as_navigation_does() {
     tui.text_is("second-marker");
     tui.send(BOTTOM_KEY);
     tui.text_is("▸ bottom");
-    // Thick on the inside, open along the bottom of the screen.
+    // One heavy line with the title faces the terminal; the rest is flush.
     let bottom = |t: &Tui| t.rows()[ROWS as usize - 10..].to_vec();
-    tui.wait("a thick inner frame on the focused bottom container", |t| {
-        bottom(t)[0].starts_with('┏') && bottom(t)[9].starts_with('┃')
+    tui.wait("the title on the line facing the terminal", |t| {
+        bottom(t)[0].starts_with("━ ▸ bottom")
     });
     let right = |t: &Tui| {
         bottom(t)

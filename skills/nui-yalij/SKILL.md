@@ -55,8 +55,11 @@ Missing files/settings use defaults. A session override wins over profiles.
 
 Control+Alt+, opens the global config in a private fullscreen editor. The
 first line of the starter is `editor "vi"`; use a program and optional
-arguments there. Save and exit to validate and apply. Invalid edits leave the
-live config intact. The failed editor draft remains under `DIR/.edits/`.
+arguments there. A commented example follows it: `editor "lazyvim" shell=#true`
+opens an alias through a new interactive `$SHELL`, only when settings open.
+`config check` does not run that shell. Save and exit to validate and apply.
+Invalid edits leave the live config intact. The failed editor draft remains
+under `DIR/.edits/`.
 
 For manual edits, use the draft paths above. Global/profile drafts are imported
 once, or applied with `nui-yalij reload`. Session drafts are checked live.
@@ -255,12 +258,13 @@ Use `[`/`]` to switch tabs and `a`/`r`/`x`/`s` to add, rename, delete, or stop.
 Use K/J to move a tab or d and p/P to cut and paste within its row. Press `i`
 to type; Esc returns to normal without hiding the tab. Only the focused row
 has a heavy colored rule and a reversed tab. In insert mode its rule ends
-with `INSERT`, and the frame takes the `active` color. The session saves the
-focused row, selected tabs, and their modes. Tabs keep running when hidden or
-when a client disconnects. The wheel and Ctrl+Alt+Page Up/Down scroll tab
-output for that viewer. Page keys use the height of the visible tab.
-Dragging the inner edge resizes the container in the session file; the catalog
-size stays the default.
+with `INSERT`, and the container's line takes the `active` color. The session
+saves the focused row, selected tabs, and their modes. Tabs keep running when
+hidden or when a client disconnects. The wheel and Ctrl+Alt+Page Up/Down scroll
+tab output for that viewer. Page keys use the height of the visible tab.
+A container is a drawer: flush with the screen edges, with one line facing
+the terminal. Dragging that line resizes the container in the session file;
+the catalog size stays the default.
 
 Ctrl+Alt+V enters Vimcp with no selection. Move with hjkl/arrows. Select
 linear text with `v` or Ctrl+Alt+D, or a rectangle with Shift+V or Ctrl+Alt+V.
