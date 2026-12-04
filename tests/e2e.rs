@@ -34,6 +34,7 @@ const HISTORY: usize = 1000;
 
 struct Home {
     dir: PathBuf,
+    shell: String,
 }
 impl Home {
     fn new(name: &str) -> Self {
@@ -42,6 +43,7 @@ impl Home {
         fs::create_dir_all(&dir).unwrap();
         Home {
             dir: dir.canonicalize().unwrap(),
+            shell: "/bin/sh".into(),
         }
     }
     fn global(&self) -> PathBuf {
@@ -65,7 +67,7 @@ impl Home {
     }
     fn env(&self) -> Vec<(&'static str, String)> {
         vec![
-            ("SHELL", "/bin/sh".into()),
+            ("SHELL", self.shell.clone()),
             // Never pick up commands belonging to the developer's parent session.
             ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
             ("HOME", self.dir.display().to_string()),
@@ -1988,6 +1990,91 @@ esac
     tui.text_is("Esc: normal");
 }
 
+fn shell_editor_alias(shell: &Path, startup_path: &str, startup: &str) {
+    // The path and arguments contain characters that must never be treated as code.
+    let mut home = Home::new(&format!(
+        "shell-editor-{} a'# b",
+        shell.file_name().unwrap().to_string_lossy()
+    ));
+    home.shell = shell.to_str().unwrap().into();
+    home.write(&home.dir.join(startup_path), startup);
+    home.write(
+        &home.global(),
+        r#"session main { terminal 1 command="/bin/sh"; workspace { window { pane terminal=1 } } }"#,
+    );
+    home.write(
+        &home.dir.join("test-editor"),
+        r#"test "$#" -eq 2 && test -f "$2" || exit 1
+printf 'ALIAS EDITOR: %s\n' "$1"
+IFS= read -r choice
+if [ "$choice" = save ]; then
+    printf '\nkeys { panel f1 }\n' >> "$2"
+fi
+"#,
+    );
+    let decoration = home.config().join("decoration.kdl");
+    home.write(
+        &decoration,
+        r#"editor "lazyvim" "two words ; $HOME '#" shell=#true"#,
+    );
+    let started = home.dir.join("editor-shell-started");
+    home.ok(&["config", "check"]);
+    assert!(!started.exists());
+
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    assert!(!started.exists());
+    tui.send(CONFIG_KEY);
+    tui.text_is("ALIAS EDITOR: two words ; $HOME '#");
+    assert!(started.exists());
+    tui.send("save\r");
+    tui.prompt();
+    let revision = home.config().join("decoration.kdl.history/00000002.kdl");
+    home.wait("settings from the alias are accepted", || {
+        fs::read_to_string(&revision).is_ok_and(|text| text.contains("panel f1"))
+    });
+
+    home.write(&decoration, r#"editor "missing-lvim" shell=#true"#);
+    home.ok(&["reload"]);
+    tui.send(CONFIG_KEY);
+    tui.text_is("check your shell config");
+    assert!(
+        fs::read_dir(home.config().join(".edits"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn settings_editor_can_use_a_bash_alias() {
+    shell_editor_alias(
+        Path::new("/bin/bash"),
+        ".bashrc",
+        r#"printf 'started\n' >> "$HOME/editor-shell-started"
+alias lazyvim='/bin/sh "$HOME/test-editor"'
+"#,
+    );
+}
+
+#[test]
+fn settings_editor_can_use_a_nushell_alias() {
+    // The release checks install Nushell. Cargo-only runs need not have it.
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(nu) = std::env::split_paths(&search)
+        .map(|dir| dir.join("nu"))
+        .find(|path| path.is_absolute() && path.is_file())
+    {
+        shell_editor_alias(
+            &nu,
+            "xdg-config/nushell/config.nu",
+            r#"'started' | save --append ($env.HOME | path join editor-shell-started)
+alias lazyvim = ^/bin/sh ($env.HOME | path join test-editor)
+"#,
+        );
+    }
+}
+
 #[test]
 fn direct_surfaces_work_without_any_navigation_containers() {
     let home = Home::new("direct-surfaces");
@@ -2074,7 +2161,8 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     tui.send(&format!("{BOTTOM_KEY}{PANEL_KEY}"));
     tui.text_is("▸ top");
     tui.text_is("· bottom");
-    assert!(tui.rows()[0].starts_with('┏'));
+    assert!(tui.rows()[0].contains(" Global "));
+    assert!(tui.rows()[ROWS as usize / 2 - 1].starts_with('┗'));
     for (start, end) in [
         ("\x01", "\x05"),
         ("\x1b[1;7D", "\x1b[1;7C"),
@@ -2091,7 +2179,7 @@ fn containers_route_to_the_last_focused_one_without_closing_the_others() {
     tui.send(&format!("r{BOTTOM_KEY}"));
     tui.text_is("▸ bottom");
     tui.text_is("· top");
-    assert!(tui.rows()[0].starts_with('┌'));
+    assert!(tui.rows()[ROWS as usize / 2 - 1].starts_with('└'));
     tui.send("\x1b[200~should-not-type\x1b[201~");
     tui.send(&format!("{PANEL_KEY}\x1b[200~-kept\x1b[201~\r"));
     home.wait("paste reached the restored rename", || {
@@ -2250,7 +2338,7 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     let home = Home::new("container-drag");
     let mut tui = Tui::start(&home, &["attach", "main"]);
     tui.prompt();
-    // left: 35% of 110 columns, its grip the 38th; a shell inside the border
+    // left: 35% of 110 columns, its grip the 38th; shell output starts at column one
     let column = |t: &Tui, x: usize| {
         t.rows()
             .iter()
@@ -2260,16 +2348,9 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}i"));
     tui.text_is("▸ left · Esc: normal");
     tui.send("seq 1 100\r");
-    let last = |t: &Tui| t.rows().iter().any(|r| r.starts_with("┃100"));
+    let last = |t: &Tui| t.rows().iter().any(|r| r.starts_with("100 "));
     tui.wait("the shell's output", last);
-    let top = |t: &Tui| {
-        t.rows()[2]
-            .strip_prefix('┃')?
-            .split_whitespace()
-            .next()?
-            .parse::<u32>()
-            .ok()
-    };
+    let top = |t: &Tui| t.rows()[2].split_whitespace().next()?.parse::<u32>().ok();
     let live = top(&tui).unwrap();
     tui.send(&"\x1b[<64;5;10M".repeat(4));
     tui.wait("the wheel looks back", |t| {
@@ -2279,7 +2360,7 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     tui.wait("three rows forward", |t| top(t) == Some(live - 9));
     tui.send("x");
     tui.wait("typing shows the screen again", |t| {
-        top(t) == Some(live) && t.rows().iter().any(|r| r.starts_with("┃$ x"))
+        top(t) == Some(live) && t.rows().iter().any(|r| r.starts_with("$ x"))
     });
     tui.send("\x15");
     // dragging the grip to the 55th column
@@ -2312,7 +2393,7 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     tui.send("printf '\\033[?1000h\\033[?1006h'; cat\r");
     thread::sleep(Duration::from_millis(300));
     tui.send("\x1b[<64;5;10M");
-    tui.text_is("^[[<64;4;8M");
+    tui.text_is("^[[<64;5;8M");
 }
 
 #[test]
@@ -2337,10 +2418,10 @@ fn visits_preview_the_selected_pane_as_navigation_does() {
     tui.text_is("second-marker");
     tui.send(BOTTOM_KEY);
     tui.text_is("▸ bottom");
-    // Framed as the top container is; the visits left, the selected one previewed right.
+    // Thick on the inside, open along the bottom of the screen.
     let bottom = |t: &Tui| t.rows()[ROWS as usize - 10..].to_vec();
-    tui.wait("a thick frame around the focused bottom container", |t| {
-        bottom(t)[0].starts_with('┏') && bottom(t)[9].starts_with('┗')
+    tui.wait("a thick inner frame on the focused bottom container", |t| {
+        bottom(t)[0].starts_with('┏') && bottom(t)[9].starts_with('┃')
     });
     let right = |t: &Tui| {
         bottom(t)

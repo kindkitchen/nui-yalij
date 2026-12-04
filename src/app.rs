@@ -110,6 +110,7 @@ struct Outer {
 struct Editor {
     id: u64,
     draft: Edit,
+    shell_command: Option<String>,
     suspended: bool,
     scroll: Option<Mark>,
 }
@@ -930,11 +931,11 @@ impl App {
                     let mut finished = None;
                     for (client, outer) in &mut self.outer {
                         if outer.editor.as_ref().is_some_and(|editor| editor.id == id) {
-                            finished = outer.editor.take().map(|editor| (*client, editor.draft));
+                            finished = outer.editor.take().map(|editor| (*client, editor));
                         }
                     }
-                    if let Some((client, draft)) = finished {
-                        self.finish_editor(client, draft, code);
+                    if let Some((client, editor)) = finished {
+                        self.finish_editor(client, editor, code);
                     }
                     self.dirty = true;
                 }
@@ -1679,10 +1680,9 @@ impl App {
             return Ok(());
         }
         let draft = self.library.edit()?;
-        let (program, args) = self.library.editor();
-        let executable = config::editor_path(program, &self.library.root)?;
-        let mut args = args.to_vec();
-        args.push(draft.path.to_string_lossy().into());
+        let editor = self.library.editor();
+        let (command, args) = config::editor_command(editor, &self.library.root, &draft.path)?;
+        let shell_command = editor.filter(|e| e.shell).map(|e| e.program.clone());
         let id = self.next_shell;
         self.next_shell += 1;
         let area = self.peers[&client]
@@ -1694,7 +1694,7 @@ impl App {
         self.shells.size = (area.height, area.width);
         self.shells.spawn(&crate::state::Terminal {
             id,
-            command: executable.to_string_lossy().into(),
+            command,
             args,
             cwd: Some(self.library.root.to_string_lossy().into()),
             ..Default::default()
@@ -1703,6 +1703,7 @@ impl App {
         outer.editor = Some(Editor {
             id,
             draft,
+            shell_command,
             suspended: false,
             scroll: None,
         });
@@ -1712,17 +1713,31 @@ impl App {
         Ok(())
     }
 
-    fn finish_editor(&mut self, client: u64, mut draft: Edit, code: i32) {
-        let result = (|| {
-            if let Some(text) = draft.text()? {
-                if code != 0 {
-                    return Err(format!("editor exited with status {code}"));
+    fn finish_editor(&mut self, client: u64, editor: Editor, code: i32) {
+        let Editor {
+            mut draft,
+            shell_command,
+            ..
+        } = editor;
+        let result = match draft.text() {
+            Ok(text) if code != 0 => {
+                let error = match shell_command {
+                    Some(name) => format!("{name} exited ({code}); check your shell config"),
+                    None => format!("editor exited with status {code}"),
+                };
+                if text.is_none() {
+                    self.notice(client, format!("Config unchanged: {error}"));
+                    return;
                 }
-                let pending = self.library.edited(&draft, text)?;
-                self.apply_configuration(pending, false)?;
+                Err(error)
             }
-            Ok(())
-        })();
+            Ok(Some(text)) => self
+                .library
+                .edited(&draft, text)
+                .and_then(|pending| self.apply_configuration(pending, false)),
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
         if let Err(error) = result {
             draft.keep();
             self.notice(

@@ -154,8 +154,18 @@ Inside nui-yalij, **Control+Option+,** (Control+Alt+, on other keyboards) opens
 the global config in a private editor that fills the entire client. It works
 over panes, containers, and navigation. The starter begins with `editor "vi"`.
 Use a different executable and optional arguments, for example
-`editor "nvim" "-f"`. Save and exit to validate and apply. A rejected edit leaves
-the live config alone and keeps the draft in `<config>/.edits/`.
+`editor "nvim" "-f"`. This starts the editor directly.
+
+For an alias such as LazyVim, use `editor "lazyvim" shell=#true`. Define the alias
+in your shell's interactive startup file. The server starts a new interactive
+`$SHELL` only when you open settings. For Nushell it uses login mode to load the
+config. Aliases defined only in an open pane are not visible there.
+`config check` does not start the shell or check the alias.
+If your alias only sets the Neovim config name, you can also use
+`editor "env" "NVIM_APPNAME=lazyvim" "nvim"` to skip shell startup.
+
+Save and exit to validate and apply. A rejected edit leaves the live config
+alone and keeps the draft in `<config>/.edits/`.
 
 For manual edits, start with the text from `config show` and edit the file
 from `config path`. Run `nui-yalij reload` to apply a global or profile draft.
@@ -462,8 +472,10 @@ containers {
 - **Placement is separate from content.** Give each container a unique name
   and an edge. Set `height` for top/bottom or `width` for left/right, from
   1 to 100 percent. Show `navigation`, `visits`, or `empty` (the default
-  when `shows` is omitted). A container has a border unless it sets
-  `border=#false`. Untouched 0.5.1/0.5.2 default blocks gain the two sides.
+  when `shows` is omitted). A container sits flush against its screen edge,
+  with a frame on the other three sides unless it sets `border=#false`.
+  The top container puts its title on the lower edge so the top has no gap.
+  Untouched 0.5.1/0.5.2 default blocks gain the two sides.
   Edited blocks keep the containers they define. Panels overlap without
   moving or shrinking the base terminal.
 - **Drag a container by its inner edge** to resize it: the row or column

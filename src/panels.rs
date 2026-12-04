@@ -7,7 +7,10 @@ use crate::{
     state::{Level, Nui, Place},
 };
 use ::kdl::KdlNode;
-use ratatui::layout::{Position, Rect};
+use ratatui::{
+    layout::{Position, Rect},
+    widgets::Borders,
+};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +66,22 @@ pub struct Panels(pub Vec<Panel>);
 impl Panel {
     pub fn border(&self) -> bool {
         self.border.unwrap_or(true)
+    }
+
+    pub fn borders(&self) -> Borders {
+        if !self.border() {
+            return Borders::NONE;
+        }
+        Borders::ALL.difference(match self.edge {
+            Edge::Top => Borders::TOP,
+            Edge::Bottom => Borders::BOTTOM,
+            Edge::Left => Borders::LEFT,
+            Edge::Right => Borders::RIGHT,
+        })
+    }
+
+    pub fn title_at_bottom(&self) -> bool {
+        self.edge == Edge::Top
     }
 
     /// The row or column facing the terminal, where it is dragged by.

@@ -114,7 +114,7 @@ pub struct Layer {
     pub gestures: BTreeMap<String, u64>,
     pub icons: Option<Icons>,
     pub plugins: Vec<Source>,
-    pub editor: Option<Vec<String>>,
+    pub editor: Option<config::Editor>,
     pub columns: Option<[u16; 5]>,
     pub mouse: Option<bool>,
 }
@@ -584,22 +584,36 @@ impl Layer {
                     layer.icons = Some(icons);
                 }
                 "editor" => {
-                    check(node, "editor", &[], &[], node.entries().len())?;
-                    let mut args = Vec::new();
-                    for entry in node.entries() {
-                        args.push(
-                            entry
-                                .value()
-                                .as_string()
-                                .filter(|s| !s.contains('\0'))
-                                .ok_or("editor needs a command and optional string arguments")?
-                                .to_owned(),
+                    let entries = node.entries().iter().filter(|entry| entry.name().is_none());
+                    check(node, "editor", &["shell"], &[], entries.clone().count())?;
+                    let shell = node
+                        .get("shell")
+                        .map(|value| value.as_bool().ok_or("editor shell must be boolean"))
+                        .transpose()?
+                        .unwrap_or(false);
+                    let mut words = entries.map(|entry| {
+                        entry
+                            .value()
+                            .as_string()
+                            .filter(|s| !s.contains('\0'))
+                            .map(str::to_owned)
+                            .ok_or("editor needs a command and optional string arguments")
+                    });
+                    let program = words
+                        .next()
+                        .transpose()?
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("editor needs a command")?;
+                    if shell && !valid_command(&program) {
+                        return Err(
+                            "editor with shell=#true needs a simple name, like lazyvim".into()
                         );
                     }
-                    if args.first().is_none_or(|s| s.trim().is_empty()) {
-                        return Err("editor needs a command".into());
-                    }
-                    layer.editor = Some(args);
+                    layer.editor = Some(config::Editor {
+                        program,
+                        args: words.collect::<Result<_, _>>()?,
+                        shell,
+                    });
                 }
                 "plugin" => {
                     check(node, "plugin", &[], &[], 1)?;
@@ -625,13 +639,11 @@ impl Layer {
         if !global && layer.keys.contains_key("edit-config") {
             return Err("edit-config belongs in the global config".into());
         }
-        if let Some(args) = &layer.editor {
+        if let Some(editor) = &layer.editor {
             if !global {
                 return Err("editor belongs in the global config".into());
             }
-            if args != &["vi"] {
-                config::editor_path(&args[0], base)?;
-            }
+            editor.check(base)?;
         }
         for source in &mut layer.plugins {
             source.capture()?;
@@ -777,12 +789,8 @@ impl Library {
             .collect()
     }
 
-    pub fn editor(&self) -> (&str, &[String]) {
-        self.global
-            .editor
-            .as_deref()
-            .and_then(|words| words.split_first())
-            .map_or(("vi", &[]), |(program, args)| (program.as_str(), args))
+    pub fn editor(&self) -> Option<&config::Editor> {
+        self.global.editor.as_ref()
     }
 
     pub fn is_config_key(&self, key: &str) -> bool {

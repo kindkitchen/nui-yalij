@@ -414,7 +414,92 @@ pub fn profiles(root: &Path) -> Result<BTreeMap<String, File>, String> {
     Ok(profiles)
 }
 
-pub fn editor_path(command: &str, base: &Path) -> Result<PathBuf, String> {
+#[derive(Clone, Debug, PartialEq)]
+pub struct Editor {
+    pub program: String,
+    pub args: Vec<String>,
+    pub shell: bool,
+}
+
+impl Editor {
+    pub fn check(&self, base: &Path) -> Result<(), String> {
+        // Shell aliases are loaded on demand, not during startup or reload.
+        if !self.shell && !(self.program == "vi" && self.args.is_empty()) {
+            editor_path(&self.program, base)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn editor_command(
+    editor: Option<&Editor>,
+    base: &Path,
+    draft: &Path,
+) -> Result<(String, Vec<String>), String> {
+    let (program, flags, shell) = match editor {
+        Some(editor) => (
+            editor.program.as_str(),
+            editor.args.as_slice(),
+            editor.shell,
+        ),
+        None => ("vi", &[][..], false),
+    };
+    let mut args = flags.to_vec();
+    args.push(draft.to_string_lossy().into_owned());
+    let executable = if shell {
+        let shell = crate::shell();
+        let executable = executable_path(&shell, base)
+            .ok_or_else(|| format!("editor shell {shell} is not executable or not on PATH"))?;
+        args = shell_editor_args(&executable, program, args);
+        executable
+    } else {
+        editor_path(program, base)?
+    };
+    Ok((executable.to_string_lossy().into_owned(), args))
+}
+
+fn shell_editor_args(shell: &Path, program: &str, args: Vec<String>) -> Vec<String> {
+    // The simple command name is literal so the shell can expand its alias.
+    // The arguments and draft path are data, never shell code.
+    let mut command = vec!["-i".into(), "-c".into()];
+    match shell.file_name().and_then(|name| name.to_str()) {
+        Some("nu") => {
+            // Nushell needs login mode to load its config with -c.
+            command.insert(0, "-l".into());
+            let mut line = program.to_owned();
+            for arg in args {
+                let mut fence = "#".to_owned();
+                while arg.contains(&format!("'{fence}")) {
+                    fence.push('#');
+                }
+                line.push_str(&format!(" r{fence}'{arg}'{fence}"));
+            }
+            command.push(line);
+        }
+        Some("fish") => {
+            command.extend([format!("{program} $argv"), "--".into()]);
+            command.extend(args);
+        }
+        _ => {
+            command.extend([format!("{program} \"$@\""), "nui-yalij-editor".into()]);
+            command.extend(args);
+        }
+    }
+    command
+}
+
+fn editor_path(command: &str, base: &Path) -> Result<PathBuf, String> {
+    executable_path(command, base).ok_or_else(|| {
+        let hint = if command.contains('/') {
+            ""
+        } else {
+            "; for a shell alias, add shell=#true"
+        };
+        format!("editor {command} is not executable or not on PATH{hint}")
+    })
+}
+
+fn executable_path(command: &str, base: &Path) -> Option<PathBuf> {
     let executable = |path: &Path| {
         fs::metadata(path)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -424,18 +509,14 @@ pub fn editor_path(command: &str, base: &Path) -> Result<PathBuf, String> {
             Some(path) => PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(path),
             None => base.join(command),
         };
-        if executable(&path) {
-            return Ok(path);
-        }
-    } else if let Some(path) = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .map(|path| path.join(command))
-        .find(|path| executable(path))
-    {
-        return Ok(path);
+        executable(&path).then_some(path)
+    } else {
+        std::env::var_os("PATH")
+            .into_iter()
+            .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+            .map(|path| path.join(command))
+            .find(|path| executable(path))
     }
-    Err(format!("editor {command} is not executable or not on PATH"))
 }
 
 pub fn path(options: &Options) -> PathBuf {
@@ -508,5 +589,32 @@ mod tests {
         assert_eq!(layer.keys["search"], ["/"]);
         assert_eq!(layer.gestures["double-escape-ms"], 300);
         assert_eq!(layer.gestures["hold-escape-ms"], 600);
+    }
+
+    #[test]
+    fn shell_editor_is_opt_in_and_global_only() {
+        let base = Path::new(".");
+        let direct = r#"editor "nui-yalij-test-missing-editor""#;
+        let error = Layer::checked(direct, base, true).unwrap_err();
+        assert!(error.contains("add shell=#true"), "{error}");
+
+        let shell = format!(r#"{direct} shell=#true "-f""#);
+        let editor = Layer::checked(&shell, base, true).unwrap().editor.unwrap();
+        assert!(editor.shell);
+        assert_eq!(editor.args, ["-f"]);
+        assert!(
+            Layer::checked(&shell, base, false)
+                .unwrap_err()
+                .contains("global config")
+        );
+
+        for invalid in [
+            r#"editor "lazyvim" shell="yes""#,
+            r#"editor "lazyvim" shell=#true shell=#false"#,
+            r#"editor "lazyvim | cat" shell=#true"#,
+            r#"editor shell=#true"#,
+        ] {
+            assert!(Layer::checked(invalid, base, true).is_err(), "{invalid}");
+        }
     }
 }

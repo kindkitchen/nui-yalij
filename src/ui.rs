@@ -13,7 +13,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -129,30 +129,38 @@ pub fn container(
     } else {
         Style::new().fg(d.theme.muted)
     };
-    let block = if panel.border() {
-        Block::bordered()
-            .border_type(if active {
-                BorderType::Thick
-            } else {
-                BorderType::Plain
-            })
-            .border_style(style)
+    let block = Block::new()
+        .borders(panel.borders())
+        .border_type(if active {
+            BorderType::Thick
+        } else {
+            BorderType::Plain
+        })
+        .border_style(style);
+    let title = Span::styled(title, style);
+    let block = if panel.title_at_bottom() {
+        block.title_bottom(title)
     } else {
-        Block::default()
+        block.title_top(title)
     };
-    frame.render_widget(block.title(Span::styled(title, style)), area);
+    frame.render_widget(block, area);
     container_rows(area, panel, row)
 }
 
 /// Reserve a line for each row, then give most of the space to the focused
 /// one. In taller containers the other rows can show some content too.
 pub fn container_rows(area: Rect, panel: &crate::panels::Panel, row: Row) -> [Rect; 3] {
-    let edge = u16::from(panel.border());
+    let borders = panel.borders();
+    let left = u16::from(borders.contains(Borders::LEFT));
+    let right = u16::from(borders.contains(Borders::RIGHT));
+    // The title shares the inner horizontal border, or takes a line on its own.
+    let top = u16::from(borders.contains(Borders::TOP) || !panel.title_at_bottom());
+    let bottom = u16::from(borders.contains(Borders::BOTTOM) || panel.title_at_bottom());
     let inner = Rect::new(
-        area.x + edge.min(area.width),
-        area.y + 1.min(area.height),
-        area.width.saturating_sub(2 * edge),
-        area.height.saturating_sub(1 + edge),
+        area.x + left.min(area.width),
+        area.y + top.min(area.height),
+        area.width.saturating_sub(left + right),
+        area.height.saturating_sub(top + bottom),
     );
     let mut heights = [0; 3];
     if inner.height < 3 {
@@ -1990,27 +1998,58 @@ mod tests {
         let (events, _) = std::sync::mpsc::channel();
         let runtime = Runtime::new(events, (24, 80));
         let panels = crate::panels::Panels::default();
-        let panel = panels.named("top").unwrap();
         let popup = Popup::new(origin);
         let results = crate::global_search::matches(&nui, &panels, &runtime, "");
         for (w, h) in [(1, 1), (10, 2), (20, 3), (30, 8), (110, 30)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             terminal
                 .draw(|frame| {
-                    let area = panel.area(frame.area());
-                    for row in Row::ALL {
-                        let rows = container(frame, area, panel, true, row, false, &d);
-                        assert!(
-                            rows.windows(2)
-                                .all(|pair| pair[0].bottom() == pair[1].top())
-                        );
-                        for at in rows {
-                            assert!(at.right() <= area.right() && at.bottom() <= area.bottom());
+                    for panel in &panels.0 {
+                        let area = panel.area(frame.area());
+                        for row in Row::ALL {
+                            let rows = container(frame, area, panel, true, row, false, &d);
+                            assert!(
+                                rows.windows(2)
+                                    .all(|pair| pair[0].bottom() == pair[1].top())
+                            );
+                            for at in rows {
+                                assert!(at.right() <= area.right() && at.bottom() <= area.bottom());
+                            }
                         }
                     }
                     pane_search(frame, &nui, &runtime, &popup, &results, &d);
                 })
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn containers_are_flush_with_their_screen_edge_and_keep_the_resize_border() {
+        let d = Decoration::default();
+        let panels = crate::panels::Panels::default();
+        for (name, inner, dock, grip, symbol) in [
+            ("top", Rect::new(1, 0, 78, 14), (40, 0), (60, 14), "━"),
+            ("bottom", Rect::new(1, 21, 78, 9), (40, 29), (60, 20), "━"),
+            ("left", Rect::new(0, 1, 27, 28), (0, 15), (27, 15), "┃"),
+            ("right", Rect::new(53, 1, 27, 28), (79, 15), (52, 15), "┃"),
+        ] {
+            let panel = panels.named(name).unwrap();
+            let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = panel.area(frame.area());
+                    let [first, _, last] =
+                        container(frame, area, panel, true, Row::Content, false, &d);
+                    let rows = Rect {
+                        height: last.bottom() - first.y,
+                        ..first
+                    };
+                    assert_eq!(rows, inner, "{name}");
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer[dock].symbol(), " ", "{name}");
+            assert_eq!(buffer[grip].symbol(), symbol, "{name}");
         }
     }
 
