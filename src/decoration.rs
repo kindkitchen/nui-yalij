@@ -41,6 +41,10 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("previous", &["k", "up"]),
     ("previous-tab", &["["]),
     ("next-tab", &["]"]),
+    ("nav-new-tab", &["t"]),
+    ("nav-close-tab", &["T"]),
+    ("nav-previous-tab", &["{", "alt-left"]),
+    ("nav-next-tab", &["}", "alt-right"]),
     ("next-row", &["tab"]),
     ("previous-row", &["backtab"]),
     ("insert", &["i"]),
@@ -68,8 +72,9 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("paste-before", &["P"]),
     ("vimcp", &["ctrl-alt-v"]),
     ("vimcp-block", &["ctrl-alt-shift-v"]),
+    ("vimcp-terminal", &["ctrl-alt-super-v"]),
     ("select-text", &["v", "ctrl-alt-d"]),
-    ("select-block", &["V", "ctrl-alt-v"]),
+    ("select-block", &["V", "ctrl-alt-v", "ctrl-alt-shift-v"]),
     ("copy-text", &["y"]),
 ];
 
@@ -94,6 +99,7 @@ fn global_action(action: &str) -> bool {
             | "visits"
             | "vimcp"
             | "vimcp-block"
+            | "vimcp-terminal"
             | "edit-config"
             | "global-search"
             | "direct-nav"
@@ -385,6 +391,10 @@ impl Decoration {
                 "previous",
                 "previous-tab",
                 "next-tab",
+                "nav-new-tab",
+                "nav-close-tab",
+                "nav-previous-tab",
+                "nav-next-tab",
                 "previous-row",
                 "next-row",
                 "add",
@@ -411,6 +421,8 @@ impl Decoration {
             &[
                 "next",
                 "previous",
+                "previous-tab",
+                "next-tab",
                 "raise",
                 "lower",
                 "enter",

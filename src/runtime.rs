@@ -738,7 +738,7 @@ fn process(parser: &mut vt100::Parser<Replies>, bytes: &[u8]) {
 #[derive(Default)]
 pub struct History {
     run: u64,
-    rows: VecDeque<Box<str>>,
+    rows: VecDeque<Arc<str>>,
     count: u64,
     /// The times the program cleared it, `CSI 3 J`.
     clears: u64,
@@ -753,6 +753,15 @@ pub struct Mark {
     run: u64,
     count: u64,
     clears: u64,
+}
+
+impl Mark {
+    pub fn advance(self, rows: u16) -> Self {
+        Self {
+            count: self.count + u64::from(rows),
+            ..self
+        }
+    }
 }
 
 /// The history and live screen are one continuous range of numbered rows.
@@ -853,7 +862,15 @@ impl History {
     }
 
     pub fn recent_rows(&self) -> impl Iterator<Item = &str> {
-        self.rows.iter().rev().map(Box::as_ref)
+        self.rows.iter().rev().map(Arc::as_ref)
+    }
+
+    pub fn freeze_rows(&self, limit: usize) -> Vec<Arc<str>> {
+        self.rows
+            .iter()
+            .skip(self.rows.len().saturating_sub(limit))
+            .cloned()
+            .collect()
     }
 
     pub fn rows_from(&self, offset: usize) -> impl Iterator<Item = &str> {

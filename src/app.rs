@@ -3,7 +3,10 @@
 //! edits made while another session is merely being previewed in navigation.
 
 mod container_input;
+mod copy_mode;
 mod search_popup;
+
+use copy_mode::{Drag, Entry as CopyEntry, TerminalCopy};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -33,7 +36,7 @@ use crate::{
     plugin::{ClientContext, Plugins},
     runtime::{Effect, Mark, Palette, Runtime, Screen, Screens, Scroll, lock},
     session::SessionServer,
-    state::{Fact, Level, Location, Nui, Place, Session, StateRepresentation, Status},
+    state::{Fact, Level, Location, Nui, Operation, Place, Session, StateRepresentation, Status},
     store::{Store, suffixed},
     ui,
 };
@@ -86,7 +89,8 @@ struct Outer {
     editor: Option<Editor>,
     welcome: HashMap<Place, (String, String)>,
     glass: Option<ratatui::buffer::Buffer>,
-    drag: Option<(Position, bool)>,
+    terminal_copy: Option<TerminalCopy>,
+    drag: Option<Drag>,
     resize: Option<Resize>,
     mouse: Option<MouseReports>,
     panes: Vec<(Rect, Place)>,
@@ -644,8 +648,20 @@ impl App {
 
     /// Route changed sessions by stable identity, not by the client's current
     /// attachment. Looking elsewhere and coming back cannot undo those edits.
-    fn commit(&mut self, client: u64, mut next: Nui) -> Result<(), String> {
+    fn commit(&mut self, client: u64, next: Nui) -> Result<(), String> {
+        self.commit_view(client, next, false)
+    }
+
+    fn commit_view(&mut self, client: u64, mut next: Nui, entered: bool) -> Result<(), String> {
         next.normalize()?;
+        let closing = next.navigation.is_none()
+            && self
+                .catalog
+                .client(client)
+                .is_some_and(|c| c.navigation.is_some() && c.nav_tabs.summary().1 > 1);
+        let saved = (closing && !entered)
+            .then(|| nav::tabs::Tab::capture(&self.projection(Some(client))))
+            .flatten();
         let before = self.catalog.sessions.clone();
         for session in &mut next.sessions {
             if !self.owners.contains_key(&session.id) {
@@ -679,6 +695,14 @@ impl App {
         if let Some(presence) = self.catalog.client_mut(client) {
             if let Some(session) = next.sessions.get(next.attached) {
                 presence.session = session.id;
+            }
+            let saved = if closing && entered {
+                nav::tabs::Tab::arrival(&next)
+            } else {
+                saved
+            };
+            if let Some(tab) = saved {
+                presence.nav_tabs.hide(tab);
             }
             presence.navigation = next.navigation;
             presence.representation = next.representation;
@@ -779,8 +803,12 @@ impl App {
                     }
                     "vimcp" => {
                         for client in clients {
-                            let p = ratatui::layout::Position::new(0, 0);
-                            self.begin_visual(*client, p);
+                            let entry = match event {
+                                "vimcp-terminal" => CopyEntry::Terminal,
+                                "vimcp-block" => CopyEntry::Block,
+                                _ => CopyEntry::Screen,
+                            };
+                            self.begin_visual(*client, entry);
                         }
                     }
                     "welcome" => {
@@ -809,8 +837,7 @@ impl App {
         self.dirty = true;
     }
 
-    fn created(&mut self) {
-        let current = self.pane_set();
+    fn created(&mut self, current: HashSet<Place>) {
         if self.known_panes == current {
             return;
         }
@@ -835,6 +862,8 @@ impl App {
         self.owners
             .retain(|id, _| self.catalog.sessions.contains(id));
         self.remap_presence(&before);
+        let places = self.pane_set();
+        let now = Instant::now();
         let ids: Vec<u64> = self
             .catalog
             .clients
@@ -858,8 +887,12 @@ impl App {
             }
             let mut nui = self.projection(Some(id));
             if nui.normalize().is_ok() {
+                let place = nui
+                    .location()
+                    .and_then(|at| Place::at(&nui, Level::Pane, at));
                 let c = self.catalog.client_mut(id).unwrap();
-                c.visits.settle(&nui);
+                self.dirty |= c.visits.observe(place, now);
+                self.dirty |= c.visits.settle(&places);
                 c.shelf.settle(&nui);
                 if c.tab_prompt
                     .as_ref()
@@ -890,7 +923,7 @@ impl App {
         self.views.retain(|(client, session), _| {
             self.catalog.client(*client).is_some() && self.owners.contains_key(session)
         });
-        self.created();
+        self.created(places);
         let notices: Vec<String> = self
             .owners
             .values_mut()
@@ -965,10 +998,14 @@ impl App {
                         {
                             let mut nui = self.projection(None);
                             nui.attached = attached;
-                            nav::open(&mut nui);
                             for client in &mut self.catalog.clients {
                                 if client.session == session && client.navigation.is_none() {
-                                    client.navigation = nui.navigation.clone();
+                                    nui.representation = client.representation;
+                                    nui.message = client.message.take();
+                                    client.nav_tabs.open(&mut nui);
+                                    client.navigation = nui.navigation.take();
+                                    client.representation = nui.representation;
+                                    client.message = nui.message.take();
                                 }
                             }
                         }
@@ -1031,6 +1068,7 @@ impl App {
                     session,
                     profile,
                     navigation: None,
+                    nav_tabs: Default::default(),
                     representation: StateRepresentation::Native,
                     visual: None,
                     shelf: Default::default(),
@@ -1112,13 +1150,14 @@ impl App {
                     Some(name) => self.ensure_session(Some(&name), cwd)?,
                     None => from_session,
                 };
-                let presence = self
-                    .catalog
-                    .client_mut(client)
-                    .ok_or("instance disconnected")?;
-                presence.session = target;
-                presence.navigation = None;
-                self.visit_active(client);
+                let mut next = self.projection(Some(client));
+                next.attached = next
+                    .sessions
+                    .iter()
+                    .position(|s| s.id == target)
+                    .ok_or("session is gone")?;
+                next.navigation = None;
+                self.commit(client, next)?;
                 self.reveal_unavailable_pane(client, target);
                 self.reply(id, Response::Result(Ok("instance switched".into())));
                 self.dirty = true;
@@ -1256,32 +1295,30 @@ impl App {
             .is_some_and(|t| t.status != Status::Running)
         {
             let mut nui = self.projection(Some(client));
-            nav::open(&mut nui);
-            self.catalog.client_mut(client).unwrap().navigation = nui.navigation;
+            let c = self.catalog.client_mut(client).unwrap();
+            if nui.navigation.is_none() {
+                c.nav_tabs.open(&mut nui);
+                c.navigation = nui.navigation;
+                c.representation = nui.representation;
+                c.message = nui.message;
+            }
         }
     }
 
     fn visit_active(&mut self, client: u64) {
-        let session = self
-            .catalog
-            .client(client)
-            .and_then(|c| self.owners.get(&c.session))
-            .map(|o| &o.state);
-        if let Some(s) = session
-            && let Some(ws) = s.workspaces.get(s.active)
-            && let Some(w) = ws.windows.get(ws.active)
-            && let Some(p) = w.panes.get(w.active)
-        {
-            let place = Place {
-                session: s.id,
-                uid: p.uid,
-            };
-            self.catalog.client_mut(client).unwrap().visits.touch(place);
-        }
+        let Some(c) = self.catalog.client_mut(client) else {
+            return;
+        };
+        let place = self.owners.get(&c.session).and_then(|o| {
+            Some(Place {
+                session: c.session,
+                uid: o.state.active_pane()?.uid,
+            })
+        });
+        self.dirty |= c.visits.observe(place, Instant::now());
     }
 
     fn input_owner(&mut self, session: u64, terminal: u64, client: u64) {
-        self.visit_active(client);
         if self.last_input.insert((session, terminal), client) != Some(client) {
             // The colors and size of the instance typing are the ones of the
             // session. Fit the PTY BEFORE forwarding this client's first bytes:
@@ -1289,51 +1326,6 @@ impl App {
             self.paint(client);
             self.dirty = true;
             self.draw();
-        }
-    }
-
-    fn begin_visual(&mut self, id: u64, point: Position) {
-        let Some(render) = self.peers.get(&id).and_then(|p| p.render.as_ref()) else {
-            return;
-        };
-        let outer = self.outer.entry(id).or_default();
-        outer.escapes.reset();
-        outer.pending_back = None;
-        outer.glass = Some(render.cells().clone());
-        if let Some(c) = self.catalog.client_mut(id) {
-            c.visual = Some(crate::visual::Visual::new(point));
-        }
-        self.dirty = true;
-    }
-
-    fn end_visual(&mut self, id: u64) {
-        if let Some(c) = self.catalog.client_mut(id) {
-            c.visual = None;
-        }
-        if let Some(o) = self.outer.get_mut(&id) {
-            o.glass = None;
-            o.drag = None;
-            o.escapes.reset();
-        }
-        self.dirty = true;
-    }
-
-    /// Drop a missed release without leaving a temporary selection or resize active.
-    fn cancel_pointer(&mut self, client: u64) {
-        let outer = self.outer.entry(client).or_default();
-        self.dirty |= outer.resize.take().is_some();
-        if let Some((_, false)) = outer.drag.take() {
-            self.end_visual(client);
-        }
-    }
-
-    fn copy_visual(&mut self, id: u64) {
-        if let Some(v) = self.catalog.client(id).and_then(|c| c.visual.as_ref())
-            && let Some(o) = self.outer.get_mut(&id)
-            && let Some(text) = o.glass.as_ref().and_then(|b| v.text(b))
-        {
-            o.bytes.extend(crate::visual::clipboard(&text));
-            self.dirty = true;
         }
     }
 
@@ -1346,7 +1338,8 @@ impl App {
         {
             return Ok(());
         }
-        let mut p = Position::new(m.column, m.row);
+        let raw = Position::new(m.column, m.row);
+        let mut p = raw;
         let Some(area) = self
             .peers
             .get(&id)
@@ -1378,7 +1371,10 @@ impl App {
         }
         match m.kind {
             ScrollUp | ScrollDown => {
-                self.wheel(id, area, p, m.kind == ScrollUp);
+                let up = m.kind == ScrollUp;
+                if !self.visual_wheel(id, up) {
+                    self.wheel(id, area, p, up);
+                }
                 return Ok(());
             }
             Down(Left) => {
@@ -1403,7 +1399,6 @@ impl App {
                             self.outer.entry(id).or_default().pending_back = None;
                             nui.focus(at);
                             self.commit(id, nui)?;
-                            self.visit_active(id);
                         }
                     }
                     self.dirty = true;
@@ -1417,11 +1412,7 @@ impl App {
                     });
                     return Ok(());
                 }
-                if !was {
-                    // The cells at button-down are the ones the user saw.
-                    self.begin_visual(id, p);
-                }
-                self.outer.entry(id).or_default().drag = Some((p, was));
+                self.begin_drag(id, p, was);
             }
             Drag(Left) | Up(Left) if self.outer.get(&id).is_some_and(|o| o.resize.is_some()) => {
                 let outer = self.outer.entry(id).or_default();
@@ -1438,27 +1429,7 @@ impl App {
                     }
                 }
             }
-            Drag(Left) | Up(Left) => {
-                let Some((start, was)) = self.outer.entry(id).or_default().drag else {
-                    return Ok(());
-                };
-                let released = matches!(m.kind, Up(_));
-                if start != p || !released {
-                    if let Some(v) = self.catalog.client_mut(id).and_then(|c| c.visual.as_mut()) {
-                        v.anchor = Some(start);
-                        v.point(p, area);
-                    }
-                    if released {
-                        self.copy_visual(id);
-                    }
-                }
-                if released {
-                    self.outer.entry(id).or_default().drag = None;
-                    if !was {
-                        self.end_visual(id);
-                    }
-                }
-            }
+            Drag(Left) | Up(Left) => self.drag_mouse(id, raw, matches!(m.kind, Up(_))),
             _ => {}
         }
         self.dirty = true;
@@ -1609,10 +1580,10 @@ impl App {
         };
         let name = panel.name.clone();
         let mut next = self.projection(Some(client));
-        if next.navigation.is_none() {
-            nav::open(&mut next);
-        }
         let c = self.catalog.client_mut(client).unwrap();
+        if next.navigation.is_none() {
+            c.nav_tabs.open(&mut next);
+        }
         c.direct = None;
         c.overlays.raise(&name);
         self.commit(client, next)
@@ -1647,11 +1618,14 @@ impl App {
             nav::close(&mut next);
         }
         c.direct = (!same).then_some(surface);
+        if !same && surface == Surface::Visits {
+            c.visits.reset_selection();
+        }
         if !same && let Some(representation) = representation {
-            next.representation = representation;
             if next.navigation.is_none() {
-                nav::open(&mut next);
+                c.nav_tabs.open(&mut next);
             }
+            next.representation = representation;
         }
         let outer = self.outer.entry(client).or_default();
         outer.pending_back = None;
@@ -1858,41 +1832,12 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return Ok(());
         }
-        let mut next = self.projection(Some(client));
-        if let Some(v) = self
-            .catalog
-            .client_mut(client)
-            .and_then(|c| c.visual.as_mut())
-        {
-            let k = keys::notation(&key).unwrap_or_default();
-            if decoration.binds("back", &k) {
-                if key.kind == KeyEventKind::Press && !v.cancel() {
-                    self.end_visual(client);
-                }
-            } else if decoration.binds("copy-text", &k) {
-                self.copy_visual(client);
-            } else if decoration.binds("select-text", &k) {
-                v.select(false);
-            } else if decoration.binds("select-block", &k) {
-                v.select(true);
-            } else if let Some(glass) = self.outer.get(&client).and_then(|o| o.glass.as_ref()) {
-                for (action, x, y) in [
-                    ("left", -1, 0),
-                    ("right", 1, 0),
-                    ("previous", 0, -1),
-                    ("next", 0, 1),
-                ] {
-                    if decoration.binds(action, &k) {
-                        v.step(x, y, glass.area);
-                        break;
-                    }
-                }
-            }
-            self.dirty = true;
+        if self.visual_key(client, &key, &decoration) {
             return Ok(());
         }
+        let mut next = self.projection(Some(client));
         if let Some(k) = keys::notation(&key)
-            && let Some(event) = ["vimcp-block", "vimcp"]
+            && let Some(event) = ["vimcp-terminal", "vimcp-block", "vimcp"]
                 .into_iter()
                 .find(|action| decoration.binds(action, &k))
         {
@@ -1982,11 +1927,11 @@ impl App {
             }
             if surface == Some(Surface::Visits) {
                 let c = self.catalog.client_mut(client).unwrap();
+                let now = Instant::now();
                 if decoration.binds("back", &k) || decoration.binds("enter", &k) {
                     let at = if decoration.binds("enter", &k) {
                         c.visits
-                            .list
-                            .get(c.visits.selected)
+                            .chosen(now)
                             .and_then(|p| p.resolve(&next, Level::Pane))
                     } else {
                         None
@@ -2002,17 +1947,18 @@ impl App {
                         self.catalog.toggle_panel(client, panel, &mut next);
                     }
                     self.commit(client, next)?;
-                    if at.is_some() {
-                        self.visit_active(client);
-                    }
+                } else if decoration.binds("next-tab", &k) {
+                    c.visits.cycle(true);
+                } else if decoration.binds("previous-tab", &k) {
+                    c.visits.cycle(false);
                 } else if decoration.binds("next", &k) {
-                    c.visits.step(1, false);
+                    c.visits.step(1, false, now);
                 } else if decoration.binds("previous", &k) {
-                    c.visits.step(-1, false);
+                    c.visits.step(-1, false, now);
                 } else if decoration.binds("raise", &k) {
-                    c.visits.step(-1, true);
+                    c.visits.step(-1, true, now);
                 } else if decoration.binds("lower", &k) {
-                    c.visits.step(1, true);
+                    c.visits.step(1, true, now);
                 }
                 self.dirty = true;
                 return Ok(());
@@ -2043,6 +1989,27 @@ impl App {
                 );
             }
             return Ok(());
+        }
+        if let Some(navigation) = &next.navigation {
+            let typing = navigation.operation.as_ref().is_some_and(|op| {
+                matches!(op, Operation::Create { .. } | Operation::Rename { .. })
+            }) || navigation.search.as_ref().is_some_and(|s| s.editing);
+            // Plain tab bindings must remain typeable in prompts. Modified
+            // bindings (Alt+Left/Right by default) can park a live prompt.
+            let plain_text = matches!(key.code, KeyCode::Char(_))
+                && (key.modifiers - KeyModifiers::SHIFT).is_empty();
+            if (!typing || !plain_text)
+                && let Some((_, action)) = nav::tabs::Action::KEYS
+                    .into_iter()
+                    .find(|(name, _)| decoration.binds(name, &notation))
+            {
+                self.catalog
+                    .client_mut(client)
+                    .unwrap()
+                    .nav_tabs
+                    .apply(&mut next, action);
+                return self.commit(client, next);
+            }
         }
         // plugin keys of navigation act on the native representation
         if next.navigation.as_ref().is_none_or(|nav| {
@@ -2099,7 +2066,13 @@ impl App {
                 }
                 let before = decoration.binds("paste-before", &notation);
                 if before || decoration.binds("paste", &notation) {
+                    let destination = (c.nav_tabs.summary().1 > 1)
+                        .then(|| nav::tabs::Tab::capture(&next))
+                        .flatten();
                     c.shelf.paste(&mut next, focus, at, before)?;
+                    if let Some(destination) = destination {
+                        destination.restore(&mut next);
+                    }
                     let cut = c.shelf.mode == Mode::Cut;
                     self.commit(client, next)?;
                     if cut && let Some(c) = self.catalog.client_mut(client) {
@@ -2137,10 +2110,7 @@ impl App {
                 {
                     self.catalog.toggle_panel(client, &panel, &mut next);
                 }
-                self.commit(client, next)?;
-                if entered {
-                    self.visit_active(client);
-                }
+                self.commit_view(client, next, entered)?;
             }
         } else if let Some(at) = next.location()
             && let Some(terminal) = next.shown(at)
@@ -2364,6 +2334,11 @@ impl App {
         let mut back = Vec::new();
         for (id, outer) in &mut self.outer {
             self.dirty |= outer.notices.expire(now);
+            if outer.drag.is_some()
+                && let Some(visual) = self.catalog.client_mut(*id).and_then(|c| c.visual.as_mut())
+            {
+                self.dirty |= copy_mode::poll_drag(outer, visual, now);
+            }
             if outer
                 .pending_back
                 .as_ref()
@@ -2437,6 +2412,10 @@ impl App {
         }
         self.cleanup();
         self.persist();
+        self.dirty |= self.catalog.clients.iter().any(|c| {
+            c.visits.order == crate::panels::visits::Order::Long
+                && (c.visits.open || c.direct == Some(Surface::Visits))
+        });
     }
 
     pub fn draw(&mut self) {
@@ -2562,6 +2541,7 @@ impl App {
                 waiting |= more;
                 if c.visual.is_none() {
                     outer.glass = None;
+                    outer.terminal_copy = None;
                 } else if outer.glass.is_none() {
                     outer.glass = Some(render.cells().clone());
                 }
@@ -2589,7 +2569,12 @@ impl App {
                 render.draw(|frame| {
                     let searching = c.pane_search.is_some();
                     if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {
-                        v.draw(frame, glass);
+                        if let Some(copy) = &outer.terminal_copy {
+                            frame.buffer_mut().clone_from(glass);
+                            copy.snapshot.draw(frame, v);
+                        } else {
+                            v.draw(frame, glass);
+                        }
                     } else if let Some(surface) = c.direct {
                         let area = frame.area();
                         match surface {
@@ -2599,7 +2584,7 @@ impl App {
                                 &screens,
                                 &decoration,
                                 area,
-                                &c.shelf,
+                                (&c.shelf, c.nav_tabs.summary()),
                                 !searching,
                             ),
                             Surface::Visits => ui::visits(
@@ -2694,7 +2679,7 @@ impl App {
                                         &screens,
                                         &decoration,
                                         content,
-                                        &c.shelf,
+                                        (&c.shelf, c.nav_tabs.summary()),
                                         focused,
                                     ),
                                     Surface::Visits => ui::visits(

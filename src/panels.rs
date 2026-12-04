@@ -4,11 +4,14 @@ use crate::{
     container::Container,
     global::{check, children, positive},
     kdl::{Node, node},
-    state::{Level, Nui, Place},
+    state::Place,
 };
 use ::kdl::KdlNode;
 use ratatui::layout::{Position, Rect};
 use std::collections::HashSet;
+
+pub mod visits;
+pub use visits::Visits;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
@@ -415,67 +418,6 @@ impl Open {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Visits {
-    pub list: Vec<Place>,
-    pub open: bool,
-    pub selected: usize,
-}
-impl Visits {
-    pub fn touch(&mut self, p: Place) {
-        if self.list.first() != Some(&p) {
-            self.list.retain(|i| *i != p);
-            self.list.insert(0, p);
-        }
-        self.selected = 0;
-    }
-    pub fn step(&mut self, delta: isize, reorder: bool) {
-        let next = self
-            .selected
-            .saturating_add_signed(delta)
-            .min(self.list.len().saturating_sub(1));
-        if reorder && self.selected < self.list.len() {
-            self.list.swap(self.selected, next);
-        }
-        self.selected = next;
-    }
-    pub fn settle(&mut self, nui: &Nui) {
-        let selected = self.list.get(self.selected).copied();
-        self.list.retain(|p| p.resolve(nui, Level::Pane).is_some());
-        self.selected = selected
-            .and_then(|p| self.list.iter().position(|i| *i == p))
-            .unwrap_or_else(|| self.selected.min(self.list.len().saturating_sub(1)));
-    }
-    pub fn encode(&self) -> KdlNode {
-        let mut n = node("visits");
-        if self.open {
-            n = n.prop("open", true);
-        }
-        if self.selected > 0 {
-            n = n.prop("active", self.selected as i128 + 1);
-        }
-        places(n, &self.list).0
-    }
-    pub fn decode(n: &KdlNode) -> Result<Self, String> {
-        check(n, "visits", &["open", "active"], &["place"], 0)?;
-        let open = n
-            .get("open")
-            .map(|v| v.as_bool().ok_or("visits open must be boolean"))
-            .transpose()?
-            .unwrap_or(false);
-        let selected = n
-            .get("active")
-            .map(|v| positive(Some(v), "active"))
-            .transpose()?
-            .unwrap_or(1) as usize
-            - 1;
-        Ok(Self {
-            open,
-            selected,
-            list: read_places(n)?,
-        })
-    }
-}
 pub fn places(n: Node, list: &[Place]) -> Node {
     list.iter().fold(n, |n, p| {
         n.child(

@@ -40,6 +40,7 @@ pub struct Client {
     pub shelf: crate::editing::Shelf,
     pub visual: Option<crate::visual::Visual>,
     pub navigation: Option<Navigation>,
+    pub nav_tabs: crate::nav::tabs::Tabs,
     /// The representation navigation shows, kept while it is closed.
     pub representation: StateRepresentation,
     pub message: Option<String>,
@@ -101,11 +102,15 @@ impl Catalog {
             .iter_mut()
             .find(|c| c.id == id)
             .expect("attached");
-        if c.direct.take() == Some(Surface::Navigation) {
-            c.navigation = None;
+        let direct_navigation = c.direct.take() == Some(Surface::Navigation);
+        c.overlays.toggle(&panel.name);
+        if direct_navigation
+            && c.overlays
+                .showing(&self.panels, Surface::Navigation)
+                .is_none()
+        {
             crate::nav::close(next);
         }
-        c.overlays.toggle(&panel.name);
         let shown = c.overlays.showing(&self.panels, panel.surface).is_some();
         match panel.surface {
             Surface::Navigation if !shown => crate::nav::close(next),
@@ -113,13 +118,13 @@ impl Catalog {
                 if c.navigation.is_some() {
                     next.navigation = c.navigation.clone();
                 } else {
-                    crate::nav::open(next);
+                    c.nav_tabs.open(next);
                 }
             }
             Surface::Navigation => {}
             Surface::Visits => {
                 if !c.visits.open && shown {
-                    c.visits.selected = 0;
+                    c.visits.reset_selection();
                 }
                 c.visits.open = shown;
             }
@@ -155,6 +160,9 @@ impl Catalog {
                     .unwrap_or(client.session) as usize
                     - 1;
                 child = child.child(kdl::navigation(&nav));
+            }
+            if let Some(tabs) = client.nav_tabs.encode() {
+                child = child.child(tabs);
             }
             if let Some(order) = client.overlays.encode() {
                 child = child.child(order);
@@ -233,6 +241,7 @@ impl Catalog {
                         &["session", "profile", "representation"],
                         &[
                             "navigation",
+                            "nav-tabs",
                             "message",
                             "visits",
                             "shelf",
@@ -325,6 +334,10 @@ impl Catalog {
                         pane_search: single("pane-search")?.map(Popup::decode).transpose()?,
                         direct: None,
                         navigation: projection.navigation,
+                        nav_tabs: single("nav-tabs")?
+                            .map(crate::nav::tabs::Tabs::decode)
+                            .transpose()?
+                            .unwrap_or_default(),
                         representation,
                         message: projection.message,
                     });
@@ -443,6 +456,7 @@ mod tests {
                 tab_cut: None,
                 pane_search: None,
                 direct: None,
+                nav_tabs: Default::default(),
                 message: Some("hello".into()),
                 navigation: Some(Navigation {
                     focus: Level::Pane,
@@ -463,7 +477,35 @@ mod tests {
             text.contains("session=3") && text.contains("representation=fs"),
             "{text}"
         );
-        assert!(!text.contains("terminal"));
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.trim_start().starts_with("terminal "))
+        );
+        assert_eq!(Catalog::decode(&text).unwrap(), catalog);
+    }
+
+    #[test]
+    fn saved_navigation_tabs_keep_their_own_views_and_prompts_on_disk() {
+        let catalog = Catalog::decode(
+            r#"catalog version=1 {
+                session 3
+                client 1 session=3 {
+                    navigation focus=pane session=3 workspace=1 window=1 pane=1
+                    nav-tabs active=2 {
+                        tab representation=fs window-id=6 pane-id=7 {
+                            navigation focus=pane session=3 workspace=1 window=2 pane=1
+                            message "parked"
+                        }
+                        tab
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(catalog.clients[0].nav_tabs.summary(), (1, 2));
+        let text = catalog.encode();
+        assert!(text.contains("representation=fs") && text.contains("window-id=6"));
         assert_eq!(Catalog::decode(&text).unwrap(), catalog);
     }
 

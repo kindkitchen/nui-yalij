@@ -19,6 +19,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_nui-yalij");
 const PANEL_KEY: &str = "\x1b[32;15u";
 const CONFIG_KEY: &str = "\x1b[44;7u";
 const SEARCH_KEY: &str = "\x1b[47;7u";
+const TERMINAL_COPY: &str = "\x1b[118;15u";
 const PREVIOUS_ROW: &str = "\x1b[Z";
 const DIRECT_NAV: &str = "\x1b[116;7u";
 const DIRECT_FILES: &str = "\x1b[102;7u";
@@ -274,6 +275,22 @@ impl Tui {
     }
     fn raw(&self) -> String {
         String::from_utf8_lossy(&self.raw.lock().unwrap()).into_owned()
+    }
+    fn copied(&self) -> Option<String> {
+        let raw = self.raw();
+        let data = raw.rsplit_once("\x1b]52;c;")?.1.split_once('\x07')?.0;
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let (mut value, mut bits) = (0u32, 0);
+        let mut bytes = Vec::new();
+        for digit in data.bytes().take_while(|&b| b != b'=') {
+            value = (value << 6) | alphabet.iter().position(|&b| b == digit)? as u32;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                bytes.push((value >> bits) as u8);
+            }
+        }
+        String::from_utf8(bytes).ok()
     }
     fn rows(&self) -> Vec<String> {
         self.screen.lock().unwrap().screen().rows(0, COLS).collect()
@@ -1562,6 +1579,56 @@ fn prototype_welcome_runs_for_creation_not_attach_and_skips_a_bad_script() {
 }
 
 #[test]
+fn navigation_tabs_keep_their_own_cursors_and_share_cut_and_copy() {
+    let home = Home::new("navigation-tabs");
+    home.write(&home.global(), r#"session main {
+        terminal 1 command="/bin/sh"; terminal 2 command="/bin/sh"; terminal 3 command="/bin/sh"
+        workspace work { window source { pane move-me terminal=1; pane stays terminal=2 }; window dest { pane here terminal=3 } }
+    }"#);
+    let mut tui = Tui::start(&home, &["attach", "main"]);
+    tui.prompt();
+    let pid = home.pid(1, 1);
+    tui.send(&format!("{PANEL_KEY}dt"));
+    tui.text_is(" Tab 2 ");
+    tui.send("hjlp");
+    home.wait("same pane moves to the destination window", || {
+        home.read(1).contains("window dest active=2")
+    });
+    assert_eq!(home.pid(1, 1), pid);
+
+    tui.send("j{");
+    tui.text_is("main › work › source › stays");
+    tui.send("}");
+    tui.text_is("main › work › dest › move-me");
+    tui.send("y{p");
+    home.wait("other tab can paste the shared copy", || {
+        home.pane_terminals(1).len() == 4
+    });
+    assert_eq!(home.pid(1, 1), pid);
+
+    tui.send("rparked");
+    tui.text_is("Rename:");
+    tui.text_is("parked");
+    tui.send("\x1b[1;3C");
+    tui.wait("the other tab does not inherit the prompt", |t| {
+        !t.text().contains("Rename:") && t.text().contains("main › work › dest › move-me")
+    });
+    tui.send("\x1b[1;3D");
+    tui.text_is("parked");
+    tui.send("\x1b");
+
+    tui.send(PANEL_KEY);
+    tui.view();
+    tui.send(PANEL_KEY);
+    tui.text_is(" Tab 2 ");
+    tui.text_is("main › work › source › stays");
+    tui.send("T");
+    tui.wait("close the first tab and keep the second cursor", |t| {
+        !t.text().contains(" Tab 2 ") && t.text().contains("main › work › dest › move-me")
+    });
+}
+
+#[test]
 fn prototype_native_shelf_and_visits_order() {
     let home = Home::new("shelf");
     home.write(&home.global(),r#"session main {
@@ -2381,13 +2448,14 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     other.send(LEFT_KEY);
     other.wait("the size of the session", |t| line(t, 54) == ROWS as usize);
     other.resize(18, COLS);
+    let short = live + u32::from(ROWS - 18);
     other.wait("the shorter container has its own live crop", |t| {
-        top(t) == Some(live + 8)
+        top(t) == Some(short)
     });
     other.send("\x1b[5;7~");
     other.wait(
         "Page Up uses the 14 visible rows instead of the taller shell",
-        |t| top(t) == Some(live + 8 - 13),
+        |t| top(t) == Some(short - 13),
     );
     assert_eq!(top(&tui), Some(live));
     // a program asking for the mouse gets the wheel, where it is inside
@@ -2435,6 +2503,17 @@ fn visits_preview_the_selected_pane_as_navigation_does() {
         right(t).contains("second-marker")
             && bottom(t).iter().any(|row| row.contains(" 1/2 panes "))
     });
+    tui.send("]");
+    tui.text_is("most-visited");
+    tui.wait("typing did not add pane visits", |t| {
+        t.text().matches("1×").count() == 2
+    });
+    tui.send("]");
+    tui.text_is("long-visited");
+    tui.send("[");
+    tui.text_is("most-visited");
+    tui.send("[");
+    tui.text_is("last-visited");
     tui.send("j");
     tui.wait("the preview follows the selection", |t| {
         right(t).contains("first-marker") && !right(t).contains("second-marker")
@@ -2465,8 +2544,8 @@ fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
             .get("vimcp")
             .cloned()
     };
-    tui.send("\x1b[118:86;8u y");
-    home.wait("shifted entry and Space leave no selection", || {
+    tui.send("\x1b[118;7u y");
+    home.wait("screen entry and Space leave no selection", || {
         visual().is_some_and(|v| v.get("anchor-x").is_none() && v.get("block").is_none())
     });
     assert!(!tui.raw().contains("\x1b]52;c;"));
@@ -2497,13 +2576,22 @@ fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
     });
     tui.send("\x1b\x1b");
     home.wait("second Escape leaves Vimcp", || visual().is_none());
+    tui.send("\x1b[118:86;8u");
+    home.wait("shifted entry anchors a rectangle", || {
+        visual().is_some_and(|v| v.get("anchor-x").is_some() && v.get("block").is_some())
+    });
+    tui.send("\x1b\x1b");
+    home.wait("leave block copy", || visual().is_none());
     tui.send(PANEL_KEY);
     tui.text_is(" native ");
     let rows = tui.rows();
     let y = rows.iter().position(|r| r.contains(" native ")).unwrap();
     let x = rows[y].split_once("native").unwrap().0.chars().count() + 1;
     let y = y + 1;
-    tui.send("\x1b[118;7u");
+    tui.send(TERMINAL_COPY);
+    home.wait("navigation falls back to screen copy", || {
+        visual().is_some()
+    });
     tui.send(&format!(
         "\x1b[<0;{x};{y}M\x1b[<32;{end};{y}M\x1b[<0;{end};{y}m",
         end = x + 5
@@ -2516,6 +2604,101 @@ fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
     tui.text_is(" native ");
     tui.send("\x1b");
     tui.view();
+}
+
+#[test]
+fn terminal_copy_reads_pane_and_focused_drawer_history_without_chrome() {
+    let home = Home::new("terminal-copy");
+    let mut tui = Tui::start(&home, &["attach", "main"]);
+    tui.prompt();
+    let populate = |tui: &mut Tui, label: &str| {
+        tui.send(&format!(
+            "printf '\\033[3J\\033[2J\\033[H{label}\\n'; seq 1 80\r"
+        ));
+        tui.wait("marker has scrolled into terminal history", |t| {
+            t.rows().iter().any(|r| r.starts_with("80")) && !t.text().contains(label)
+        });
+    };
+    populate(&mut tui, "pane-history");
+    tui.send(&format!("{TERMINAL_COPY}y{}", "\x1b[5;7~".repeat(4)));
+    tui.wait("keyboard copy can move into pane history", |t| {
+        t.rows()[0] == "pane-history"
+    });
+    assert!(tui.copied().is_none(), "entry must not anchor a selection");
+    tui.send(&format!("v{}y", "l".repeat("pane-history".len() - 1)));
+    tui.wait("copy the retained line", |t| {
+        t.copied().as_deref() == Some("pane-history")
+    });
+    tui.send("\x1b\x1b");
+    tui.wait("leaving copy restores live view", |t| {
+        !t.text().contains("pane-history")
+    });
+
+    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}i"));
+    tui.text_is("▸ left · Esc: normal");
+    populate(&mut tui, "tab-history");
+    tui.send(&format!(
+        "{TERMINAL_COPY}{}v{}y",
+        "\x1b[5;7~".repeat(4),
+        "l".repeat("tab-history".len() - 1)
+    ));
+    tui.wait(
+        "copy the focused tab output, not drawer chrome or the main pane",
+        |t| t.rows()[2].starts_with("tab-history") && t.copied().as_deref() == Some("tab-history"),
+    );
+}
+
+#[test]
+fn pane_drag_scrolls_past_both_visible_edges_and_preserves_the_anchor() {
+    let home = Home::new("drag-scroll");
+    let mut tui = Tui::start(&home, &["attach", "main"]);
+    tui.prompt();
+    tui.send("printf '\\033[3J\\033[2J\\033[H'; seq 1 100\r");
+    tui.wait("show the live end", |t| {
+        let rows = t.rows();
+        rows.iter().any(|r| r == "100") && rows.last().is_some_and(|r| r.starts_with('$'))
+    });
+    let top = |t: &Tui| t.rows()[0].trim().parse::<u32>().ok();
+    let live = top(&tui).unwrap();
+    tui.send(&format!("\x1b[<0;{COLS};5M\x1b[<32;1;1M"));
+    tui.wait(
+        "holding the top edge scrolls more than the first step",
+        |t| top(t).is_some_and(|row| row <= live - 9),
+    );
+    tui.send("\x1b[<0;1;1m");
+    let copied_rows = |t: &Tui| -> Option<Vec<u32>> {
+        t.copied()?.lines().map(|line| line.parse().ok()).collect()
+    };
+    tui.wait(
+        "selection reaches back to the original anchor and leaves the view scrolled",
+        |t| {
+            let Some(rows) = copied_rows(t) else {
+                return false;
+            };
+            rows.first().copied() == top(t)
+                && rows.last() == Some(&(live + 4))
+                && rows.windows(2).all(|pair| pair[0] + 1 == pair[1])
+        },
+    );
+    let pinned = top(&tui).unwrap();
+    let outside = ROWS + 1;
+    tui.send(&format!("\x1b[<0;1;4M\x1b[<32;{COLS};{outside}M"));
+    tui.wait("dragging below the pane scrolls toward live output", |t| {
+        top(t).is_some_and(|row| row >= pinned + 3)
+    });
+    tui.send(&format!("\x1b[<0;{COLS};{outside}m"));
+    tui.wait(
+        "downward selection includes rows beyond the old bottom",
+        |t| {
+            t.copied().is_some_and(|copied| {
+                copied.lines().next().and_then(|line| line.parse().ok()) == Some(pinned + 3)
+                    && copied
+                        .lines()
+                        .filter_map(|line| line.parse::<u32>().ok())
+                        .any(|row| row >= pinned + u32::from(ROWS))
+            })
+        },
+    );
 }
 
 #[test]

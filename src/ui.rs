@@ -5,6 +5,7 @@ use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroU16,
     path::Path,
+    time::Instant,
 };
 
 use ratatui::{
@@ -13,8 +14,9 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear, Paragraph},
+    widgets::{Block, BorderType, Clear, Paragraph, Widget},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::container::{Row, Tabs};
@@ -23,8 +25,8 @@ use crate::folders::{self, Item, Tree, View};
 use crate::global_search::{COLUMNS, Popup, Results};
 use crate::layout::{Draw, Scene, Shown};
 use crate::line_input;
-use crate::panels::Edge;
-use crate::runtime::{History, Mark, Screens, Viewport, lock};
+use crate::panels::{Edge, visits::Order as VisitOrder};
+use crate::runtime::{Mark, Screens, Viewport, lock};
 use crate::state::{
     Level, Location, Navigation, Nui, Operation, Place, Search, StateRepresentation, Status,
     Terminal,
@@ -209,10 +211,8 @@ pub fn container_rows(area: Rect, panel: &crate::panels::Panel, row: Row) -> [Re
         heights[row as usize] = u16::from(inner.height > 0);
         heights[row.step(-1) as usize] = u16::from(inner.height == 2);
     } else {
-        let preview = if row == Row::Content { 11 } else { 18 };
-        heights.fill(1 + inner.height.saturating_sub(preview) / 4);
-        heights[row as usize] =
-            inner.height - heights[row.step(1) as usize] - heights[row.step(-1) as usize];
+        heights.fill(1);
+        heights[row as usize] = inner.height - 2;
     }
     let mut y = inner.y;
     heights.map(|height| {
@@ -518,7 +518,9 @@ pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decor
             &[
                 ("scroll-up", "Page up"),
                 ("scroll-down", "Page down"),
-                ("vimcp", "Text selection"),
+                ("vimcp", "Screen copy"),
+                ("vimcp-block", "Screen block copy"),
+                ("vimcp-terminal", "Terminal copy"),
                 ("select-block", "Select block"),
                 ("copy-text", "Copy text"),
             ],
@@ -647,7 +649,7 @@ fn navigation(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, decoration: 
         runtime,
         decoration,
         Rect::new(a.x, a.y, a.width, a.height.div_ceil(2)),
-        &Default::default(),
+        (&Default::default(), (0, 1)),
         true,
     );
 }
@@ -657,7 +659,7 @@ pub fn navigation_in(
     runtime: &impl Screens,
     decoration: &Decoration,
     top: Rect,
-    shelf: &crate::editing::Shelf,
+    (shelf, nav_tabs): (&crate::editing::Shelf, (usize, usize)),
     active: bool,
 ) {
     if top.is_empty() {
@@ -667,6 +669,12 @@ pub fn navigation_in(
         return;
     };
     frame.render_widget(Clear, top);
+    let top = if nav_tabs.1 > 1 && top.height >= 4 {
+        navigation_tabs(frame.buffer_mut(), top, nav_tabs, active, decoration);
+        below(top)
+    } else {
+        top
+    };
     if let Some(search) = &navigation.search {
         search_panel(
             frame,
@@ -936,15 +944,39 @@ pub fn pane_search(
             Some((popup.selected[i], highlight)),
             |index| {
                 let hit = &hits[index];
-                let line = format!(" {} {}", d.icons.terminal(), hit.name);
-                let detail = hit
-                    .excerpt
-                    .as_deref()
-                    .or(hit.cwd.as_deref())
-                    .unwrap_or(&hit.context);
+                let tint = Style::new().fg(theme.accent).bold().underlined();
+                let mut label = highlighted(
+                    &hit.name,
+                    if i == 0 { &hit.marked } else { &[] },
+                    Style::new(),
+                    tint,
+                );
+                let icon = match &hit.target {
+                    crate::global_search::Target::Pane(_)
+                    | crate::global_search::Target::Tab(_) => d.icons.terminal(),
+                    _ => d.icons.folder(),
+                };
+                label.spans.insert(0, Span::raw(format!(" {icon} ")));
+                let base = Style::new().fg(theme.muted);
+                let path = if i == 0 {
+                    let kind = hit.target.kind();
+                    let detail = if hit.context.is_empty() {
+                        kind.to_owned()
+                    } else {
+                        format!("{kind} · {}", hit.context)
+                    };
+                    Line::styled(detail, base)
+                } else {
+                    let detail = hit
+                        .excerpt
+                        .as_deref()
+                        .or(hit.cwd.as_deref())
+                        .unwrap_or_default();
+                    highlighted(detail, &hit.marked, base, tint)
+                };
                 Entry {
-                    label: Line::raw(line),
-                    path: Some(Span::raw(detail.to_owned()).fg(theme.muted)),
+                    label,
+                    path: Some(path),
                 }
             },
         );
@@ -967,7 +999,11 @@ pub fn pane_search(
     if !preview.is_empty()
         && let Some(hit) = popup.hit(results)
     {
-        let title = format!(" Preview · {} › {} ", hit.context, hit.name);
+        let title = if hit.context.is_empty() {
+            format!(" Preview · {} ", hit.name)
+        } else {
+            format!(" Preview · {} › {} ", hit.context, hit.name)
+        };
         buffer.set_stringn(
             preview.x,
             preview.y,
@@ -1028,6 +1064,61 @@ pub fn pane_search(
             frame.set_cursor_position((query.x + (2 + cell).min(query.width - 1), query.y));
         }
     }
+}
+
+fn navigation_tabs(
+    buffer: &mut Buffer,
+    area: Rect,
+    (current, count): (usize, usize),
+    focused: bool,
+    d: &Decoration,
+) {
+    let look = rule(
+        buffer,
+        Rect { height: 1, ..area },
+        focused.then_some(d.theme.accent),
+        &d.theme,
+    );
+    let slot = 6 + count.to_string().len();
+    let visible = usize::from(area.width) / slot;
+    if visible == 0 {
+        buffer.set_stringn(
+            area.x,
+            area.y,
+            format!(" {}/{} ", current + 1, count),
+            area.width as usize,
+            look.chosen,
+        );
+        return;
+    }
+    let from = current
+        .saturating_sub(visible / 2)
+        .min(count.saturating_sub(visible));
+    let mut x = area.x;
+    for i in from..(from + visible).min(count) {
+        let style = if i == current {
+            look.chosen
+        } else {
+            look.other
+        };
+        x = buffer
+            .set_stringn(x, area.y, format!(" Tab {} ", i + 1), slot, style)
+            .0;
+    }
+    let hint = format!(
+        " {} new  {}{} switch  {} close ",
+        d.hint("nav-new-tab"),
+        d.hint("nav-previous-tab"),
+        d.hint("nav-next-tab"),
+        d.hint("nav-close-tab")
+    );
+    buffer.set_stringn(
+        x,
+        area.y,
+        hint,
+        area.right().saturating_sub(x) as usize,
+        look.other,
+    );
 }
 
 /// A tab for each representation, on the rule of the row showing them.
@@ -1241,13 +1332,12 @@ pub fn visits(
     let columns: [Rect; 2] = Layout::horizontal([Constraint::Percentage(50), Constraint::Fill(1)])
         .spacing(1)
         .areas(body);
-    let places: Vec<Option<Location>> = visits
-        .list
+    let (ranked, selected) = visits.view(Instant::now());
+    let places: Vec<_> = ranked
         .iter()
-        .map(|place| place.resolve(nui, Level::Pane))
+        .map(|row| row.place.resolve(nui, Level::Pane))
         .collect();
     let count = places.len();
-    let selected = visits.selected.min(count.saturating_sub(1));
     let buffer = frame.buffer_mut();
     let hovered = (count > 0).then_some((selected, Style::new().reversed().bold()));
     let title = Span::raw(" panes").fg(theme.accent).bold();
@@ -1255,8 +1345,20 @@ pub fn visits(
         let Some(at) = places[index] else {
             return Line::raw(" gone").fg(theme.muted).into();
         };
-        let label = format!(" {} {}", decoration.icons.terminal(), whereabouts(nui, at));
-        let mut spans = vec![Span::raw(label)];
+        let row = &ranked[index];
+        let badge = match visits.order {
+            VisitOrder::Last => String::new(),
+            VisitOrder::Most => format!("{}× ", row.count),
+            VisitOrder::Long => {
+                let seconds = row.millis / 1000;
+                format!("{seconds}.{}s ", row.millis % 1000 / 100)
+            }
+        };
+        let mut spans = vec![
+            Span::raw(format!(" {} ", decoration.icons.terminal())),
+            Span::raw(badge).fg(theme.muted),
+            Span::raw(whereabouts(nui, at)),
+        ];
         if let Some(pane) = nui.pane(at) {
             let shown = [(at.session, pane.terminal)];
             spans.extend(marks(nui, runtime, &shown, true, theme));
@@ -1289,7 +1391,13 @@ pub fn visits(
         let look = rule(buffer, bar, active.then_some(theme.accent), theme);
         if tab.width > 1 {
             let room = tab.width as usize - 1;
-            buffer.set_stringn(tab.x + 1, tab.y, " visits ", room, look.chosen);
+            buffer.set_stringn(
+                tab.x + 1,
+                tab.y,
+                format!(" visits · {} ", visits.order.name()),
+                room,
+                look.chosen,
+            );
         }
         buffer.set_stringn(
             number.x,
@@ -1300,12 +1408,21 @@ pub fn visits(
         );
     }
     if !status.is_empty() {
+        let reorder = if visits.order == VisitOrder::Last {
+            format!(
+                "  {}{} reorder",
+                decoration.hint("lower"),
+                decoration.hint("raise")
+            )
+        } else {
+            String::new()
+        };
         let hints = format!(
-            "{}{} move  {}{} reorder  {} visit  {} back",
+            "{}{} move  {}{} order{reorder}  {} visit  {} back",
             decoration.hint("next"),
             decoration.hint("previous"),
-            decoration.hint("lower"),
-            decoration.hint("raise"),
+            decoration.hint("previous-tab"),
+            decoration.hint("next-tab"),
             decoration.hint("enter"),
             decoration.hint("back")
         );
@@ -1380,9 +1497,31 @@ fn fs(
     }
 }
 
+fn highlighted(text: &str, indices: &[u32], base: Style, tint: Style) -> Line<'static> {
+    if indices.is_empty() {
+        return Line::styled(text.to_owned(), base);
+    }
+    let mut marks = indices.iter().copied().peekable();
+    let mut runs = Vec::new();
+    let mut from = 0;
+    let mut marked = marks.next_if_eq(&0).is_some();
+    for (index, (pos, _)) in text.grapheme_indices(true).enumerate().skip(1) {
+        let next = marks.next_if_eq(&(index as u32)).is_some();
+        if next != marked {
+            let style = if marked { tint } else { Style::new() };
+            runs.push(Span::styled(text[from..pos].to_owned(), style));
+            from = pos;
+            marked = next;
+        }
+    }
+    let style = if marked { tint } else { Style::new() };
+    runs.push(Span::styled(text[from..].to_owned(), style));
+    Line::from(runs).style(base)
+}
+
 struct Entry {
     label: Line<'static>,
-    path: Option<Span<'static>>,
+    path: Option<Line<'static>>,
 }
 
 impl From<Line<'static>> for Entry {
@@ -1404,7 +1543,7 @@ impl Entry {
     }
 }
 
-fn pane_path(nui: &Nui, at: Option<Location>, theme: &Theme) -> Span<'static> {
+fn pane_path(nui: &Nui, at: Option<Location>, theme: &Theme) -> Line<'static> {
     let path = at
         .and_then(|at| nui.shown(at))
         .and_then(|terminal| terminal.cwd.as_deref())
@@ -1429,20 +1568,23 @@ fn pane_path(nui: &Nui, at: Option<Location>, theme: &Theme) -> Span<'static> {
         .chars()
         .map(|c| if c.is_control() { '�' } else { c })
         .collect::<String>();
-    Span::styled(text, Style::new().fg(theme.muted).dim())
+    Line::styled(text, Style::new().fg(theme.muted).dim())
 }
 
 /// An entire row of location, with the distinguishing end kept in sight.
-fn path_line(buffer: &mut Buffer, area: Rect, path: &Span) {
+fn path_line(buffer: &mut Buffer, area: Rect, path: &Line) {
     if !area.is_empty() {
         let inset = area.width.saturating_sub(1).min(2);
         let width = area.width - inset;
-        buffer.set_span(
-            area.x + inset,
-            area.y,
-            &Span::styled(tail(&path.content, width), path.style),
-            width,
-        );
+        let x = area.x + inset;
+        if path.width() <= usize::from(width) {
+            buffer.set_line(x, area.y, path, width);
+        } else {
+            buffer.set_stringn(x, area.y, "…", 1, path.style);
+            path.clone()
+                .right_aligned()
+                .render(Rect::new(x + 1, area.y, width - 1, 1), buffer);
+        }
     }
 }
 
@@ -1809,7 +1951,12 @@ fn terminal_view(
     let offset = view.history_offset();
     let height = offset.min(usize::from(area.height)) as u16;
     if height > 0 {
-        draw_history(buffer, Rect { height, ..area }, history, offset, !running);
+        draw_rows(
+            buffer,
+            Rect { height, ..area },
+            history.rows_from(offset),
+            !running,
+        );
     }
     let rest = Rect::new(area.x, area.y + height, area.width, area.height - height);
     let cursor = draw_screen_at(buffer, rest, screen, !running, view.screen_top());
@@ -1820,17 +1967,21 @@ fn terminal_view(
 }
 
 /// Decode just the visible history rows, with their colors.
-fn draw_history(buffer: &mut Buffer, area: Rect, history: &History, offset: usize, dim: bool) {
+pub(crate) fn draw_rows<'a>(
+    buffer: &mut Buffer,
+    area: Rect,
+    rows: impl Iterator<Item = &'a str>,
+    dim: bool,
+) {
+    if area.is_empty() {
+        return;
+    }
     let mut older = vt100::Parser::new(
         NonZeroU16::new(area.height).unwrap(),
         NonZeroU16::new(area.width).unwrap(),
         0,
     );
-    for (index, row) in history
-        .rows_from(offset)
-        .take(usize::from(area.height))
-        .enumerate()
-    {
+    for (index, row) in rows.take(usize::from(area.height)).enumerate() {
         if index != 0 {
             older.process(b"\x1b[m\r\n");
         }
@@ -1865,7 +2016,7 @@ fn status(terminal: &Terminal, theme: &Theme) -> (String, Color) {
 }
 
 /// Draw at the given row of the screen and return its cursor when visible.
-fn draw_screen_at(
+pub(crate) fn draw_screen_at(
     buffer: &mut Buffer,
     area: Rect,
     screen: &vt100::Screen,
@@ -2032,6 +2183,49 @@ mod tests {
     }
 
     #[test]
+    fn global_search_marks_matching_text_on_every_visible_result() {
+        let d = Decoration::default();
+        let mut nui = sample();
+        let panes = &mut nui.sessions[0].workspaces[0].windows[0].panes;
+        panes[0].name = Some("mark-one".into());
+        panes.push(crate::state::Pane {
+            uid: 0,
+            name: Some("mark-two".into()),
+            terminal: panes[0].terminal,
+        });
+        nui.normalize().unwrap();
+        let origin = Place::at(&nui, Level::Pane, Location::default()).unwrap();
+        let runtime = Runtime::new(std::sync::mpsc::channel().0, (24, 80));
+        let panels = crate::panels::Panels::default();
+        let mut popup = Popup::new(origin);
+        popup.query = "mark".into();
+        let results = crate::global_search::matches(&nui, &panels, &runtime, &popup.query);
+        let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
+        terminal
+            .draw(|frame| pane_search(frame, &nui, &runtime, &popup, &results, &d))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for (i, label) in ["mark-one", "mark-two"].into_iter().enumerate() {
+            let (x, y) = buffer
+                .area
+                .rows()
+                .flat_map(|row| row.positions())
+                .find_map(|p| {
+                    let shown: String = (p.x..(p.x + 8).min(buffer.area.width))
+                        .map(|x| buffer[(x, p.y)].symbol())
+                        .collect();
+                    (shown == label).then_some((p.x, p.y))
+                })
+                .unwrap();
+            let cell = &buffer[(x, y)];
+            assert_eq!(cell.fg, d.theme.accent);
+            assert!(cell.modifier.contains(Modifier::UNDERLINED));
+            assert_eq!(cell.modifier.contains(Modifier::REVERSED), i == 0);
+            assert!(!buffer[(x + 4, y)].modifier.contains(Modifier::UNDERLINED));
+        }
+    }
+
+    #[test]
     fn search_popup_and_container_rows_fit_small_screens() {
         let d = Decoration::default();
         let mut nui = sample();
@@ -2178,6 +2372,35 @@ mod tests {
                     .unwrap();
                 let buffer = terminal.backend().buffer();
                 assert_eq!(buffer[at].symbol(), joint, "{name} {inside:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_focused_container_row_fills_the_drawer() {
+        let panels = crate::panels::Panels::default();
+        for panel in &panels.0 {
+            for height in [1, 2, 3, 10, 48, 100] {
+                let area = panel.area(Rect::new(0, 0, 120, height));
+                let inner = panel.chrome(area).inner;
+                for focus in Row::ALL {
+                    let rows = container_rows(area, panel, focus);
+                    assert_eq!(rows.iter().map(|r| r.height).sum::<u16>(), inner.height);
+                    for row in Row::ALL {
+                        let height = rows[row as usize].height;
+                        if row == focus {
+                            assert_eq!(
+                                height,
+                                inner
+                                    .height
+                                    .saturating_sub(2)
+                                    .max(u16::from(inner.height > 0))
+                            );
+                        } else {
+                            assert!(height <= 1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2373,13 +2596,13 @@ mod tests {
             workspace: 1,
             ..Location::default()
         };
-        let mut visits = crate::panels::Visits {
-            list: [top, vim]
-                .map(|at| crate::state::Place::at(&nui, Level::Pane, at).unwrap())
-                .to_vec(),
-            open: true,
-            selected: 1,
-        };
+        let mut visits = crate::panels::Visits::default();
+        let now = Instant::now();
+        for at in [vim, top] {
+            visits.observe(Place::at(&nui, Level::Pane, at), now);
+        }
+        visits.open = true;
+        visits.step(1, false, now);
         let rows = |visits: &crate::panels::Visits, width: u16, height: u16| {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
@@ -2419,11 +2642,15 @@ mod tests {
             "{}",
             shown[9]
         );
-        visits.selected = 0;
+        visits.reset_selection();
         let right: String = rows(&visits, 120, 10)[1].chars().skip(60).collect();
         assert!(right.starts_with("│ main › sh › top › top"), "{right}");
-        visits.list.clear();
-        let shown = rows(&visits, 120, 10);
+        visits.cycle(true);
+        assert!(rows(&visits, 120, 10).join("\n").contains("most-visited"));
+        assert!(rows(&visits, 120, 10).join("\n").contains("1×"));
+        visits.cycle(true);
+        assert!(rows(&visits, 120, 10).join("\n").contains("long-visited"));
+        let shown = rows(&crate::panels::Visits::default(), 120, 10);
         assert!(shown[0].contains(" 0/0 panes "), "{}", shown[0]);
         assert!(shown[2].contains("No visited panes"), "{}", shown[2]);
     }

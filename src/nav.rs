@@ -15,6 +15,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use crate::state::{Level, Location, Navigation, Nui, Operation, StateRepresentation};
 use crate::{folders, line_input, search};
 
+pub mod tabs;
+
 /// What a key in the panel asks of the application, beyond the state.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
@@ -26,14 +28,18 @@ pub enum Outcome {
 /// Open the panel at the location of the person.
 pub fn open(nui: &mut Nui) {
     if let Some(cursor) = nui.location() {
-        nui.navigation = Some(Navigation {
-            focus: Level::Pane,
-            cursor,
-            folder: None,
-            operation: None,
-            caret: None,
-            search: None,
-        });
+        nui.navigation = Some(at_pane(cursor));
+    }
+}
+
+fn at_pane(cursor: Location) -> Navigation {
+    Navigation {
+        focus: Level::Pane,
+        cursor,
+        folder: None,
+        operation: None,
+        caret: None,
+        search: None,
     }
 }
 

@@ -99,6 +99,28 @@ impl Query {
         Self(groups)
     }
 
+    /// Score one field and keep the matching grapheme indices of its positive atoms.
+    pub(crate) fn indexed(
+        &self,
+        field: &str,
+        matcher: &mut Matcher,
+        scratch: &mut Vec<char>,
+    ) -> Option<(u32, Vec<u32>)> {
+        let field = Utf32Str::new(field, scratch);
+        let mut indices = Vec::new();
+        let mut total = 0u32;
+        for alternatives in &self.0 {
+            let best = alternatives
+                .iter()
+                .filter_map(|atom| atom.indices(field, matcher, &mut indices))
+                .max()?;
+            total = total.saturating_add(u32::from(best));
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        Some((total, indices))
+    }
+
     pub(crate) fn score(
         &self,
         fields: &[impl AsRef<str>],

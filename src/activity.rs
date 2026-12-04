@@ -24,7 +24,13 @@ pub struct Activities {
 }
 
 const BUILTINS: &[&str] = &["welcome", "vimcp", "notification"];
-const EVENTS: &[&str] = &["pane-created", "vimcp", "vimcp-block", "notice"];
+const EVENTS: &[&str] = &[
+    "pane-created",
+    "vimcp",
+    "vimcp-block",
+    "vimcp-terminal",
+    "notice",
+];
 
 impl Default for Activities {
     fn default() -> Self {
@@ -40,6 +46,7 @@ impl Default for Activities {
             ("pane-created", "Welcome"),
             ("vimcp", "Vimcp"),
             ("vimcp-block", "Vimcp"),
+            ("vimcp-terminal", "Vimcp"),
             ("notice", "Notification"),
         ]
         .into_iter()
@@ -63,6 +70,12 @@ impl Activities {
     pub fn handlers(&self, event: &str) -> impl Iterator<Item = (&str, &Body)> {
         self.routes
             .get(event)
+            // Older catalogs already store their Vimcp route on disk.
+            .or_else(|| {
+                (event == "vimcp-terminal")
+                    .then(|| self.routes.get("vimcp"))
+                    .flatten()
+            })
             .into_iter()
             .flatten()
             .filter_map(|name| Some((name.as_str(), self.definitions.get(name)?)))

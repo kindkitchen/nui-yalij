@@ -231,9 +231,11 @@ Default keys (overridable by decoration):
 | terminal tab | wheel / Ctrl+Alt+Page Up or Page Down | Scroll output; typing returns to live |
 | containers | drag the inner edge | Resize it; the attached session keeps the size |
 | view       | wheel / Ctrl+Alt+Page Up or Page Down | Scroll this pane’s history |
-| view, containers, Vimcp | drag across text | Copy the displayed text on release |
+| view, containers, Vimcp | drag across text | Copy on release; hold at an edge to scroll and extend a terminal selection |
 | view       | enter       | Restart the focused stopped/exited terminal |
-| navigation | [ / ]       | Show the previous/next representation |
+| navigation | t / T | Create / close a navigation tab |
+| navigation | { / }, Alt+Left / Right | Switch navigation tabs |
+| navigation | [ / ]       | Change the current tab's representation |
 | navigation | h/l, ←/→    | Focus the section left/right |
 | navigation | j/k, ↓/↑    | Hover next/previous; sections to the right follow |
 | navigation | /           | Search all panes; type to filter, enter to browse results |
@@ -244,10 +246,13 @@ Default keys (overridable by decoration):
 | native | StartLine / EndLine | Jump to the parent workspace / its active pane. Home/End, Ctrl+A/E and Ctrl+Alt+Left/Right work by default. |
 | native | Space, d, y | Select panes or windows; cut or copy the selection (or hovered item) |
 | native | p / P | Paste after / before a sibling, or at the end / start of its parent |
-| visits | j/k, J/K, Enter | Browse, reorder, or enter a visited pane |
-| anywhere | Ctrl+Alt+v | Enter Vimcp with no selection (the old shifted shortcut also enters without selecting) |
-| Vimcp | h/j/k/l, arrows | Move across the frozen view |
-| Vimcp | v or Ctrl+Alt+D / Shift+v or Ctrl+Alt+V | Select linear text / select a rectangle |
+| visits | [ / ] | Cycle last visited, most visited, and longest total time |
+| visits | j/k, J/K, Enter | Browse, reorder the recent list, or enter a visited pane |
+| anywhere | Ctrl+Alt+V | Freeze the whole view for copy, with no selection |
+| anywhere | Ctrl+Alt+Shift+V | Freeze the whole view and start a rectangular selection |
+| anywhere | Ctrl+Alt+Command+V | Copy from the focused terminal and its scrollback, with no selection |
+| Vimcp | h/j/k/l, arrows | Move across the frozen view or terminal output |
+| Vimcp | v or Ctrl+Alt+D / Shift+V or Ctrl+Alt+Shift+V | Select linear text / select a rectangle |
 | Vimcp | y / Escape | Copy / clear selection, or leave if there is none |
 | navigation | q           | Disconnect **this instance only** |
 | navigation | Q           | Stop **all session servers and clients in this catalog** |
@@ -292,11 +297,16 @@ shows its status and restart key instead of a blank screen.
 Navigation shows a **representation** of the state: a mapping of it into
 sections, as in yazi. Under a sustained burst of scrolling/key input, the server
 yields to repaint after a 16 ms event-batch budget instead of draining a whole
-256-event batch first. The tabs on its top border name them; `[` and `]`
-switch, around, and the panel opens again on the one it showed last, at the
-focused pane. Every representation points to the same terminal, the one its
-last section previews: what one hovers or enters, the next one shown points
-to as well. Navigation overlays the full terminal scene. Cells outside the panel stay at their original coordinates.
+256-event batch first. Use `[` and `]` to switch representations. They share
+the hovered pane within a tab. Navigation overlays the full terminal scene.
+Cells outside the panel stay at their original coordinates.
+
+Press `t` for a new tab at the current cursor and `T` to close it. Use
+`{`/`}` or Alt+Left/Right to switch tabs. Alt+Left/Right also works in a
+prompt. Each tab keeps its own cursor, representation, search, and prompt.
+Hiding navigation keeps the tab set. The tabs share the cut/copy shelf:
+cut a pane in one tab and paste it in another to move the same running pane
+within its session.
 
 - **native**: the state as it is, a section per level as above, then the
   screen of the hovered pane's terminal. Sessions and workspaces fold to the hovered item unless focused. The preview folds while sessions have focus; otherwise it gets the largest share. Set the five relative weights with `native-columns 2 3 4 5 10` in decoration.
@@ -317,10 +327,12 @@ to as well. Navigation overlays the full terminal scene. Cells outside the panel
 
 **Ctrl+Alt+/** (Control+Option+/ on Mac) opens a framed popup above the current
 view, container, or editor. Type one query. Three columns show matches by
-**Name**, **Location**, and **Content** across all sessions. Names and current
-directories are fuzzy-ranked separately. Content finds literal text in the
-live screen and up to 10,000 retained output rows per terminal. Uppercase
-makes the content query case-sensitive. Output is searched in memory only.
+**Name**, **Location**, and **Content** across all sessions. The Name column
+groups fuzzy matches in this order: panes, windows, workspaces, sessions,
+then container tabs. Location matches current directories. Content finds
+literal text in the live screen and up to 10,000 retained rows per terminal.
+Uppercase makes the content query case-sensitive. Matching text is highlighted
+in all visible results, not just the selected row. Output is searched in memory only.
 
 Press **Tab** to browse; **h/l** switch columns and **j/k** move through results.
 Arrows also work while browsing. The preview follows the selected result.
@@ -328,8 +340,9 @@ Arrows also work while browsing. The preview follows the selected result.
 to the same view. Rebind the popup with `global-search` if the outer terminal
 does not forward the default key.
 
-A pane result enters that pane. A result in a container opens the container
-and selects that terminal tab. A shared tab opens over the pane where search
+A pane result enters that pane. Selecting a window, workspace, or session
+enters its active pane. A container tab result opens the container and selects
+that terminal tab. A shared tab opens over the pane where search
 started, or over the active pane of its own session for a match in another
 session. A pane-local tab opens over the pane that owns it. Both restore the
 tab's saved mode.
@@ -449,6 +462,7 @@ activities {
     on pane-created { run Welcome }
     on vimcp { run Vimcp }
     on vimcp-block { run Vimcp }
+    on vimcp-terminal { run Vimcp }
     on notice { run Notification }
 }
 containers {
@@ -501,8 +515,9 @@ containers {
   by all panes in the session. The first tab starts in `/`. In the middle,
   the container shows its usual navigation, visits, or empty content.
   On the bottom, each main pane has its own tabs. Its first tab starts
-  in that pane's current directory. The default tabs are created on
-  first open; added tabs inherit the selected tab's directory.
+  in that pane's current directory. The two inactive rows use one line each.
+  The focused row gets the remaining space. Default tabs are created on first
+  open. New terminal tabs inherit the selected tab's directory.
 - **Tabs and focus are saved in the session.** Use Tab or Shift+Tab to focus
   a row. In a terminal row, use `[`/`]` to select a tab. Press `i` to type
   and Escape to leave the tab in normal mode. In insert mode Tab and brackets
@@ -514,27 +529,36 @@ containers {
 - **Visits are decorated as navigation.** A tab counts them, the visited panes
   fill the left half, and the right half previews the selected pane's terminal,
   as navigation previews the hovered pane. The keys are on the status line.
-- **Visits belong to the instance.** Entering or typing in a pane puts it first.
-  Hovering does not. Reordering the stack never moves panes in the tree. Client
-  presence stores visits, the cut/copy shelf, and the Vimcp cursor and anchor.
-  Stable window/pane `uid` values live in each session; the session's `sequence`
-  allocates new ones. Old files get them on load.
+- **Visits belong to the instance.** Use `[`/`]` to cycle three lists of up to
+  20 panes: **last-visited**, **most-visited**, and **long-visited**. A pane
+  switch counts as one visit. Typing or hovering does not count. Long visits
+  add up the time between switches, regardless of visit count. Older panes
+  keep their counts and times after leaving the recent list. Manual reordering
+  applies only to the recent list and never moves panes in the tree.
+- Client presence stores visits, navigation tabs, the cut/copy shelf, and the
+  Vimcp cursor and anchor. Stable window/pane `uid` values live in each session.
+  The session's `sequence` allocates new ones. Old files get them on load.
 
 ### Vimcp and notifications
 
-Vimcp freezes the displayed cells, including panels. Entry never starts a
-selection. Inside Vimcp, `v` or Ctrl+Alt+D selects linear text across rows;
-Shift+V or Ctrl+Alt+V selects a rectangle. These are commands, not toggles.
-Changing shape keeps the original anchor. Escape clears a selection and keeps
-the cursor; another Escape returns to the unchanged view. Space still marks
-panes in native navigation; it does nothing in Vimcp. Press `y` to copy to
-**that viewer’s** terminal clipboard (OSC 52); the outer terminal must allow it.
-Resizing drops the snapshot.
+Ctrl+Alt+V freezes the whole displayed view, including panels.
+Ctrl+Alt+Shift+V does the same and starts a rectangular selection.
+Ctrl+Alt+Command+V uses only the focused pane or container tab's terminal
+output, including scrollback. It starts without a selection and falls back
+to whole-screen copy in navigation or another non-terminal surface. Use the
+movement keys, wheel, or Ctrl+Alt+Page Up/Down to move through terminal output.
 
-Drag across text to copy it on release, including in scrolled panes and
-terminal tabs. The view freezes when you press the mouse button, so new
-output does not change what you copy. Dragging a container's inner edge
-still resizes it.
+Inside Vimcp, `v` or Ctrl+Alt+D selects linear text; Shift+V or
+Ctrl+Alt+Shift+V selects a rectangle. Changing shape keeps the original
+anchor. Escape clears a selection and keeps the cursor. Another Escape
+returns to the unchanged view. Press `y` to copy to **that viewer’s**
+terminal clipboard (OSC 52); the outer terminal must allow it. Resizing drops
+the snapshot.
+
+Drag across text to copy it on release. The selection freezes the terminal
+output at button-down, so incoming output does not change what you copy.
+Holding the pointer at the top or bottom scrolls and extends the selection.
+Dragging a container's inner edge still resizes it.
 
 The default `mouse selection` handles both wheel and drag in the pane view.
 Old `mouse native` settings now do the same. To use the outer terminal's
@@ -604,6 +628,11 @@ keys {
     previous k up
     previous-tab "["
     next-tab "]"
+    nav-new-tab t
+    nav-close-tab T
+    nav-previous-tab "{" alt-left
+    nav-next-tab "}" alt-right
+    vimcp-terminal ctrl-alt-super-v
     previous-row shift-tab
     next-row tab
     insert i

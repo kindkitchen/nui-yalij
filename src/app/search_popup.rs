@@ -5,7 +5,7 @@ use super::{App, SessionScreens};
 use crate::{
     container::Scope,
     global_search::{self, Popup, Target},
-    keys, line_input, nav,
+    keys, line_input,
     panels::Surface,
     state::{Level, Place},
 };
@@ -165,12 +165,6 @@ impl App {
         let mut next = self.projection(Some(client));
         let mut panel = None;
         match target {
-            Target::Pane(place) => {
-                let Some(at) = place.resolve(&next, Level::Pane) else {
-                    return self.missing_target(client);
-                };
-                next.enter(at);
-            }
             Target::Tab(place) => {
                 let Some((session, _)) = place.resolve(&next) else {
                     return self.missing_target(client);
@@ -207,6 +201,12 @@ impl App {
                     .unwrap()
                     .start();
             }
+            target => {
+                let Some(at) = target.pane(&next) else {
+                    return self.missing_target(client);
+                };
+                next.enter(at);
+            }
         }
         self.dismiss_search(client);
         self.end_visual(client);
@@ -230,12 +230,15 @@ impl App {
                 .showing(&self.catalog.panels, Surface::Navigation)
                 .is_some()
             {
-                nav::open(&mut next);
+                let c = self.catalog.client_mut(client).unwrap();
+                if c.navigation.is_some() {
+                    next.navigation = c.navigation.clone();
+                } else {
+                    c.nav_tabs.open(&mut next);
+                }
             }
         }
-        self.commit(client, next)?;
-        self.visit_active(client);
-        Ok(())
+        self.commit(client, next)
     }
 
     fn missing_target(&mut self, client: u64) -> Result<(), String> {

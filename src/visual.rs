@@ -1,5 +1,12 @@
-//! Screen-space selection. Only cursor/anchor are state; the captured cells are runtime data.
-use crate::{global::check, kdl::node};
+//! Copy-mode geometry. The cursor and anchor are state; frozen terminal rows are not.
+use std::sync::Arc;
+
+use crate::{
+    global::check,
+    kdl::node,
+    runtime::{Mark, Screen, lock},
+    ui,
+};
 use ::kdl::KdlNode;
 use ratatui::{
     Frame,
@@ -104,8 +111,14 @@ impl Visual {
         (a.min(b)..=a.max(b)).contains(&(p.y, p.x))
     }
     pub fn text(&self, cells: &Buffer) -> Option<String> {
-        let a = self.anchor?;
+        self.anchor?;
         let mut lines = Vec::new();
+        self.collect(cells, &mut lines);
+        Some(lines.join("\n"))
+    }
+
+    fn collect(&self, cells: &Buffer, lines: &mut Vec<String>) {
+        let Some(a) = self.anchor else { return };
         let top = a.y.min(self.cursor.y).max(cells.area.y);
         let bottom =
             a.y.max(self.cursor.y)
@@ -127,21 +140,28 @@ impl Visual {
             }
             lines.push(line);
         }
-        Some(lines.join("\n"))
     }
+
     pub fn draw(&self, frame: &mut Frame, cells: &Buffer) {
-        let area = frame.area().intersection(cells.area);
+        self.draw_at(frame, cells, Position::new(cells.area.x, cells.area.y));
+    }
+
+    fn draw_at(&self, frame: &mut Frame, cells: &Buffer, at: Position) {
+        let area =
+            Rect::new(at.x, at.y, cells.area.width, cells.area.height).intersection(frame.area());
         let buffer = frame.buffer_mut();
         for y in area.y..area.bottom() {
+            let row = cells.area.y + (y - at.y);
             let mut x = area.x;
             while x < area.right() {
-                let end = glyph_end(cells[(x, y)].symbol(), x, area.right());
+                let col = cells.area.x + (x - at.x);
+                let end = glyph_end(cells[(col, row)].symbol(), col, col + (area.right() - x));
                 // A wide glyph is selected by either half, just as when copying.
-                let selected = (x..end).any(|x| self.contains(Position::new(x, y)));
-                let cursor = self.cursor.y == y && (x..end).contains(&self.cursor.x);
-                for col in x..end {
-                    let cell = &mut buffer[(col, y)];
-                    cell.clone_from(&cells[(col, y)]);
+                let selected = (col..end).any(|x| self.contains(Position::new(x, row)));
+                let cursor = self.cursor.y == row && (col..end).contains(&self.cursor.x);
+                for i in col..end {
+                    let cell = &mut buffer[(x + (i - col), y)];
+                    cell.clone_from(&cells[(i, row)]);
                     if selected {
                         cell.set_bg(Color::Blue).set_fg(Color::White);
                         cell.modifier.remove(Modifier::REVERSED);
@@ -150,12 +170,147 @@ impl Visual {
                         cell.modifier.insert(Modifier::REVERSED | Modifier::BOLD);
                     }
                 }
-                x = end;
+                x += end - col;
             }
         }
-        if area.contains(self.cursor) {
-            frame.set_cursor_position(self.cursor);
+        if cells.area.contains(self.cursor) {
+            let pos = Position::new(
+                at.x + (self.cursor.x - cells.area.x),
+                at.y + (self.cursor.y - cells.area.y),
+            );
+            if area.contains(pos) {
+                frame.set_cursor_position(pos);
+            }
         }
+    }
+}
+
+/// A terminal's history and live screen as they were when copy mode began.
+/// History rows are shared with the runtime, and only the rows being shown or
+/// copied are decoded. Cursor and anchor use document coordinates.
+pub struct Snapshot {
+    pub area: Rect,
+    screen: vt100::Screen,
+    history: Vec<Arc<str>>,
+    base: Mark,
+    live: u16,
+    initial: u16,
+    pub top: u16,
+}
+
+impl Snapshot {
+    pub fn capture(screen: &Screen, area: Rect, mark: Option<Mark>) -> Self {
+        let parser = lock(screen);
+        let screen = parser.screen();
+        let history = &parser.callbacks().history;
+        let keep = if screen.alternate_screen() {
+            0
+        } else {
+            u16::MAX - screen.size().0.get()
+        };
+        let rows = history.freeze_rows(usize::from(keep));
+        let base = history.mark(history.count() - rows.len() as u64);
+        let top = |mark| {
+            let view = history.viewport(screen, area.height, mark);
+            (rows.len().saturating_sub(view.history_offset()) as u16) + view.screen_top()
+        };
+        let live = top(None);
+        let initial = top(mark);
+        Self {
+            area,
+            screen: screen.clone(),
+            history: rows,
+            base,
+            live,
+            initial,
+            top: initial,
+        }
+    }
+
+    pub fn bounds(&self) -> Rect {
+        let rows = self.history.len() as u16 + self.screen.size().0.get();
+        Rect::new(0, 0, self.area.width, rows.max(self.area.height))
+    }
+
+    pub fn point(&self, pointer: Position) -> Position {
+        Position::new(
+            pointer.x.clamp(self.area.x, self.area.right() - 1) - self.area.x,
+            self.top + (pointer.y.clamp(self.area.y, self.area.bottom() - 1) - self.area.y),
+        )
+    }
+
+    fn max_top(&self) -> u16 {
+        self.bounds().height - self.area.height
+    }
+
+    pub fn scroll(&mut self, step: i16) -> bool {
+        let before = self.top;
+        self.top = before.saturating_add_signed(step).min(self.max_top());
+        self.top != before
+    }
+
+    pub fn reveal(&mut self, cursor: Position) {
+        let top = cursor.y.saturating_sub(self.area.height - 1);
+        self.top = self.top.clamp(top, cursor.y).min(self.max_top());
+    }
+
+    /// Keep a changed mouse-scroll position after releasing the selection.
+    pub fn bookmark(&self) -> Option<Option<Mark>> {
+        (self.top != self.initial)
+            .then(|| (self.top != self.live).then(|| self.base.advance(self.top)))
+    }
+
+    fn cells(&self, from: u16, height: u16) -> Buffer {
+        let area = Rect::new(0, from, self.area.width, height);
+        let mut buffer = Buffer::empty(area);
+        let kept = self.history.len() as u16;
+        let older = kept.saturating_sub(from).min(height);
+        let rows = self.history.iter().skip(usize::from(from)).map(Arc::as_ref);
+        ui::draw_rows(
+            &mut buffer,
+            Rect {
+                height: older,
+                ..area
+            },
+            rows,
+            false,
+        );
+        let screen_top = from.saturating_sub(kept);
+        if older < height && screen_top < self.screen.size().0.get() {
+            ui::draw_screen_at(
+                &mut buffer,
+                Rect {
+                    y: from + older,
+                    height: height - older,
+                    ..area
+                },
+                &self.screen,
+                false,
+                screen_top,
+            );
+        }
+        buffer
+    }
+
+    pub fn draw(&self, frame: &mut Frame, visual: &Visual) {
+        let cells = self.cells(self.top, self.area.height);
+        visual.draw_at(frame, &cells, Position::new(self.area.x, self.area.y));
+    }
+
+    pub fn text(&self, visual: &Visual) -> Option<String> {
+        let anchor = visual.anchor?;
+        let start = anchor.y.min(visual.cursor.y);
+        let end = anchor
+            .y
+            .max(visual.cursor.y)
+            .saturating_add(1)
+            .min(self.bounds().height);
+        let mut lines = Vec::new();
+        // Keep memory proportional to a small viewport, not to the selection size.
+        for from in (start..end).step_by(32) {
+            visual.collect(&self.cells(from, (end - from).min(32)), &mut lines);
+        }
+        Some(lines.join("\n"))
     }
 }
 
