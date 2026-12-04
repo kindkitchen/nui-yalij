@@ -2141,17 +2141,31 @@ fn shared_panes_keep_separate_scroll_positions_for_each_viewer() {
     tui.send("i=1; while [ $i -le 90 ]; do printf 'alpha-%03d\\n' \"$i\"; i=$((i+1)); done; printf 'A-LIVE-%d\\n' 123\r");
     observer.text_is("A-LIVE-123");
     tui.text_is("A-LIVE-123");
+    let alpha = |t: &Tui| {
+        t.rows()[2]
+            .trim()
+            .strip_prefix("alpha-")?
+            .parse::<u32>()
+            .ok()
+    };
+    let live = alpha(&tui).unwrap();
+    let old = live - 36;
     tui.send(&"\x1b[<64;5;4M".repeat(12));
-    tui.text_is("↑36/");
-    let old_row = tui.rows()[2].trim_end().to_owned();
-    assert!(old_row.contains("alpha-") && !tui.text().contains("A-LIVE-123"));
-    assert!(!observer.text().contains("↑36/"));
+    tui.wait("twelve notches move exactly 36 rows", |t| {
+        alpha(t) == Some(old)
+    });
+    assert!(!tui.text().contains("A-LIVE-123"));
+    assert_eq!(alpha(&observer), Some(live));
 
+    let outer_history = tui.history();
     observer.send("printf 'A-NEW-%d\\n' 456\r");
     observer.text_is("A-NEW-456");
-    tui.wait("anchor follows new output", |t| {
-        t.rows()[2].trim_end() == old_row && !t.text().contains("↑36/")
-    });
+    assert_eq!(alpha(&tui), Some(old));
+    assert_eq!(
+        tui.history(),
+        outer_history,
+        "don't scroll the outer terminal under a pinned view"
+    );
 
     tui.send(DIRECT_NAV);
     tui.text_is(" native ");
@@ -2160,14 +2174,24 @@ fn shared_panes_keep_separate_scroll_positions_for_each_viewer() {
     tui.prompt();
     tui.send("i=1; while [ $i -le 65 ]; do printf 'beta-%03d\\n' \"$i\"; i=$((i+1)); done; printf 'B-LIVE-%d\\n' 789\r");
     tui.text_is("B-LIVE-789");
+    let beta = |t: &Tui| {
+        t.rows()[2]
+            .trim()
+            .strip_prefix("beta-")?
+            .parse::<u32>()
+            .ok()
+    };
+    let beta_page = beta(&tui).unwrap() - u32::from(ROWS - 1);
     tui.send("\x1b[5;7~");
-    tui.text_is("↑29/");
+    tui.wait("Page Up uses the visible height", |t| {
+        beta(t) == Some(beta_page)
+    });
 
     tui.send(DIRECT_NAV);
     tui.text_is(" native ");
     tui.send("k\r");
     tui.wait("alpha returns to its bookmarked line", |t| {
-        t.rows()[2].trim_end() == old_row && !t.text().contains(" native ")
+        alpha(t) == Some(old) && !t.text().contains(" native ")
     });
     observer.text_is("A-NEW-456");
     tui.send("x");
@@ -2175,8 +2199,50 @@ fn shared_panes_keep_separate_scroll_positions_for_each_viewer() {
     tui.send(DIRECT_NAV);
     tui.text_is(" native ");
     tui.send("j\r");
-    tui.text_is("↑29/");
+    tui.wait("beta keeps its separate bookmark", |t| {
+        beta(t) == Some(beta_page)
+    });
     assert!(!tui.text().contains("B-LIVE-789"));
+}
+
+#[test]
+fn short_viewer_scrolls_by_three_rows_even_across_the_history_boundary() {
+    let home = Home::new("short-viewer");
+    let mut owner = Tui::start(&home, &[]);
+    owner.prompt();
+    let mut viewer = Tui::start(&home, &[]);
+    viewer.prompt();
+    viewer.resize(10, COLS);
+    let top = |t: &Tui| t.rows()[0].trim().parse::<u32>().ok();
+
+    owner.send("printf '\\033[3J\\033[2J\\033[H'; seq 1 28\r");
+    viewer.wait("live view of a taller screen with no history", |t| {
+        top(t) == Some(20)
+    });
+    viewer.send("\x1b[<64;5;4M");
+    viewer.wait("the wheel can reach earlier live rows", |t| {
+        top(t) == Some(17)
+    });
+    viewer.send("\x1b[<65;5;4M");
+    viewer.wait("back to live", |t| top(t) == Some(20));
+
+    owner.send("printf '\\033[3J\\033[2J\\033[H'; seq 101 150\r");
+    viewer.wait("live tail in the short view", |t| top(t) == Some(142));
+    owner.wait("live tail in the tall view", |t| top(t) == Some(122));
+    viewer.send("\x1b[5;7~");
+    viewer.wait("one page is nine rows here", |t| top(t) == Some(133));
+    for first in [130, 127, 124, 121, 118] {
+        viewer.send("\x1b[<64;5;4M");
+        viewer.wait("a three-row step", |t| top(t) == Some(first));
+    }
+    viewer.send("\x1b[<66;5;4M\x1b[<67;5;4M\x1b[<64;5;4m");
+    assert_eq!(top(&viewer), Some(118));
+    for first in [121, 124, 127, 130, 133] {
+        viewer.send("\x1b[<65;5;4M");
+        viewer.wait("a three-row step back", |t| top(t) == Some(first));
+    }
+    viewer.send("\x1b[6;7~");
+    viewer.wait("back to the live tail", |t| top(t) == Some(142));
 }
 
 #[test]
@@ -2196,15 +2262,24 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     tui.send("seq 1 100\r");
     let last = |t: &Tui| t.rows().iter().any(|r| r.starts_with("┃100"));
     tui.wait("the shell's output", last);
+    let top = |t: &Tui| {
+        t.rows()[2]
+            .strip_prefix('┃')?
+            .split_whitespace()
+            .next()?
+            .parse::<u32>()
+            .ok()
+    };
+    let live = top(&tui).unwrap();
     tui.send(&"\x1b[<64;5;10M".repeat(4));
     tui.wait("the wheel looks back", |t| {
-        t.text().contains("↑12/") && !last(t)
+        top(t) == Some(live - 12) && !last(t)
     });
     tui.send("\x1b[<65;5;10M");
-    tui.text_is("↑9/");
+    tui.wait("three rows forward", |t| top(t) == Some(live - 9));
     tui.send("x");
     tui.wait("typing shows the screen again", |t| {
-        !t.text().contains("↑9/") && t.rows().iter().any(|r| r.starts_with("┃$ x"))
+        top(t) == Some(live) && t.rows().iter().any(|r| r.starts_with("┃$ x"))
     });
     tui.send("\x15");
     // dragging the grip to the 55th column
@@ -2223,6 +2298,16 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
     other.wait("the size of the session", |t| {
         column(t, 54).matches('┃').count() == 28
     });
+    other.resize(18, COLS);
+    other.wait("the shorter container has its own live crop", |t| {
+        top(t) == Some(live + 8)
+    });
+    other.send("\x1b[5;7~");
+    other.wait(
+        "Page Up uses the 13 visible rows instead of the taller shell",
+        |t| top(t) == Some(live + 8 - 12),
+    );
+    assert_eq!(top(&tui), Some(live));
     // a program asking for the mouse gets the wheel, where it is inside
     tui.send("printf '\\033[?1000h\\033[?1006h'; cat\r");
     thread::sleep(Duration::from_millis(300));
@@ -2349,6 +2434,69 @@ fn prototype_vimcp_copies_cells_in_the_terminal_and_navigation() {
     tui.text_is(" native ");
     tui.send("\x1b");
     tui.view();
+}
+
+#[test]
+fn pane_drag_copies_the_screen_at_press_and_keeps_history_cells_intact() {
+    let home = Home::new("mouse-copy");
+    // Old starter files must work without edits. An explicit opt-out still
+    // leaves scrolling and selection to the outer terminal.
+    home.write(&home.config().join("decoration.kdl"), "mouse native\n");
+    home.write(&home.config().join("profiles/outer.kdl"), "mouse outer\n");
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.wait("mouse motion reports in a plain pane", |t| {
+        t.raw().contains("\x1b[?1002h")
+    });
+    let mut owner = Tui::start(&home, &["--profile", "outer"]);
+    owner.prompt();
+    owner.wait("the outer terminal can keep its own mouse", |t| {
+        t.raw().contains("\x1b[?1006l")
+    });
+
+    owner.send("printf '\\033[3J\\033[2J\\033[Habcdef\\n012345\\n'\r");
+    tui.wait("known cells at the top", |t| {
+        t.rows()[0].trim_end() == "abcdef"
+    });
+    let before = tui.history();
+    tui.send("\x1b[<0;2;1M");
+    owner.send(
+        "i=1; while [ $i -le 80 ]; do printf '%03d%104sWXY\\n' \"$i\" ''; i=$((i+1)); done\r",
+    );
+    owner.wait("new output reaches the other viewer", |t| {
+        t.rows()
+            .iter()
+            .any(|r| r.starts_with("080") && r.ends_with("WXY"))
+    });
+    assert_eq!(tui.rows()[0].trim_end(), "abcdef");
+    assert_eq!(tui.history(), before);
+    tui.send("\x1b[<32;3;2M\x1b[<0;3;2m");
+    tui.wait("a drag copies the cells shown when it began", |t| {
+        t.raw().contains("\x1b]52;c;YmNkZWYKMDEy\x07")
+    });
+    tui.wait("history export resumes", |t| {
+        t.history()
+            .iter()
+            .any(|r| r.starts_with("030") && r.ends_with("WXY"))
+    });
+
+    tui.send("\x1b[5;7~");
+    tui.wait("the first history row keeps its last columns", |t| {
+        t.rows()[0].ends_with("WXY")
+    });
+    tui.send("\x1b[<0;108;1M\x1b[<32;109;1M\x1b[<0;111;1m");
+    tui.wait(
+        "a release over the edge still copies the last three cells",
+        |t| t.raw().contains("\x1b]52;c;V1hZ\x07"),
+    );
+    tui.send("\x1b[6;7~");
+    tui.wait("leaving the drag still allows scrolling", |t| {
+        t.rows().iter().any(|r| r.starts_with("080"))
+    });
+
+    tui.send("\x1b[<0;2;1M\x1b[O");
+    owner.send("printf 'finished-%d\\n' 123\r");
+    tui.text_is("finished-123");
 }
 
 #[test]

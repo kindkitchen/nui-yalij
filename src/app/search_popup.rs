@@ -33,11 +33,10 @@ impl App {
                     {
                         self.catalog.client_mut(client).unwrap().pane_search =
                             Some(Popup::new(origin));
+                        self.cancel_pointer(client);
                         let outer = self.outer.entry(client).or_default();
                         outer.escapes.reset();
                         outer.pending_back = None;
-                        outer.drag = None;
-                        outer.resize = None;
                         self.refresh_search(client, true);
                     }
                 }

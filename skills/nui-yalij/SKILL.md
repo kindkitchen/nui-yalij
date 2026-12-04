@@ -178,7 +178,7 @@ the terminal does not forward Ctrl+Alt+Command+Space.
 ### Other settings
 
 - `native-columns 2 3 4 5 10`: relative widths for sessions, workspaces, windows, panes and preview.
-- `mouse native` leaves the plain view to the outer terminal. `mouse selection` also captures plain-view drags for automatic copy.
+- `mouse selection` handles wheel scrolling and drag-to-copy. Old `mouse native` settings do the same. Use `mouse outer` to leave the mouse to the outer terminal in the plain view.
 - `commands { panel t; }`: shell command names, available only inside panes.
   A command with no names disables it. Names are plain file names, not paths.
 - `theme`: only `accent`, `active`, `muted`, `notice`, `error`, with valid
@@ -257,14 +257,16 @@ to type; Esc returns to normal without hiding the tab. Only the focused row
 has a heavy colored rule and a reversed tab. In insert mode its rule ends
 with `INSERT`, and the frame takes the `active` color. The session saves the
 focused row, selected tabs, and their modes. Tabs keep running when hidden or
-when a client disconnects. The wheel scrolls tab output for that viewer.
+when a client disconnects. The wheel and Ctrl+Alt+Page Up/Down scroll tab
+output for that viewer. Page keys use the height of the visible tab.
 Dragging the inner edge resizes the container in the session file; the catalog
 size stays the default.
 
 Ctrl+Alt+V enters Vimcp with no selection. Move with hjkl/arrows. Select
 linear text with `v` or Ctrl+Alt+D, or a rectangle with Shift+V or Ctrl+Alt+V.
-Repeating the command keeps the anchor. Press `y` to copy. Dragging copies on
-release. Escape clears the selection first, then leaves Vimcp.
+Repeating the command keeps the anchor. Press `y` to copy. Dragging freezes
+the displayed text and copies it on release, even in a scrolled pane or tab.
+Escape clears the selection first, then leaves Vimcp.
 
 Normal `pi` and `noopi` launches inside panes load the bundled notice adapter.
 `nui-yalij pi-extension` prints its source. Each settled run shows a clickable

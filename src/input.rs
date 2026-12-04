@@ -311,20 +311,15 @@ fn sequence(body: &[u8], last: u8) -> Option<Input> {
             let flags = number(0, 0)?;
             let column = u16::try_from(number(1, 0)?.checked_sub(1)?).ok()?;
             let row = u16::try_from(number(2, 0)?.checked_sub(1)?).ok()?;
-            let kind = if flags & 64 != 0 {
-                if flags & 1 == 0 {
-                    MouseEventKind::ScrollUp
-                } else {
-                    MouseEventKind::ScrollDown
-                }
-            } else if flags & 3 != 0 {
-                return None;
-            } else if last == b'm' {
-                MouseEventKind::Up(MouseButton::Left)
-            } else if flags & 32 != 0 {
-                MouseEventKind::Drag(MouseButton::Left)
-            } else {
-                MouseEventKind::Down(MouseButton::Left)
+            // Ignore sideways trackpad scroll and wheel releases. Neither
+            // should move a vertical viewport.
+            let kind = match (flags & !(4 | 8 | 16), last) {
+                (64, b'M') => MouseEventKind::ScrollUp,
+                (65, b'M') => MouseEventKind::ScrollDown,
+                (0, b'M') => MouseEventKind::Down(MouseButton::Left),
+                (32, b'M') => MouseEventKind::Drag(MouseButton::Left),
+                (0, b'm') => MouseEventKind::Up(MouseButton::Left),
+                _ => return None,
             };
             Some(Input::Event(Event::Mouse(MouseEvent {
                 kind,
@@ -585,6 +580,24 @@ mod tests {
         assert!(!decoder.pending());
         assert_eq!(keys(&mut decoder, b"\x1b\x1b"), ["esc"]);
         assert_eq!(decoder.flush().len(), 1);
+    }
+
+    #[test]
+    fn only_vertical_wheel_presses_move_the_view() {
+        use crossterm::event::{MouseEvent, MouseEventKind::*};
+
+        let mut decoder = Decoder::default();
+        let inputs =
+            decoder.feed(b"\x1b[<66;5;4M\x1b[<67;5;4M\x1b[<64;5;4m\x1b[<68;5;4M\x1b[<65;5;4M");
+        assert_eq!(
+            inputs,
+            [ScrollUp, ScrollDown].map(|kind| Input::Event(Event::Mouse(MouseEvent {
+                kind,
+                column: 4,
+                row: 3,
+                modifiers: KeyModifiers::NONE,
+            })))
+        );
     }
 
     #[test]

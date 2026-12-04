@@ -6,8 +6,8 @@ use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
     style::{Color, Modifier},
-    text::Line,
 };
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Visual {
@@ -67,10 +67,12 @@ impl Visual {
         })
     }
     pub fn point(&mut self, p: Position, area: Rect) {
-        self.cursor = Position::new(
-            p.x.min(area.right().saturating_sub(1)),
-            p.y.min(area.bottom().saturating_sub(1)),
-        );
+        if !area.is_empty() {
+            self.cursor = Position::new(
+                p.x.clamp(area.x, area.right() - 1),
+                p.y.clamp(area.y, area.bottom() - 1),
+            );
+        }
     }
     pub fn step(&mut self, x: i16, y: i16, area: Rect) {
         self.point(
@@ -104,20 +106,21 @@ impl Visual {
     pub fn text(&self, cells: &Buffer) -> Option<String> {
         let a = self.anchor?;
         let mut lines = Vec::new();
-        for y in a.y.min(self.cursor.y)
-            ..=a.y
-                .max(self.cursor.y)
-                .min(cells.area.bottom().saturating_sub(1))
-        {
+        let top = a.y.min(self.cursor.y).max(cells.area.y);
+        let bottom =
+            a.y.max(self.cursor.y)
+                .saturating_add(1)
+                .min(cells.area.bottom());
+        for y in top..bottom {
             let mut line = String::new();
             let mut x = cells.area.x;
             while x < cells.area.right() {
                 let symbol = cells[(x, y)].symbol();
-                let width = (Line::raw(symbol).width() as u16).max(1);
-                if (x..x.saturating_add(width)).any(|x| self.contains(Position::new(x, y))) {
+                let end = glyph_end(symbol, x, cells.area.right());
+                if (x..end).any(|x| self.contains(Position::new(x, y))) {
                     line.push_str(symbol);
                 }
-                x = x.saturating_add(width);
+                x = end;
             }
             if !self.block {
                 line.truncate(line.trim_end_matches(' ').len());
@@ -128,21 +131,36 @@ impl Visual {
     }
     pub fn draw(&self, frame: &mut Frame, cells: &Buffer) {
         let area = frame.area().intersection(cells.area);
+        let buffer = frame.buffer_mut();
         for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                let p = Position::new(x, y);
-                let cell = &mut frame.buffer_mut()[p];
-                cell.clone_from(&cells[p]);
-                if self.contains(p) {
-                    cell.set_bg(Color::Blue).set_fg(Color::White);
+            let mut x = area.x;
+            while x < area.right() {
+                let end = glyph_end(cells[(x, y)].symbol(), x, area.right());
+                // A wide glyph is selected by either half, just as when copying.
+                let selected = (x..end).any(|x| self.contains(Position::new(x, y)));
+                let cursor = self.cursor.y == y && (x..end).contains(&self.cursor.x);
+                for col in x..end {
+                    let cell = &mut buffer[(col, y)];
+                    cell.clone_from(&cells[(col, y)]);
+                    if selected {
+                        cell.set_bg(Color::Blue).set_fg(Color::White);
+                        cell.modifier.remove(Modifier::REVERSED);
+                    }
+                    if cursor {
+                        cell.modifier.insert(Modifier::REVERSED | Modifier::BOLD);
+                    }
                 }
-                if p == self.cursor {
-                    cell.modifier.insert(Modifier::REVERSED | Modifier::BOLD);
-                }
+                x = end;
             }
         }
-        frame.set_cursor_position(self.cursor);
+        if area.contains(self.cursor) {
+            frame.set_cursor_position(self.cursor);
+        }
     }
+}
+
+fn glyph_end(symbol: &str, x: u16, right: u16) -> u16 {
+    x.saturating_add((symbol.width() as u16).max(1)).min(right)
 }
 
 /// OSC 52 writes to this viewer's clipboard, never to the server's desktop.
@@ -184,5 +202,17 @@ mod tests {
         assert!(v.text(&b).is_none());
         assert!(!v.cancel());
         assert_eq!(clipboard("ab"), b"\x1b]52;c;YWI=\x07");
+    }
+
+    #[test]
+    fn selecting_the_second_half_of_a_wide_cell_highlights_the_glyph() {
+        let mut b = Buffer::empty(Rect::new(0, 0, 6, 1));
+        b.set_string(0, 0, "ab猫d", Color::White);
+        let mut v = Visual::new(Position::new(3, 0));
+        v.select(false);
+        assert_eq!(v.text(&b).as_deref(), Some("猫"));
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(6, 1)).unwrap();
+        let frame = t.draw(|f| v.draw(f, &b)).unwrap();
+        assert_eq!(frame.buffer[(2, 0)].bg, Color::Blue);
     }
 }

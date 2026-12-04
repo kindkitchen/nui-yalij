@@ -31,8 +31,8 @@ fn template(global: bool) -> String {
 // Layers: global -> profile (--profile NAME) -> session decoration.kdl.
 $KEYS
 native-columns 2 3 4 5 10
-// Use selection for drag-to-copy in the plain terminal as well as in a panel.
-mouse native
+// Use outer to leave plain-view mouse input to the outer terminal.
+mouse selection
 // Milliseconds, 0 disables that gesture. Both OPEN navigation, never toggle it.
 gestures double-escape-ms=300 hold-escape-ms=600
 commands {

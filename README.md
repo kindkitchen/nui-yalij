@@ -216,9 +216,10 @@ Default keys (overridable by decoration):
 | terminal tab, insert | Esc | Return to normal mode, keeping the terminal in view |
 | terminal tab, normal | a / r / x / s | Add / rename / remove / stop the selected tab |
 | terminal tab, normal | K / J or d then p / P | Reorder, or cut and paste after / before another tab in this row |
-| terminal tab | mouse wheel | Scroll output back; typing returns to the bottom |
+| terminal tab | wheel / Ctrl+Alt+Page Up or Page Down | Scroll output; typing returns to live |
 | containers | drag the inner edge | Resize it; the attached session keeps the size |
 | view       | wheel / Ctrl+Alt+Page Up or Page Down | Scroll this pane’s history |
+| view, containers, Vimcp | drag across text | Copy the displayed text on release |
 | view       | enter       | Restart the focused stopped/exited terminal |
 | navigation | [ / ]       | Show the previous/next representation |
 | navigation | h/l, ←/→    | Focus the section left/right |
@@ -515,10 +516,16 @@ panes in native navigation; it does nothing in Vimcp. Press `y` to copy to
 **that viewer’s** terminal clipboard (OSC 52); the outer terminal must allow it.
 Resizing drops the snapshot.
 
-Dragging across cells copies on mouse release in Vimcp and panels. Set
-`mouse selection` for drag-to-copy in the pane view too. With the default
-`mouse native`, the wheel scrolls the pane under the pointer. To select with
-the outer terminal, hold its mouse override key (usually Shift) or use Vimcp.
+Drag across text to copy it on release, including in scrolled panes and
+terminal tabs. The view freezes when you press the mouse button, so new
+output does not change what you copy. Dragging a container's inner edge
+still resizes it.
+
+The default `mouse selection` handles both wheel and drag in the pane view.
+Old `mouse native` settings now do the same. To use the outer terminal's
+selection or scrollback instead, hold its mouse override key (usually Shift)
+or set `mouse outer` to leave the mouse to it in the plain view. The keyboard
+scroll shortcuts and Vimcp still work with `mouse outer`.
 
 Pi and Noopi completion notices appear at the top right for eight seconds each.
 If several arrive at once, they queue. A click dismisses the notice and focuses
@@ -688,11 +695,15 @@ client asks the terminal around it on attach, giving everything back on exit:
   focused.
 - **History:** the main screen keeps 10,000 rows per terminal. Each viewer
   scrolls each pane independently, even when two panes show the same terminal.
-  New output does not move a scrolled view. Typing or pasting into the pane
-  returns that viewer to the bottom. The wheel still goes to a program that
-  asks for it, or sends arrows on its alternate screen. The focused terminal's
-  history also goes to the outer terminal, so its find still works. A program
-  clearing history (`CSI 3 J`) clears the pane and the outer history.
+  The wheel moves three rows at a time. Page keys use the height you see,
+  even when another viewer owns a larger terminal. A small mark on the right
+  shows your scroll position without replacing any text. New output does not
+  move a scrolled view. Typing or pasting returns that viewer to live output.
+  At the live screen, the wheel goes to a program that asks for it, or sends
+  arrows on its alternate screen. The focused terminal's history also goes
+  to the outer terminal for search. It waits while that pane is scrolled back
+  or while you select text. Clearing history (`CSI 3 J`) also clears the outer
+  history.
 
 The client draws on the main screen of the terminal around: attaching, what
 the screen showed scrolls into the history; detaching clears the screen and

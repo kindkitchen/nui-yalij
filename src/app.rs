@@ -13,7 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ratatui::crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::{
+    crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    layout::{Position, Rect},
+};
 
 use crate::{
     config::{self, Edit, Mode, Stamp},
@@ -28,7 +31,7 @@ use crate::{
     nav,
     panels::{Panel, Panels, Surface},
     plugin::{ClientContext, Plugins},
-    runtime::{Effect, Mark, Palette, Runtime, Screen, Screens, lock},
+    runtime::{Effect, Mark, Palette, Runtime, Screen, Screens, Scroll, lock},
     session::SessionServer,
     state::{Fact, Level, Location, Nui, Place, Session, StateRepresentation, Status},
     store::{Store, suffixed},
@@ -83,10 +86,10 @@ struct Outer {
     editor: Option<Editor>,
     welcome: HashMap<Place, (String, String)>,
     glass: Option<ratatui::buffer::Buffer>,
-    drag: Option<(ratatui::layout::Position, bool)>,
+    drag: Option<(Position, bool)>,
     resize: Option<Resize>,
-    mouse_drag: Option<bool>,
-    panes: Vec<(ratatui::layout::Rect, Place)>,
+    mouse: Option<MouseReports>,
+    panes: Vec<(Rect, Place)>,
     scrolls: HashMap<Place, Mark>,
     tab_scrolls: HashMap<(u64, u64), Mark>,
     search_results: Results,
@@ -108,6 +111,14 @@ struct Editor {
     id: u64,
     draft: Edit,
     suspended: bool,
+    scroll: Option<Mark>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MouseReports {
+    Off,
+    Wheel,
+    Drag,
 }
 
 /// A container dragged by its grip. Its session keeps the size on release.
@@ -119,14 +130,14 @@ struct Resize {
 }
 
 impl Outer {
-    fn mouse_reports(&mut self, drag: bool, switched: bool) {
-        if self.mouse_drag != Some(drag) || switched {
-            self.bytes.extend_from_slice(if drag {
-                b"\x1b[?1000l\x1b[?1002h\x1b[?1006h"
-            } else {
-                b"\x1b[?1002l\x1b[?1000h\x1b[?1006h"
+    fn mouse_reports(&mut self, mode: MouseReports, switched: bool) {
+        if self.mouse != Some(mode) || switched {
+            self.bytes.extend_from_slice(match mode {
+                MouseReports::Off => b"\x1b[?1000l\x1b[?1002l\x1b[?1006l",
+                MouseReports::Wheel => b"\x1b[?1002l\x1b[?1000h\x1b[?1006h",
+                MouseReports::Drag => b"\x1b[?1000l\x1b[?1002h\x1b[?1006h",
             });
-            self.mouse_drag = Some(drag);
+            self.mouse = Some(mode);
         }
     }
 }
@@ -253,9 +264,7 @@ impl App {
             .max()
             .unwrap_or(0);
         let next_session = maximum.max(catalog.sessions.iter().copied().max().unwrap_or(0)) + 1;
-        // drawn inside the view, they keep what scrolled away themselves
-        let mut shells = Runtime::new(events.clone(), (24, 80));
-        shells.scrollback = crate::runtime::HISTORY;
+        let shells = Runtime::new(events.clone(), (24, 80));
         let mut app = App {
             catalog,
             store,
@@ -1061,6 +1070,7 @@ impl App {
                         .and_then(|peer| peer.render.as_mut())
                     {
                         render.resize(rows, cols)?;
+                        self.cancel_pointer(id);
                         self.end_visual(id);
                     }
                     self.dirty = true;
@@ -1071,6 +1081,7 @@ impl App {
                     outer.unfocused = input == Input::FocusLost;
                     if outer.unfocused {
                         outer.escapes.reset();
+                        self.cancel_pointer(id);
                     }
                     self.dirty = true;
                 }
@@ -1280,7 +1291,7 @@ impl App {
         }
     }
 
-    fn begin_visual(&mut self, id: u64, point: ratatui::layout::Position) {
+    fn begin_visual(&mut self, id: u64, point: Position) {
         let Some(render) = self.peers.get(&id).and_then(|p| p.render.as_ref()) else {
             return;
         };
@@ -1306,6 +1317,15 @@ impl App {
         self.dirty = true;
     }
 
+    /// Drop a missed release without leaving a temporary selection or resize active.
+    fn cancel_pointer(&mut self, client: u64) {
+        let outer = self.outer.entry(client).or_default();
+        self.dirty |= outer.resize.take().is_some();
+        if let Some((_, false)) = outer.drag.take() {
+            self.end_visual(client);
+        }
+    }
+
     fn copy_visual(&mut self, id: u64) {
         if let Some(v) = self.catalog.client(id).and_then(|c| c.visual.as_ref())
             && let Some(o) = self.outer.get_mut(&id)
@@ -1325,7 +1345,7 @@ impl App {
         {
             return Ok(());
         }
-        let p = ratatui::layout::Position::new(m.column, m.row);
+        let mut p = Position::new(m.column, m.row);
         let Some(area) = self
             .peers
             .get(&id)
@@ -1335,24 +1355,39 @@ impl App {
             return Ok(());
         };
         if !area.contains(p) {
-            return Ok(());
+            if area.is_empty() || !matches!(m.kind, Drag(Left) | Up(Left)) {
+                return Ok(());
+            }
+            // A release reported past an edge still finishes the gesture.
+            p.x = p.x.clamp(area.x, area.right() - 1);
+            p.y = p.y.clamp(area.y, area.bottom() - 1);
         }
         if let Some(editor) = self.editor_terminal(id) {
             if matches!(m.kind, ScrollUp | ScrollDown) {
-                self.dirty |= self.shells.wheel(editor, m.kind == ScrollUp, (p.x, p.y));
+                let tab = self.outer.get_mut(&id).unwrap().editor.as_mut().unwrap();
+                let wheel = Scroll::Wheel {
+                    up: m.kind == ScrollUp,
+                    at: (p.x - area.x, p.y - area.y),
+                };
+                let next = self.shells.scroll(editor, area.height, tab.scroll, wheel);
+                self.dirty |= next != tab.scroll;
+                tab.scroll = next;
             }
             return Ok(());
         }
         match m.kind {
-            ScrollUp | ScrollDown => self.wheel(id, area, p, m.kind == ScrollUp),
+            ScrollUp | ScrollDown => {
+                self.wheel(id, area, p, m.kind == ScrollUp);
+                return Ok(());
+            }
             Down(Left) => {
-                // a release missed outside the screen ends a drag too
-                self.outer.entry(id).or_default().resize = None;
+                self.cancel_pointer(id);
+                let was = self.catalog.client(id).is_some_and(|c| c.visual.is_some());
                 let toast = self
                     .outer
                     .get(&id)
                     .and_then(|o| o.notices.current())
-                    .filter(|t| t.expires > Instant::now() && t.area(area).contains(p));
+                    .filter(|t| !was && t.expires > Instant::now() && t.area(area).contains(p));
                 if let Some(t) = toast {
                     let source = t.source;
                     self.outer.entry(id).or_default().notices.dismiss();
@@ -1374,16 +1409,17 @@ impl App {
                     return Ok(());
                 }
                 if let Some(panel) = self.grip(id, area, p) {
-                    let outer = self.outer.entry(id).or_default();
-                    outer.drag = None;
-                    outer.resize = Some(Resize {
+                    self.outer.entry(id).or_default().resize = Some(Resize {
                         panel: panel.name,
                         from: p,
                         percent: None,
                     });
                     return Ok(());
                 }
-                let was = self.catalog.client(id).is_some_and(|c| c.visual.is_some());
+                if !was {
+                    // The cells at button-down are the ones the user saw.
+                    self.begin_visual(id, p);
+                }
                 self.outer.entry(id).or_default().drag = Some((p, was));
             }
             Drag(Left) | Up(Left) if self.outer.get(&id).is_some_and(|o| o.resize.is_some()) => {
@@ -1405,23 +1441,21 @@ impl App {
                 let Some((start, was)) = self.outer.entry(id).or_default().drag else {
                     return Ok(());
                 };
-                if start != p || matches!(m.kind, Drag(_)) {
-                    if self.catalog.client(id).is_some_and(|c| c.visual.is_none()) {
-                        self.begin_visual(id, start);
-                    }
+                let released = matches!(m.kind, Up(_));
+                if start != p || !released {
                     if let Some(v) = self.catalog.client_mut(id).and_then(|c| c.visual.as_mut()) {
                         v.anchor = Some(start);
                         v.point(p, area);
                     }
-                    if matches!(m.kind, Up(_)) {
+                    if released {
                         self.copy_visual(id);
-                        if !was {
-                            self.end_visual(id);
-                        }
                     }
                 }
-                if matches!(m.kind, Up(_)) {
+                if released {
                     self.outer.entry(id).or_default().drag = None;
+                    if !was {
+                        self.end_visual(id);
+                    }
                 }
             }
             _ => {}
@@ -1483,13 +1517,11 @@ impl App {
 
     /// Over a container, the wheel belongs to its shell. Otherwise it
     /// bookmarks the pane under the mouse, independently for each viewer.
-    fn wheel(
-        &mut self,
-        client: u64,
-        area: ratatui::layout::Rect,
-        p: ratatui::layout::Position,
-        up: bool,
-    ) {
+    fn wheel(&mut self, client: u64, area: Rect, p: Position, up: bool) {
+        let wheel_at = |area: Rect| Scroll::Wheel {
+            up,
+            at: (p.x - area.x, p.y - area.y),
+        };
         if let Some((panel, at)) = self.panel_at(client, area, p) {
             let session = self.catalog.client(client).unwrap().session;
             let state = &self.owners[&session].state;
@@ -1505,13 +1537,7 @@ impl App {
                             .and_then(|scope| container.tabs(scope))
                             .and_then(Tabs::selected)
                     {
-                        self.wheel_tab(
-                            client,
-                            session,
-                            tab.terminal,
-                            up,
-                            (p.x - body.x, p.y - body.y),
-                        );
+                        self.scroll_tab(client, session, tab.terminal, body.height, wheel_at(body));
                         break;
                     }
                 }
@@ -1533,22 +1559,10 @@ impl App {
         else {
             return;
         };
-        let delta = crate::runtime::WHEEL as isize * if up { 1 } else { -1 };
-        self.scroll_pane(
-            client,
-            place,
-            delta,
-            Some((up, (p.x - area.x, p.y - area.y))),
-        );
+        self.scroll_pane(client, place, area.height, wheel_at(area));
     }
 
-    fn scroll_pane(
-        &mut self,
-        client: u64,
-        place: Place,
-        delta: isize,
-        wheel: Option<(bool, (u16, u16))>,
-    ) {
+    fn scroll_pane(&mut self, client: u64, place: Place, height: u16, input: Scroll) {
         let Some(owner) = self.owners.get(&place.session) else {
             return;
         };
@@ -1564,7 +1578,7 @@ impl App {
         };
         let outer = self.outer.entry(client).or_default();
         let mark = outer.scrolls.get(&place).copied();
-        let next = owner.runtime.scroll(pane.terminal, mark, delta, wheel);
+        let next = owner.runtime.scroll(pane.terminal, height, mark, input);
         if let Some(next) = next {
             outer.scrolls.insert(place, next);
             outer.welcome.remove(&place);
@@ -1654,6 +1668,7 @@ impl App {
     }
 
     fn open_editor(&mut self, client: u64) -> Result<(), String> {
+        self.cancel_pointer(client);
         if let Some(outer) = self.outer.get_mut(&client)
             && let Some(editor) = &mut outer.editor
         {
@@ -1689,11 +1704,10 @@ impl App {
             id,
             draft,
             suspended: false,
+            scroll: None,
         });
         outer.escapes.reset();
         outer.pending_back = None;
-        outer.drag = None;
-        outer.resize = None;
         self.dirty = true;
         Ok(())
     }
@@ -1738,7 +1752,13 @@ impl App {
         }
         if let Some(id) = self.editor_terminal(client) {
             if key.kind != KeyEventKind::Release {
-                self.shells.reset_scroll(id);
+                self.outer
+                    .get_mut(&client)
+                    .unwrap()
+                    .editor
+                    .as_mut()
+                    .unwrap()
+                    .scroll = None;
                 self.shells
                     .write(id, &keys::encode(&key, self.shells.keys(id)));
                 self.dirty = true;
@@ -1993,21 +2013,20 @@ impl App {
             && (decoration.binds("scroll-up", &notation)
                 || decoration.binds("scroll-down", &notation))
         {
-            let outer = self.outer.entry(client).or_default();
-            let rows = outer
+            if let Some((area, _)) = self.outer[&client]
                 .panes
                 .iter()
                 .find(|(_, at)| at == &place)
-                .map_or(24, |(area, _)| area.height)
-                .saturating_sub(1)
-                .max(1);
-            let delta = isize::try_from(rows).unwrap()
-                * if decoration.binds("scroll-up", &notation) {
-                    1
-                } else {
-                    -1
-                };
-            self.scroll_pane(client, place, delta, None);
+            {
+                self.scroll_pane(
+                    client,
+                    place,
+                    area.height,
+                    Scroll::Page {
+                        up: decoration.binds("scroll-up", &notation),
+                    },
+                );
+            }
             return Ok(());
         }
         // plugin keys of navigation act on the native representation
@@ -2134,7 +2153,13 @@ impl App {
             return Ok(());
         }
         if let Some(id) = self.editor_terminal(client) {
-            self.shells.reset_scroll(id);
+            self.outer
+                .get_mut(&client)
+                .unwrap()
+                .editor
+                .as_mut()
+                .unwrap()
+                .scroll = None;
             self.shells.paste(id, text);
             self.dirty = true;
             return Ok(());
@@ -2428,15 +2453,6 @@ impl App {
             let Ok((_, decoration)) = self.decoration(client, Some(Surface::Navigation)) else {
                 continue;
             };
-            let (switched, more) = match self.watch(client, &nui, &mut render) {
-                Ok(watched) => watched,
-                Err(error) => {
-                    eprintln!("client {client}: render: {error}");
-                    self.disconnect(client);
-                    continue;
-                }
-            };
-            waiting |= more;
             let containers = self.panels(client);
             let c = self.catalog.client(client).unwrap();
             let base_session = c.session;
@@ -2455,6 +2471,7 @@ impl App {
                     .layout(name, container)
                     .unwrap_or_else(|| layout::tabs(container))
             };
+            let switched;
             let result = {
                 let root = Location {
                     session: nui.attached,
@@ -2518,6 +2535,16 @@ impl App {
                     owners: &self.owners,
                 };
                 let outer = self.outer.entry(client).or_default();
+                let (screen, more) = match Self::watch(c, &nui, &screens, outer, &mut render) {
+                    Ok(watched) => watched,
+                    Err(error) => {
+                        eprintln!("client {client}: render: {error}");
+                        self.disconnect(client);
+                        continue;
+                    }
+                };
+                switched = screen;
+                waiting |= more;
                 if c.visual.is_none() {
                     outer.glass = None;
                 } else if outer.glass.is_none() {
@@ -2529,7 +2556,14 @@ impl App {
                     || c.direct.is_some()
                     || c.pane_search.is_some()
                     || c.overlays.front().is_some();
-                outer.mouse_reports(reports, switched.is_some());
+                outer.mouse_reports(
+                    if reports {
+                        MouseReports::Drag
+                    } else {
+                        MouseReports::Off
+                    },
+                    switched.is_some(),
+                );
                 outer.panes = scene
                     .panes
                     .iter()
@@ -2539,7 +2573,9 @@ impl App {
                     .collect();
                 render.draw(|frame| {
                     let searching = c.pane_search.is_some();
-                    if let Some(surface) = c.direct {
+                    if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {
+                        v.draw(frame, glass);
+                    } else if let Some(surface) = c.direct {
                         let area = frame.area();
                         match surface {
                             Surface::Navigation => ui::navigation_in(
@@ -2665,10 +2701,9 @@ impl App {
                             }
                         }
                     }
-                    if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {
-                        v.draw(frame, glass);
-                    }
-                    if let Some(toast) = outer.notices.current() {
+                    if c.visual.is_none()
+                        && let Some(toast) = outer.notices.current()
+                    {
                         toast.draw(frame);
                     }
                     if let Some(popup) = &c.pane_search {
@@ -2729,10 +2764,11 @@ impl App {
                             .unwrap_or_default(),
                     )
                 });
+            let mark = self.outer[&client].editor.as_ref().and_then(|e| e.scroll);
             render
                 .draw(|frame| {
                     if let Some(screen) = self.shells.screen(id) {
-                        ui::panel_terminal(frame, frame.area(), screen, search.is_none());
+                        ui::panel_terminal(frame, frame.area(), screen, search.is_none(), mark);
                     }
                     if let Some((popup, nui, decoration)) = &search {
                         let screens = SessionScreens {
@@ -2750,9 +2786,8 @@ impl App {
                     }
                 })
                 .map_err(|error| error.to_string())?;
-            let searching = search.is_some();
             let outer = self.outer.entry(client).or_default();
-            outer.mouse_reports(searching, switched);
+            outer.mouse_reports(MouseReports::Wheel, switched);
             let mut bytes = std::mem::take(&mut outer.bytes);
             bytes.extend(render.take());
             if let Some(peer) = self.peers.get_mut(&client) {
@@ -2778,16 +2813,21 @@ impl App {
     /// around reach it. Returns the screen switched to, and whether more of
     /// the history waits.
     fn watch(
-        &mut self,
-        client: u64,
+        client: &Client,
         nui: &Nui,
+        screens: &impl Screens,
+        outer: &mut Outer,
         render: &mut Render,
     ) -> Result<(Option<bool>, bool), String> {
-        let watched = nui
-            .location()
-            .and_then(|at| Some((nui.sessions.get(at.session)?.id, nui.pane(at)?.terminal)));
+        // Forwarding history physically scrolls the outer terminal. Don't do
+        // that (or switch screens) while the viewer is selecting text.
+        if client.visual.is_some() {
+            return Ok((None, false));
+        }
+        let at = nui.location();
+        let watched = at.and_then(|at| Some((at.session, nui.pane(at)?.terminal)));
         let parser = watched
-            .and_then(|(session, terminal)| self.owners.get(&session)?.runtime.screen(terminal))
+            .and_then(|(session, terminal)| screens.screen_at(session, terminal))
             .map(|screen| lock(screen));
         let alternate = parser
             .as_ref()
@@ -2801,7 +2841,17 @@ impl App {
             return Ok((switched, false));
         };
         let history = &parser.callbacks().history;
-        let seen = &mut self.outer.entry(client).or_default().seen;
+        if client.direct.is_none()
+            && let Some(place) = at.and_then(|at| Place::at(nui, Level::Pane, at))
+            && outer
+                .scrolls
+                .get(&place)
+                .is_some_and(|m| history.has_mark(*m))
+        {
+            return Ok((switched, false));
+        }
+        let watched = (nui.sessions[watched.0].id, watched.1);
+        let seen = &mut outer.seen;
         let (cleared, after, rows) = history.since(seen.get(&watched).copied());
         if cleared {
             render.forget();

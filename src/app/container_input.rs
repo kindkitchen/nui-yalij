@@ -9,7 +9,7 @@ use crate::{
     decoration::Decoration,
     keys, line_input,
     panels::Panel,
-    runtime::{WHEEL, lock},
+    runtime::Scroll,
     state::{Fact, Nui, Operation, Status},
 };
 
@@ -131,19 +131,26 @@ impl App {
                 .terminal(tab.terminal)
                 .is_some_and(|t| t.status == Status::Running);
             if d.binds("scroll-up", notation) || d.binds("scroll-down", notation) {
-                let rows = self.owners[&id]
-                    .runtime
-                    .screen(tab.terminal)
-                    .map_or(24, |s| {
-                        lock(s).screen().size().0.get().saturating_sub(1).max(1)
-                    });
-                let delta = rows as isize
-                    * if d.binds("scroll-up", notation) {
-                        1
-                    } else {
-                        -1
-                    };
-                self.scroll_tab(client, id, tab.terminal, delta, None);
+                let panels = self.panels(client);
+                if let Some(panel) = panels.named(&panel.name)
+                    && let Some(render) = self.peers[&client].render.as_ref()
+                {
+                    let row = scope.row();
+                    let rows =
+                        crate::ui::container_rows(panel.area(render.cells().area), panel, row);
+                    let body = crate::ui::terminal_body(rows[row as usize]);
+                    if !body.is_empty() {
+                        self.scroll_tab(
+                            client,
+                            id,
+                            tab.terminal,
+                            body.height,
+                            Scroll::Page {
+                                up: d.binds("scroll-up", notation),
+                            },
+                        );
+                    }
+                }
                 return Ok(());
             }
             if tab.insert && notation == "esc" {
@@ -345,37 +352,20 @@ impl App {
         }
     }
 
-    pub(super) fn wheel_tab(
+    pub(super) fn scroll_tab(
         &mut self,
         client: u64,
         session: u64,
         terminal: u64,
-        up: bool,
-        at: (u16, u16),
-    ) {
-        self.scroll_tab(
-            client,
-            session,
-            terminal,
-            WHEEL as isize * if up { 1 } else { -1 },
-            Some((up, at)),
-        );
-    }
-
-    fn scroll_tab(
-        &mut self,
-        client: u64,
-        session: u64,
-        terminal: u64,
-        delta: isize,
-        wheel: Option<(bool, (u16, u16))>,
+        height: u16,
+        input: Scroll,
     ) {
         let scrolls = &mut self.outer.entry(client).or_default().tab_scrolls;
         let key = (session, terminal);
         let mark = scrolls.get(&key).copied();
         let next = self.owners[&session]
             .runtime
-            .scroll(terminal, mark, delta, wheel);
+            .scroll(terminal, height, mark, input);
         if let Some(next) = next {
             scrolls.insert(key, next);
         } else {

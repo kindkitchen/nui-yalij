@@ -23,7 +23,7 @@ use crate::folders::{self, Item, Tree, View};
 use crate::global_search::{COLUMNS, Popup, Results};
 use crate::layout::{Draw, Scene, Shown};
 use crate::line_input;
-use crate::runtime::{History, Mark, Screens, lock};
+use crate::runtime::{History, Mark, Screens, Viewport, lock};
 use crate::state::{
     Level, Location, Navigation, Nui, Operation, Place, Search, StateRepresentation, Status,
     Terminal,
@@ -392,17 +392,10 @@ pub fn panel_terminal(
     area: Rect,
     screen: &crate::runtime::Screen,
     active: bool,
+    mark: Option<Mark>,
 ) {
-    let parser = lock(screen);
-    let screen = parser.screen();
-    let cursor = draw_screen(frame.buffer_mut(), area, screen, false);
-    let scrolled = screen.scrollback();
-    if scrolled > 0 {
-        scroll_mark(frame.buffer_mut(), area, scrolled, screen.scrollback_len());
-    } else if active
-        && !screen.hide_cursor()
-        && let Some(cursor) = cursor
-    {
+    let cursor = terminal_view(frame.buffer_mut(), area, screen, mark, true);
+    if active && let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
 }
@@ -1761,36 +1754,33 @@ fn terminal_view(
     }
     let parser = lock(screen);
     let screen = parser.screen();
-    if let Some(mark) = mark.filter(|_| !screen.alternate_screen()) {
-        let history = &parser.callbacks().history;
-        let offset = history.offset(mark);
-        if offset > 0 {
-            draw_history(buffer, area, screen, history, offset, !running);
-            return None;
-        }
+    let history = &parser.callbacks().history;
+    let view = history.viewport(screen, area.height, mark);
+    let offset = view.history_offset();
+    let height = offset.min(usize::from(area.height)) as u16;
+    if height > 0 {
+        draw_history(buffer, Rect { height, ..area }, history, offset, !running);
     }
-    let cursor = draw_screen(buffer, area, screen, !running);
-    cursor.filter(|_| running && !screen.hide_cursor())
+    let rest = Rect::new(area.x, area.y + height, area.width, area.height - height);
+    let cursor = draw_screen_at(buffer, rest, screen, !running, view.screen_top());
+    if view.pinned {
+        scroll_mark(buffer, area, view);
+    }
+    cursor.filter(|_| !view.pinned && running && !screen.hide_cursor())
 }
 
-/// Keep only one copy of the history. Decode the visible rows, with their
-/// colors, into a small temporary screen. At the end, show the live rows.
-fn draw_history(
-    buffer: &mut Buffer,
-    area: Rect,
-    live: &vt100::Screen,
-    history: &History,
-    offset: usize,
-    dim: bool,
-) {
-    let count = offset.min(usize::from(area.height));
-    let height = count as u16;
+/// Decode just the visible history rows, with their colors.
+fn draw_history(buffer: &mut Buffer, area: Rect, history: &History, offset: usize, dim: bool) {
     let mut older = vt100::Parser::new(
-        NonZeroU16::new(height).unwrap(),
+        NonZeroU16::new(area.height).unwrap(),
         NonZeroU16::new(area.width).unwrap(),
         0,
     );
-    for (index, row) in history.rows_from(offset).take(count).enumerate() {
+    for (index, row) in history
+        .rows_from(offset)
+        .take(usize::from(area.height))
+        .enumerate()
+    {
         if index != 0 {
             older.process(b"\x1b[m\r\n");
         }
@@ -1798,20 +1788,18 @@ fn draw_history(
             older.process(row.as_bytes());
         }
     }
-    draw_screen_at(buffer, Rect { height, ..area }, older.screen(), dim, 0);
-    if height < area.height {
-        let rest = Rect::new(area.x, area.y + height, area.width, area.height - height);
-        draw_screen_at(buffer, rest, live, dim, 0);
-    }
-    scroll_mark(buffer, area, offset, history.len());
+    draw_screen_at(buffer, area, older.screen(), dim, 0);
 }
 
-fn scroll_mark(buffer: &mut Buffer, area: Rect, offset: usize, len: usize) {
-    let mark = format!(" ↑{offset}/{len} ");
-    let width = mark.chars().count() as u16;
-    if width <= area.width && area.height > 0 {
-        buffer.set_string(area.right() - width, area.y, mark, Style::new().reversed());
+/// Mark the position at the right edge, without overwriting selectable text.
+fn scroll_mark(buffer: &mut Buffer, area: Rect, view: Viewport) {
+    let (position, total) = view.position();
+    let y = area.y + (position * u64::from(area.height - 1) / total.max(1)) as u16;
+    let mut x = area.right() - 1;
+    if x > area.x && buffer[(x - 1, y)].symbol().width() > 1 {
+        x -= 1;
     }
+    buffer[(x, y)].modifier.toggle(Modifier::REVERSED);
 }
 
 /// How a terminal is, in words and color: an exit is an error only with a
@@ -1826,26 +1814,7 @@ fn status(terminal: &Terminal, theme: &Theme) -> (String, Color) {
     }
 }
 
-/// Draw a terminal screen in an area. A taller screen shows its rows down to
-/// the cursor; returns where the cursor is, when inside the area.
-fn draw_screen(
-    buffer: &mut Buffer,
-    area: Rect,
-    screen: &vt100::Screen,
-    dim: bool,
-) -> Option<Position> {
-    let rows = screen.size().0.get();
-    let (cursor_row, _) = screen.cursor_position();
-    let top = if rows > area.height {
-        (cursor_row + 1)
-            .saturating_sub(area.height)
-            .min(rows - area.height)
-    } else {
-        0
-    };
-    draw_screen_at(buffer, area, screen, dim, top)
-}
-
+/// Draw at the given row of the screen and return its cursor when visible.
 fn draw_screen_at(
     buffer: &mut Buffer,
     area: Rect,

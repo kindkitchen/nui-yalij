@@ -59,7 +59,23 @@ const MAX_COPY: usize = 1 << 20;
 /// did not see them yet.
 pub const HISTORY: usize = 10_000;
 /// The rows a notch of the mouse wheel scrolls.
-pub const WHEEL: usize = 3;
+const WHEEL: i64 = 3;
+
+#[derive(Clone, Copy)]
+pub enum Scroll {
+    Wheel { up: bool, at: (u16, u16) },
+    Page { up: bool },
+}
+
+impl Scroll {
+    fn delta(self, height: u16) -> i64 {
+        let (up, rows) = match self {
+            Self::Wheel { up, .. } => (up, WHEEL),
+            Self::Page { up } => (up, i64::from(height.saturating_sub(1).max(1))),
+        };
+        if up { -rows } else { rows }
+    }
+}
 /// Sequences resetting what the emulator keeps beyond the screen: a full
 /// reset (RIS) what programs asked, a clear of the saved lines the history.
 const RESETS: [&[u8]; 2] = [b"\x1bc", b"\x1b[3J"];
@@ -94,9 +110,6 @@ pub struct Runtime {
     pub pending: Arc<AtomicBool>,
     /// The size of terminals before a layout gives them one: the whole screen.
     pub size: (u16, u16),
-    /// The rows its screens keep of what scrolled away, for terminals drawn
-    /// inside the view, not handing their history to the terminal around.
-    pub scrollback: usize,
     generation: u64,
     pub owner: u64,
     pub global: Option<PathBuf>,
@@ -135,7 +148,6 @@ impl Runtime {
             events,
             pending: Arc::default(),
             size,
-            scrollback: 0,
             generation: 0,
             owner: 0,
             global: None,
@@ -260,7 +272,7 @@ impl Runtime {
         let screen: Screen = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             dimension(rows),
             dimension(cols),
-            self.scrollback,
+            0, // keep a single history in Replies, with independent viewer positions
             Replies::new(self.palette.clone()),
         )));
         let output = Output {
@@ -356,110 +368,30 @@ impl Runtime {
         }
     }
 
-    /// A private terminal keeps its own viewport. Shared panes instead use
-    /// the viewer's bookmark in the terminal's captured history.
-    pub fn wheel(&self, id: u64, up: bool, at: (u16, u16)) -> bool {
-        if self.program_wheel(id, up, at) {
-            return false;
-        }
-        let Some(screen) = self.screen(id) else {
-            return false;
-        };
-        let mut parser = lock(screen);
-        let before = parser.screen().scrollback();
-        let after = if up {
-            before.saturating_add(WHEEL)
-        } else {
-            before.saturating_sub(WHEEL)
-        };
-        parser.screen_mut().set_scrollback(after);
-        parser.screen().scrollback() != before
-    }
-
-    /// Scroll the viewer's bookmark, unless the wheel goes to the program.
-    pub fn scroll(
-        &self,
-        id: u64,
-        mark: Option<Mark>,
-        delta: isize,
-        wheel: Option<(bool, (u16, u16))>,
-    ) -> Option<Mark> {
+    /// Scroll by the viewer's geometry, unless the wheel goes to a live program.
+    pub fn scroll(&self, id: u64, height: u16, mark: Option<Mark>, input: Scroll) -> Option<Mark> {
         let parser = lock(self.screen(id)?);
         let screen = parser.screen();
         let history = &parser.callbacks().history;
-        let alternate = screen.alternate_screen();
-        if let Some((up, at)) = wheel
-            && (alternate || mark.is_none_or(|m| history.offset(m) == 0))
-            && (alternate || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None)
+        let mark = mark.filter(|m| history.has_mark(*m));
+        let view = history.viewport(screen, height, mark);
+        if let Scroll::Wheel { up, at: (x, y) } = input
+            && !view.pinned
+            && let Some(bytes) = wheel_input(&parser, up, (x, y.saturating_add(view.screen_top())))
         {
             drop(parser);
-            self.program_wheel(id, up, at);
+            self.write(id, &bytes);
             return mark;
         }
-        if alternate {
+        if screen.alternate_screen() {
             mark
         } else {
-            history.scroll(mark, delta)
+            let delta = input.delta(height);
+            let top = view.top.saturating_add_signed(delta).max(view.oldest);
+            // A cursor that moved up can leave a pinned view below live. Up
+            // still moves one step; down or reaching live resumes following.
+            (top < view.live || (top > view.live && delta < 0)).then(|| history.mark(top))
         }
-    }
-
-    /// The wheel belongs to a program asking for the mouse. A program on
-    /// the alternate screen that did not ask gets arrows instead.
-    pub fn program_wheel(&self, id: u64, up: bool, at: (u16, u16)) -> bool {
-        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-        use vt100::{MouseProtocolEncoding, MouseProtocolMode};
-        let Some(screen) = self.screen(id) else {
-            return false;
-        };
-        let parser = lock(screen);
-        let screen = parser.screen();
-        let bytes = if screen.mouse_protocol_mode() != MouseProtocolMode::None {
-            let (button, x, y) = (
-                64 + u32::from(!up),
-                u32::from(at.0) + 1,
-                u32::from(at.1) + 1,
-            );
-            let encoding = screen.mouse_protocol_encoding();
-            if encoding == MouseProtocolEncoding::Sgr {
-                format!("\x1b[<{button};{x};{y}M").into_bytes()
-            } else {
-                // each a character offset by 32: one byte, or UTF-8 when asked
-                let mut bytes = b"\x1b[M".to_vec();
-                for n in [button, x, y].map(|n| n + 32) {
-                    match char::from_u32(n) {
-                        Some(c) if encoding == MouseProtocolEncoding::Utf8 => {
-                            bytes.extend(c.encode_utf8(&mut [0; 4]).as_bytes())
-                        }
-                        _ if n <= 0xff => bytes.push(n as u8),
-                        _ => return false,
-                    }
-                }
-                bytes
-            }
-        } else if screen.alternate_screen() {
-            let arrow = KeyEvent::new(
-                if up { KeyCode::Up } else { KeyCode::Down },
-                KeyModifiers::NONE,
-            );
-            keys::encode(&arrow, parser.callbacks().keys(screen)).repeat(WHEEL)
-        } else {
-            return false;
-        };
-        drop(parser);
-        self.write(id, &bytes);
-        true
-    }
-
-    /// Show the screen again instead of what scrolled away, as typing does in
-    /// terminals. True when the view moved.
-    pub fn reset_scroll(&self, id: u64) -> bool {
-        let Some(screen) = self.screen(id) else {
-            return false;
-        };
-        let mut parser = lock(screen);
-        let scrolled = parser.screen().scrollback() != 0;
-        parser.screen_mut().set_scrollback(0);
-        scrolled
     }
 
     pub fn remove(&mut self, id: u64) {
@@ -489,9 +421,8 @@ impl Runtime {
             return;
         }
         process.size = size;
-        lock(&process.screen)
-            .screen_mut()
-            .set_size(dimension(size.0), dimension(size.1));
+        // Shrinking can scroll live rows away. Keep them like any other scroll.
+        lock(&process.screen).set_size(dimension(size.0), dimension(size.1));
         if let Some(live) = &process.live {
             let _ = live.master.resize(pty_size(size.0, size.1));
         }
@@ -815,12 +746,50 @@ pub struct History {
     scratch: String,
 }
 
-/// How far a terminal around has the history of a run of a terminal.
+/// A row number in a terminal run, either a viewer's top row or the next row
+/// to send to its outer terminal. Clearing history invalidates old marks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Mark {
     run: u64,
     count: u64,
     clears: u64,
+}
+
+/// The history and live screen are one continuous range of numbered rows.
+/// A shorter viewer can scroll through rows that are still live in a taller one.
+#[derive(Clone, Copy, Debug)]
+pub struct Viewport {
+    top: u64,
+    oldest: u64,
+    screen: u64,
+    live: u64,
+    pub pinned: bool,
+}
+
+impl Viewport {
+    pub fn history_offset(self) -> usize {
+        self.screen.saturating_sub(self.top) as usize
+    }
+
+    pub fn screen_top(self) -> u16 {
+        self.top.saturating_sub(self.screen) as u16
+    }
+
+    /// Distance from the oldest row and the total distance to live.
+    pub fn position(self) -> (u64, u64) {
+        (
+            self.top - self.oldest,
+            self.live.max(self.top) - self.oldest,
+        )
+    }
+}
+
+/// Which live rows fit in this viewer while keeping the cursor in view.
+fn live_top(screen: &vt100::Screen, height: u16) -> u16 {
+    let (row, _) = screen.cursor_position();
+    (row + 1)
+        .saturating_sub(height)
+        .min(screen.size().0.get().saturating_sub(height))
 }
 
 impl History {
@@ -863,25 +832,24 @@ impl History {
         self.count
     }
 
-    pub fn len(&self) -> usize {
-        self.rows.len()
+    pub fn has_mark(&self, mark: Mark) -> bool {
+        self.run == mark.run && self.clears == mark.clears
     }
 
-    /// Distance from a bookmarked top row to the live screen. It grows as
-    /// new output arrives, so a viewer keeps seeing the same row.
-    pub fn offset(&self, mark: Mark) -> usize {
-        if self.run != mark.run || self.clears != mark.clears {
-            return 0;
+    pub fn viewport(&self, screen: &vt100::Screen, height: u16, mark: Option<Mark>) -> Viewport {
+        let oldest = self.count - self.rows.len() as u64;
+        let live = self.count + u64::from(live_top(screen, height));
+        let last = self.count + u64::from(screen.size().0.get().saturating_sub(height));
+        let mark = mark.filter(|m| !screen.alternate_screen() && self.has_mark(*m));
+        // Moving the program's cursor must not move a pinned view.
+        let top = mark.map_or(live, |m| m.count.clamp(oldest, last));
+        Viewport {
+            top,
+            oldest,
+            screen: self.count,
+            live,
+            pinned: mark.is_some(),
         }
-        self.count
-            .saturating_sub(mark.count)
-            .min(self.rows.len() as u64) as usize
-    }
-
-    pub fn scroll(&self, mark: Option<Mark>, delta: isize) -> Option<Mark> {
-        let offset = mark.map_or(0, |mark| self.offset(mark));
-        let offset = offset.saturating_add_signed(delta).min(self.rows.len());
-        (offset != 0).then(|| self.mark(self.count - offset as u64))
     }
 
     pub fn recent_rows(&self) -> impl Iterator<Item = &str> {
@@ -1197,6 +1165,48 @@ impl vt100::Callbacks for Replies {
     }
 }
 
+/// The wheel belongs to a program asking for the mouse. A program on the
+/// alternate screen that did not ask gets arrows instead.
+fn wheel_input(parser: &vt100::Parser<Replies>, up: bool, at: (u16, u16)) -> Option<Vec<u8>> {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+
+    let screen = parser.screen();
+    if screen.mouse_protocol_mode() != MouseProtocolMode::None {
+        let (rows, cols) = screen.size();
+        if at.0 >= cols.get() || at.1 >= rows.get() {
+            return None;
+        }
+        let (button, x, y) = (
+            64 + u32::from(!up),
+            u32::from(at.0) + 1,
+            u32::from(at.1) + 1,
+        );
+        let encoding = screen.mouse_protocol_encoding();
+        if encoding == MouseProtocolEncoding::Sgr {
+            return Some(format!("\x1b[<{button};{x};{y}M").into_bytes());
+        }
+        // Each a character offset by 32: one byte, or UTF-8 when asked.
+        let mut bytes = b"\x1b[M".to_vec();
+        for n in [button, x, y].map(|n| n + 32) {
+            if encoding == MouseProtocolEncoding::Utf8 {
+                bytes.extend(char::from_u32(n)?.encode_utf8(&mut [0; 4]).as_bytes());
+            } else {
+                bytes.push(u8::try_from(n).ok()?);
+            }
+        }
+        Some(bytes)
+    } else if screen.alternate_screen() {
+        let arrow = KeyEvent::new(
+            if up { KeyCode::Up } else { KeyCode::Down },
+            KeyModifiers::NONE,
+        );
+        Some(keys::encode(&arrow, parser.callbacks().keys(screen)).repeat(WHEEL as usize))
+    } else {
+        None
+    }
+}
+
 fn pty_size(rows: u16, cols: u16) -> PtySize {
     PtySize {
         rows,
@@ -1380,25 +1390,30 @@ mod tests {
             history.scratch = row.to_string();
             history.keep();
         }
-        let mark = history.scroll(None, 4).unwrap();
-        assert_eq!(history.rows_from(history.offset(mark)).next(), Some("6"));
+        let (parser, _) = emulator();
+        let mark = history.mark(6);
+        let offset = |history: &History| {
+            history
+                .viewport(parser.screen(), 5, Some(mark))
+                .history_offset()
+        };
+        assert_eq!(history.rows_from(offset(&history)).next(), Some("6"));
         history.scratch = "new".into();
         history.keep();
-        assert_eq!(history.offset(mark), 5);
-        assert_eq!(history.rows_from(history.offset(mark)).next(), Some("6"));
+        assert_eq!(offset(&history), 5);
+        assert_eq!(history.rows_from(offset(&history)).next(), Some("6"));
         for _ in 0..HISTORY {
             history.keep();
         }
-        assert_eq!(history.len(), HISTORY);
-        assert_eq!(history.offset(mark), HISTORY);
+        assert_eq!(offset(&history), HISTORY);
         history.clear();
         history.keep();
-        assert_eq!(history.offset(mark), 0);
+        assert_eq!(offset(&history), 0);
         let other = History {
             run: 2,
             ..History::default()
         };
-        assert_eq!(other.offset(mark), 0);
+        assert_eq!(offset(&other), 0);
     }
 
     #[test]
@@ -1483,36 +1498,78 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_looks_back_where_screens_keep_what_scrolled_away() {
-        // the reader stops once nobody listens
-        let (events, _listening) = mpsc::channel();
-        let mut runtime = Runtime::new(events, (5, 20));
-        runtime.scrollback = 100;
-        runtime
-            .spawn(&Terminal {
-                id: 1,
-                command: "/bin/sh".into(),
-                args: vec!["-c".into(), "seq 1 20; exec sleep 30".into()],
-                ..Default::default()
-            })
-            .unwrap();
-        let top = |runtime: &Runtime| {
-            let parser = lock(runtime.screen(1).unwrap());
-            parser.screen().rows(0, 20).next().unwrap()
+    fn a_short_view_scrolls_through_live_rows_and_history_without_a_jump() {
+        let (events, _) = mpsc::channel();
+        let mut runtime = Runtime::new(events, (10, 25));
+        let (mut parser, _) = emulator();
+        parser.set_size(dimension(10), dimension(25));
+        feed(
+            &mut parser,
+            b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n13",
+            false,
+        );
+        let screen = Arc::new(Mutex::new(parser));
+        runtime.processes.insert(
+            1,
+            Process {
+                screen: screen.clone(),
+                size: (10, 25),
+                live: None,
+            },
+        );
+        let height = 5;
+        let top = |mark| {
+            let parser = lock(&screen);
+            let screen = parser.screen();
+            let history = &parser.callbacks().history;
+            let view = history.viewport(screen, height, mark);
+            if view.history_offset() > 0 {
+                history
+                    .rows_from(view.history_offset())
+                    .next()
+                    .unwrap()
+                    .to_string()
+            } else {
+                screen.rows(0, 25).nth(view.screen_top() as usize).unwrap()
+            }
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while top(&runtime) != "17" {
-            assert!(Instant::now() < deadline, "no output: {}", top(&runtime));
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert!(runtime.wheel(1, true, (0, 0)));
-        assert_eq!(top(&runtime), "14");
-        assert!(runtime.wheel(1, false, (0, 0)) && !runtime.wheel(1, false, (0, 0)));
-        runtime.wheel(1, true, (0, 0));
-        // typing shows the screen again
-        assert!(runtime.reset_scroll(1) && !runtime.reset_scroll(1));
-        assert_eq!(top(&runtime), "17");
-        runtime.shutdown();
+        let scroll = |mark, up| runtime.scroll(1, height, mark, Scroll::Wheel { up, at: (0, 0) });
+        assert_eq!(top(None), "9");
+        let near = scroll(None, true);
+        assert_eq!(top(near), "6"); // this row is still on the program's screen
+        let far = scroll(near, true);
+        assert_eq!(top(far), "3");
+        assert_eq!(scroll(far, false), near);
+        assert_eq!(scroll(near, false), None);
+        assert_eq!(
+            top(runtime.scroll(1, height, None, Scroll::Page { up: true })),
+            "5"
+        );
+
+        // Neither cursor motion nor rows moving from the screen into history
+        // should displace the bookmark. Shrinking keeps pushed rows too.
+        lock(&screen).process(b"\x1b[H");
+        assert_eq!(top(near), "6");
+        lock(&screen).process(b"\x1b[10;1H");
+        runtime.resize(1, 5, 25);
+        assert_eq!(top(near), "6");
+        assert_eq!(top(far), "3");
+        assert_eq!(top(None), "9");
+
+        // A wheel sent to an alternate-screen app keeps the main bookmark.
+        lock(&screen).process(b"\x1b[?1049h");
+        assert_eq!(
+            runtime.scroll(
+                1,
+                height,
+                far,
+                Scroll::Wheel {
+                    up: true,
+                    at: (0, 0)
+                }
+            ),
+            far
+        );
     }
 
     #[test]

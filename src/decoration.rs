@@ -209,7 +209,7 @@ impl Default for Decoration {
             gestures: Gestures::default(),
             icons: Icons::default(),
             columns: [2, 3, 4, 5, 10],
-            mouse: false,
+            mouse: true,
             plugins: Vec::new(),
         }
     }
@@ -553,9 +553,11 @@ impl Layer {
                 "mouse" => {
                     check(node, "mouse", &[], &[], 1)?;
                     layer.mouse = Some(match crate::activity::arg(node)? {
-                        "selection" => true,
-                        "native" => false,
-                        _ => return Err("mouse: use native or selection".into()),
+                        // Old starter files used "native" but still captured
+                        // the wheel. Keep that working, with drag reports too.
+                        "selection" | "native" => true,
+                        "outer" => false,
+                        _ => return Err("mouse: use selection or outer".into()),
                     });
                 }
                 "native-columns" => {
