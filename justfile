@@ -16,3 +16,8 @@ check:
 [script]
 version kind *args:
     def --wrapped main [...args] { nu release/version.nu ...$args }
+
+# Rebuild and install a local release tag: `local-version`, the newest by default, or --version=X.Y.Z.
+[script]
+update target *args:
+    def --wrapped main [...args] { nu release/update.nu ...$args }

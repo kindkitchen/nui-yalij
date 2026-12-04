@@ -29,6 +29,8 @@ nui-yalij --version
 
 Both use Cargo's bin directory, normally `~/.cargo/bin`; it must be on `PATH`.
 For an unreleased checkout, use `cargo install --path . --locked` instead.
+To rebuild a tagged release from a checkout, use `just update local-version`
+(see [Versioning and releases](#versioning-and-releases)).
 
 Lifecycle commands **observe by default**; `--apply` performs the operation:
 
@@ -716,7 +718,19 @@ just check                            # Tests, lint, helper tests, package dry-r
 just version patch                    # Preview only; no Git or file writes
 just version minor --apply            # Bump, validate, commit, annotate a local tag
 just version major --apply --release  # Also push and publish the GitHub Release
+just update local-version                  # Rebuild the newest local tag and use it
+just update local-version --version=0.3.0  # Or an exact tagged version
 ```
+
+`update local-version` builds an export of the `nui-yalij-<version>` tag, never
+the working tree, so any branch or dirty checkout works; run `git fetch --tags`
+to see newer releases. It installs with `cargo install --locked --force` into the
+managed root (`CARGO_INSTALL_ROOT`, then `CARGO_HOME`, then `~/.cargo`), keeping
+artifacts in `target/local-version` so later rebuilds are incremental. Once the
+installed binary reports the requested version, it stops the default catalog's
+old server with `nui-yalij kill --apply`, which stops running pane programs;
+inside a nui-yalij pane it installs but leaves that step to you. A failed build
+leaves the previous binary and servers alone.
 
 Patch increments the last component; minor resets patch; major resets both.
 Only this package's versions in `Cargo.toml` and `Cargo.lock` change. A failed

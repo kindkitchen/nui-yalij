@@ -25,6 +25,14 @@ export def bumped [version: string, kind: string]: nothing -> string {
 
 export def release-tag [version: string]: nothing -> string { $"nui-yalij-($version)" }
 
+# Stable versions named by release tags, oldest first; other tags are ignored.
+export def tagged-versions []: list<string> -> list<string> {
+    parse -r '^nui-yalij-(?<major>0|[1-9][0-9]*)\.(?<minor>0|[1-9][0-9]*)\.(?<patch>0|[1-9][0-9]*)$'
+    | update major { into int } | update minor { into int } | update patch { into int }
+    | sort-by major minor patch
+    | each {|version| $"($version.major).($version.minor).($version.patch)" }
+}
+
 export def verify-tag [tag: string] {
     let package = open Cargo.toml | get package
     let expected = release-tag $package.version
