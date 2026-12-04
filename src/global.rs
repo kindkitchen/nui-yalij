@@ -9,6 +9,8 @@ use std::{
 use ::kdl::{KdlDocument, KdlNode, KdlValue};
 
 use crate::{
+    container::{Prompt, TabPlace},
+    global_search::Popup,
     kdl::{self, node},
     panels::{Open, Panel, Panels, Surface},
     state::{Navigation, Nui, StateRepresentation},
@@ -30,6 +32,9 @@ pub struct Client {
     pub profile: Option<String>,
     pub visits: crate::panels::Visits,
     pub overlays: Open,
+    pub tab_prompt: Option<Prompt>,
+    pub tab_cut: Option<TabPlace>,
+    pub pane_search: Option<Popup>,
     /// A live, fullscreen surface that does not need a container.
     pub direct: Option<Surface>,
     pub shelf: crate::editing::Shelf,
@@ -154,6 +159,15 @@ impl Catalog {
             if let Some(order) = client.overlays.encode() {
                 child = child.child(order);
             }
+            if let Some(prompt) = &client.tab_prompt {
+                child = child.child(prompt.encode());
+            }
+            if let Some(cut) = &client.tab_cut {
+                child = child.child(cut.encode());
+            }
+            if let Some(search) = &client.pane_search {
+                child = child.child(search.encode());
+            }
             if let Some(v) = &client.visual {
                 child = child.child(v.encode());
             }
@@ -224,6 +238,9 @@ impl Catalog {
                             "shelf",
                             "vimcp",
                             "overlays",
+                            "tab-prompt",
+                            "tab-cut",
+                            "pane-search",
                         ],
                         1,
                     )?;
@@ -276,6 +293,15 @@ impl Catalog {
                             return Err("duplicate visits".into());
                         }
                     }
+                    let single = |name: &str| {
+                        let mut nodes = children(child).iter().filter(|n| n.name().value() == name);
+                        let first = nodes.next();
+                        if nodes.next().is_some() {
+                            Err(format!("duplicate {name}"))
+                        } else {
+                            Ok(first)
+                        }
+                    };
                     let mut projection = Nui::default();
                     if !children(child).is_empty() {
                         let inner = children(child)
@@ -294,6 +320,9 @@ impl Catalog {
                         shelf: shelf.unwrap_or_default(),
                         visits: visits.unwrap_or_default(),
                         overlays: overlays.unwrap_or_default(),
+                        tab_prompt: single("tab-prompt")?.map(Prompt::decode).transpose()?,
+                        tab_cut: single("tab-cut")?.map(TabPlace::decode).transpose()?,
+                        pane_search: single("pane-search")?.map(Popup::decode).transpose()?,
                         direct: None,
                         navigation: projection.navigation,
                         representation,
@@ -410,6 +439,9 @@ mod tests {
                 shelf: Default::default(),
                 visits: Default::default(),
                 overlays: Open::decode(&"overlays top".parse().unwrap()).unwrap(),
+                tab_prompt: None,
+                tab_cut: None,
+                pane_search: None,
                 direct: None,
                 message: Some("hello".into()),
                 navigation: Some(Navigation {

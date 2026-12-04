@@ -1,9 +1,10 @@
 //! Catalog-owned panel placements and one instance's ordered history of pane visits.
 use crate::{
     activity::arg,
+    container::Container,
     global::{check, children, positive},
     kdl::{Node, node},
-    state::{ContainerSize, Level, Nui, Place},
+    state::{Level, Nui, Place},
 };
 use ::kdl::KdlNode;
 use ratatui::layout::{Position, Rect};
@@ -42,11 +43,8 @@ impl Edge {
     }
 
     /// The size of this edge's containers among the ones of a session.
-    fn size(self, size: &mut ContainerSize) -> &mut Option<u16> {
-        match self {
-            Self::Top | Self::Bottom => &mut size.height,
-            Self::Left | Self::Right => &mut size.width,
-        }
+    fn height(self) -> bool {
+        matches!(self, Self::Top | Self::Bottom)
     }
 }
 
@@ -93,18 +91,22 @@ impl Panel {
     }
 
     /// Keep `percent` as its size in a session.
-    pub fn remember(&self, sizes: &mut Vec<ContainerSize>, percent: u16) {
-        let at = match sizes.iter().position(|s| s.name == self.name) {
-            Some(at) => at,
-            None => {
-                sizes.push(ContainerSize {
+    pub fn remember(&self, states: &mut Vec<Container>, percent: u16) {
+        let at = states
+            .iter()
+            .position(|s| s.name == self.name)
+            .unwrap_or_else(|| {
+                states.push(Container {
                     name: self.name.clone(),
                     ..Default::default()
                 });
-                sizes.len() - 1
-            }
-        };
-        *self.edge.size(&mut sizes[at]) = Some(percent);
+                states.len() - 1
+            });
+        if self.edge.height() {
+            states[at].height = Some(percent);
+        } else {
+            states[at].width = Some(percent);
+        }
     }
 
     pub fn area(&self, area: Rect) -> Rect {
@@ -242,16 +244,22 @@ impl Panels {
         Ok(Self(panels))
     }
     /// As a session dragged them.
-    pub fn sized(&self, sizes: &[ContainerSize]) -> Self {
+    pub fn sized(&self, states: &[Container]) -> Self {
         let mut panels = self.clone();
         for p in &mut panels.0 {
-            if let Some(mut size) = sizes.iter().find(|s| s.name == p.name).cloned()
-                && let Some(percent) = *p.edge.size(&mut size)
+            if let Some(s) = states.iter().find(|s| s.name == p.name)
+                && let Some(percent) = if p.edge.height() { s.height } else { s.width }
             {
                 p.percent = percent;
             }
         }
         panels
+    }
+
+    pub fn resize(&mut self, name: &str, percent: u16) {
+        if let Some(p) = self.0.iter_mut().find(|p| p.name == name) {
+            p.percent = percent;
+        }
     }
     pub fn named(&self, name: &str) -> Option<&Panel> {
         self.0.iter().find(|p| p.name == name)
@@ -275,6 +283,9 @@ impl Panels {
 pub struct Open(Vec<String>);
 
 impl Open {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
     pub fn front(&self) -> Option<&str> {
         self.0.last().map(String::as_str)
     }
@@ -483,10 +494,10 @@ mod tests {
         top.remember(&mut sizes, 60);
         assert_eq!(
             sizes,
-            [ContainerSize {
+            [Container {
                 name: "top".into(),
                 height: Some(60),
-                width: None
+                ..Default::default()
             }]
         );
         // moved to a side, it takes the default width there

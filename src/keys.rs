@@ -73,6 +73,11 @@ fn parse(notation: &str) -> Option<(KeyCode, KeyModifiers)> {
 }
 
 fn format(code: KeyCode, modifiers: KeyModifiers) -> Option<String> {
+    let code = if code == KeyCode::Tab && modifiers.contains(KeyModifiers::SHIFT) {
+        KeyCode::BackTab
+    } else {
+        code
+    };
     // no notation, so no binding takes them for the key without them
     if modifiers.intersects(KeyModifiers::HYPER | KeyModifiers::META) {
         return None;

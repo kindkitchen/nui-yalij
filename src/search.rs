@@ -66,10 +66,10 @@ pub fn start(nui: &mut Nui) {
 
 /// Each term may match any field; inverse terms must match none of them.
 /// Adjacent alternatives separated by `|` form an OR group, groups are ANDed.
-struct Query(Vec<Vec<Atom>>);
+pub(crate) struct Query(Vec<Vec<Atom>>);
 
 impl Query {
-    fn new(text: &str) -> Self {
+    pub(crate) fn new(text: &str) -> Self {
         let mut groups: Vec<Vec<Atom>> = Vec::new();
         let mut alternative = false;
         for mut atom in Pattern::parse(text, CaseMatching::Smart, Normalization::Smart).atoms {
@@ -99,9 +99,9 @@ impl Query {
         Self(groups)
     }
 
-    fn score(
+    pub(crate) fn score(
         &self,
-        fields: &[String],
+        fields: &[impl AsRef<str>],
         matcher: &mut Matcher,
         buffer: &mut Vec<char>,
     ) -> Option<u32> {
@@ -114,13 +114,16 @@ impl Query {
                         fields
                             .iter()
                             .all(|field| {
-                                atom.score(Utf32Str::new(field, buffer), matcher).is_some()
+                                atom.score(Utf32Str::new(field.as_ref(), buffer), matcher)
+                                    .is_some()
                             })
                             .then_some(0)
                     } else {
                         fields
                             .iter()
-                            .filter_map(|field| atom.score(Utf32Str::new(field, buffer), matcher))
+                            .filter_map(|field| {
+                                atom.score(Utf32Str::new(field.as_ref(), buffer), matcher)
+                            })
                             .max()
                             .map(u32::from)
                     }

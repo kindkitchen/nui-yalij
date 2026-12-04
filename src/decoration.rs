@@ -23,8 +23,10 @@ use crate::{
 };
 
 const CONFIG_KEY: &str = "ctrl-alt-,";
+const SEARCH_KEY: &str = "ctrl-alt-/";
 const ACTIONS: &[(&str, &[&str])] = &[
     ("edit-config", &[CONFIG_KEY]),
+    ("global-search", &[SEARCH_KEY]),
     ("direct-nav", &["ctrl-alt-t"]),
     ("direct-files", &["ctrl-alt-f"]),
     ("direct-visits", &["ctrl-alt-b"]),
@@ -39,6 +41,9 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("previous", &["k", "up"]),
     ("previous-tab", &["["]),
     ("next-tab", &["]"]),
+    ("next-row", &["tab"]),
+    ("previous-row", &["backtab"]),
+    ("insert", &["i"]),
     ("add", &["a"]),
     ("rename", &["r"]),
     ("remove", &["x"]),
@@ -90,6 +95,7 @@ fn global_action(action: &str) -> bool {
             | "vimcp"
             | "vimcp-block"
             | "edit-config"
+            | "global-search"
             | "direct-nav"
             | "direct-files"
             | "direct-visits"
@@ -297,7 +303,15 @@ impl Decoration {
             .iter()
             .find(|(action, _)| {
                 !global_action(action)
-                    && !matches!(*action, "restart" | "scroll-up" | "scroll-down")
+                    && !matches!(
+                        *action,
+                        "restart"
+                            | "scroll-up"
+                            | "scroll-down"
+                            | "next-row"
+                            | "previous-row"
+                            | "insert"
+                    )
                     && self.binds(action, notation)
             })?
             .0;
@@ -328,7 +342,7 @@ impl Decoration {
         let mode = |name, local: &[&str], uses_global| {
             let mut used = BTreeMap::new();
             for (action, keys) in self.bindings() {
-                if action == "edit-config"
+                if matches!(action, "edit-config" | "global-search")
                     || local.contains(&action)
                     || uses_global && global_action(action)
                 {
@@ -371,6 +385,8 @@ impl Decoration {
                 "previous",
                 "previous-tab",
                 "next-tab",
+                "previous-row",
+                "next-row",
                 "add",
                 "rename",
                 "remove",
@@ -392,8 +408,48 @@ impl Decoration {
         )?;
         mode(
             "visits",
-            &["next", "previous", "raise", "lower", "enter", "back"],
+            &[
+                "next",
+                "previous",
+                "raise",
+                "lower",
+                "enter",
+                "back",
+                "next-row",
+                "previous-row",
+            ],
             true,
+        )?;
+        mode(
+            "container terminals",
+            &[
+                "previous-tab",
+                "next-tab",
+                "previous-row",
+                "next-row",
+                "insert",
+                "add",
+                "rename",
+                "remove",
+                "stop",
+                "enter",
+                "back",
+                "cut",
+                "paste",
+                "paste-before",
+                "raise",
+                "lower",
+                "scroll-up",
+                "scroll-down",
+            ],
+            true,
+        )?;
+        mode(
+            "pane search",
+            &[
+                "left", "right", "next", "previous", "search", "enter", "back",
+            ],
+            false,
         )?;
         mode(
             "Vimcp",
@@ -732,6 +788,18 @@ impl Library {
             .keys
             .get("edit-config")
             .map_or_else(|| key == CONFIG_KEY, |keys| keys.iter().any(|k| k == key))
+    }
+
+    pub fn is_search_key(&self, profile: Option<&str>, session: &Layer, key: &str) -> bool {
+        [
+            Some(session),
+            profile.and_then(|name| self.profiles.get(name)),
+            Some(&self.global),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|layer| layer.keys.get("global-search"))
+        .map_or_else(|| key == SEARCH_KEY, |keys| keys.iter().any(|k| k == key))
     }
 
     pub fn edit(&self) -> Result<config::Edit, String> {

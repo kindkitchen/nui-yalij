@@ -11,6 +11,8 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::container::Container;
+
 /// The layout strategy of a container unless set: its children one at a time.
 pub const DEFAULT_LAYOUT: &str = "tabs";
 /// A client projection of the session states and its own presence.
@@ -38,7 +40,7 @@ pub struct Session {
     /// Stable identity in the global catalog, independent of its name or position.
     pub id: u64,
     pub name: String,
-    /// Largest placement identity issued in this session. Never reuse a removed placement.
+    /// Largest placement or tab identity issued in this session. Never reuse it.
     pub sequence: u64,
     /// The layout strategy placing the workspaces.
     pub layout: String,
@@ -48,19 +50,8 @@ pub struct Session {
     /// The processes of the session, shown by panes or detached.
     pub terminals: Vec<Terminal>,
     pub workspaces: Vec<Workspace>,
-    /// The sizes containers of the catalog were dragged to here.
-    pub containers: Vec<ContainerSize>,
-}
-
-/// A container of the catalog as dragged in a session: a percentage of the
-/// height of a top/bottom one and of the width of a side one, each kept apart
-/// so a container moved to another edge takes its own.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ContainerSize {
-    pub name: String,
-    pub height: Option<u16>,
-    pub width: Option<u16>,
+    /// Overlay containers, outside the workspace/window/pane tree.
+    pub containers: Vec<Container>,
 }
 
 /// A grouping of windows: a marker of one visualization.
@@ -458,18 +449,28 @@ impl Session {
             .flat_map(|workspace| &workspace.windows)
     }
 
-    /// The terminal the active pane shows, through the active workspace and window.
-    pub fn active_terminal(&self) -> Option<u64> {
+    /// The active pane, through the active workspace and window.
+    pub fn active_pane(&self) -> Option<&Pane> {
         let workspace = self.workspaces.get(self.active)?;
         let window = workspace.windows.get(workspace.active)?;
-        Some(window.panes.get(window.active)?.terminal)
+        window.panes.get(window.active)
     }
 
-    /// The terminals some pane shows.
-    fn shown(&self) -> HashSet<u64> {
+    pub fn active_terminal(&self) -> Option<u64> {
+        Some(self.active_pane()?.terminal)
+    }
+
+    /// Terminals shown by a main pane or a container tab.
+    pub(crate) fn shown(&self) -> HashSet<u64> {
         self.windows()
             .flat_map(|window| &window.panes)
             .map(|pane| pane.terminal)
+            .chain(
+                self.containers
+                    .iter()
+                    .flat_map(|c| c.all_tabs())
+                    .map(|(_, tab)| tab.terminal),
+            )
             .collect()
     }
 
@@ -899,6 +900,7 @@ impl Nui {
             shift(&mut self.attached, at.session, self.sessions.len());
             return;
         }
+        session.prune_local_rows();
         let shown = session.shown();
         session
             .terminals
@@ -1033,23 +1035,6 @@ impl Nui {
             if name.trim().is_empty() {
                 return Err("a session needs a name".into());
             }
-            let mut sized = HashSet::new();
-            for size in &session.containers {
-                if size.name.is_empty() || !sized.insert(size.name.as_str()) {
-                    return Err(format!("session {name}: container sizes need unique names"));
-                }
-                if size.height.is_none() && size.width.is_none()
-                    || [size.height, size.width]
-                        .into_iter()
-                        .flatten()
-                        .any(|n| !(1..=100).contains(&n))
-                {
-                    return Err(format!(
-                        "session {name}, container {}: height or width is a percentage from 1 to 100",
-                        size.name
-                    ));
-                }
-            }
             if !names.insert(name.clone()) {
                 return Err(format!("session {name} is there twice"));
             }
@@ -1093,6 +1078,7 @@ impl Nui {
                     }
                 }
             }
+            session.normalize_containers()?;
         }
         clamp(&mut self.attached, self.sessions.len());
         if self.sessions.is_empty() {
@@ -1162,7 +1148,7 @@ fn shift(index: &mut usize, removed: usize, len: usize) {
 }
 
 /// Serde of indices as people and Lua count them: from 1.
-mod one_based {
+pub(crate) mod one_based {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
     pub fn serialize<S: Serializer>(index: &usize, serializer: S) -> Result<S::Ok, S::Error> {
@@ -1354,15 +1340,15 @@ pub(crate) mod tests {
         nui.sessions[0].workspaces[0].windows[0].panes[0].terminal = 9;
         assert!(nui.normalize().is_err());
         // container sizes are percentages, one entry per container
-        let size = |name: &str, height| ContainerSize {
+        let size = |name: &str, height| Container {
             name: name.into(),
             height,
-            width: None,
+            ..Default::default()
         };
         for sizes in [
             vec![size("top", Some(0))],
             vec![size("top", Some(101))],
-            vec![size("top", None)],
+            vec![size("", None)],
             vec![size("top", Some(5)), size("top", Some(6))],
         ] {
             let mut nui = sample();

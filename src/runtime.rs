@@ -219,7 +219,7 @@ impl Runtime {
             command.env("NUI_YALIJ_SESSION", self.owner.to_string());
             command.env("NUI_YALIJ_TERMINAL", terminal.id.to_string());
         } else {
-            // Container shells are not placements in a session.
+            // The private settings editor does not belong to a session.
             for name in ["NUI_YALIJ_STATE", "NUI_YALIJ_SESSION", "NUI_YALIJ_TERMINAL"] {
                 command.env_remove(name);
             }
@@ -374,6 +374,33 @@ impl Runtime {
         };
         parser.screen_mut().set_scrollback(after);
         parser.screen().scrollback() != before
+    }
+
+    /// Scroll the viewer's bookmark, unless the wheel goes to the program.
+    pub fn scroll(
+        &self,
+        id: u64,
+        mark: Option<Mark>,
+        delta: isize,
+        wheel: Option<(bool, (u16, u16))>,
+    ) -> Option<Mark> {
+        let parser = lock(self.screen(id)?);
+        let screen = parser.screen();
+        let history = &parser.callbacks().history;
+        let alternate = screen.alternate_screen();
+        if let Some((up, at)) = wheel
+            && (alternate || mark.is_none_or(|m| history.offset(m) == 0))
+            && (alternate || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None)
+        {
+            drop(parser);
+            self.program_wheel(id, up, at);
+            return mark;
+        }
+        if alternate {
+            mark
+        } else {
+            history.scroll(mark, delta)
+        }
     }
 
     /// The wheel belongs to a program asking for the mouse. A program on
@@ -855,6 +882,10 @@ impl History {
         let offset = mark.map_or(0, |mark| self.offset(mark));
         let offset = offset.saturating_add_signed(delta).min(self.rows.len());
         (offset != 0).then(|| self.mark(self.count - offset as u64))
+    }
+
+    pub fn recent_rows(&self) -> impl Iterator<Item = &str> {
+        self.rows.iter().rev().map(Box::as_ref)
     }
 
     pub fn rows_from(&self, offset: usize) -> impl Iterator<Item = &str> {

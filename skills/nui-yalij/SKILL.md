@@ -108,6 +108,7 @@ colors are errors; do not invent settings.
 ```kdl
 keys {
     edit-config "ctrl-alt-,"
+    global-search "ctrl-alt-/"
     direct-nav ctrl-alt-t
     direct-files ctrl-alt-f
     direct-visits ctrl-alt-b
@@ -125,6 +126,9 @@ keys {
     previous k up
     previous-tab "["
     next-tab "]"
+    previous-row shift-tab
+    next-row tab
+    insert i
     add a
     rename r
     remove x
@@ -219,6 +223,13 @@ re-edits the query; Escape leaves results for normal navigation. The original
 terminal stays visible below the search panel. New panes do not join a frozen
 list; deleted targets are removed rather than replaced by unrelated panes.
 
+Ctrl+Alt+/ opens the global popup from any view. It searches pane and terminal
+tab names, working directories, and visible or retained terminal output in
+three separate columns. Name and location are fuzzy; content is literal.
+Tab switches between typing and browsing. h/l switch columns, j/k browse,
+Enter opens the selection, and Esc returns. Shared tabs open over the origin
+pane in their session; local tabs go to the pane that owns them.
+
 ## Prototype activities, panels and Pi
 
 The catalog contains `activities` and `containers`. Each `on` lists its ordered
@@ -235,13 +246,18 @@ container. The bottom shows visits by default; J/K reorder that list only.
 The front has a `▸` marker. Toggle another to raise it; toggle the front one to
 close it. Side containers use `width`; top/bottom use `height`. Rebind
 navigation and named placements separately with
-`keys { panel f1; "container:extra" f2 }`. Press `i` to show a container's
-private shell. Escape returns to normal mode without stopping the shell.
-Closing the container keeps its mode. If it was in insert mode, reopening it
-shows the shell again. Shells end on disconnect. The mouse wheel scrolls a
-container shell back; typing returns to the bottom. Dragging a container's
-inner edge resizes it. The attached session keeps that size in its state file
-(`containers { container top height=70 }`); the catalog size stays the default.
+`keys { panel f1; "container:extra" f2 }`.
+
+Tab and Shift+Tab focus the terminal rows above and below the middle content.
+The top row is shared across the session and starts with a tab at `/`. The
+bottom row belongs to the current pane and starts with a tab in its directory.
+Use `[`/`]` to switch tabs and `a`/`r`/`x`/`s` to add, rename, delete, or stop.
+Use K/J to move a tab or d and p/P to cut and paste within its row. Press `i`
+to type; Esc returns to normal without hiding the tab. The session saves the
+focused row, selected tabs, and their modes. Tabs keep running when hidden or
+when a client disconnects. The wheel scrolls tab output for that viewer.
+Dragging the inner edge resizes the container in the session file; the catalog
+size stays the default.
 
 Ctrl+Alt+V enters Vimcp with no selection. Move with hjkl/arrows. Select
 linear text with `v` or Ctrl+Alt+D, or a rectangle with Shift+V or Ctrl+Alt+V.

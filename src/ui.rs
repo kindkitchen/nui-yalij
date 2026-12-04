@@ -15,9 +15,12 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Paragraph},
 };
+use unicode_width::UnicodeWidthStr;
 
+use crate::container::{Row, Tabs};
 use crate::decoration::{Decoration, Theme};
 use crate::folders::{self, Item, Tree, View};
+use crate::global_search::{COLUMNS, Popup, Results};
 use crate::layout::{Draw, Scene, Shown};
 use crate::line_input;
 use crate::runtime::{History, Mark, Screens, lock};
@@ -97,21 +100,28 @@ pub fn view(
     draws(frame.buffer_mut(), &scene.draws);
 }
 
-/// Paint the container once. Surfaces only receive its inner rectangle.
+/// Paint the frame and lay out the global, content and local rows.
 pub fn container(
     frame: &mut Frame,
     area: Rect,
     panel: &crate::panels::Panel,
     active: bool,
-    terminal: bool,
+    row: Row,
+    insert: bool,
     d: &Decoration,
-) -> Rect {
+) -> [Rect; 3] {
     frame.render_widget(Clear, area);
     let mark = if active { "▸" } else { "·" };
-    let hint = if terminal {
-        "Esc: normal"
+    let hint = if insert {
+        "Esc: normal".into()
+    } else if row == Row::Content {
+        format!("{}: rows", d.hint("next-row"))
     } else {
-        "i: terminal"
+        format!(
+            "{}: insert · {}: rows",
+            d.hint("insert"),
+            d.hint("next-row")
+        )
     };
     let title = format!(" {mark} {} · {hint} ", panel.name);
     let style = if active {
@@ -130,27 +140,204 @@ pub fn container(
     } else {
         Block::default()
     };
-    let block = block.title(Span::styled(title, style));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    inner
+    frame.render_widget(block.title(Span::styled(title, style)), area);
+    container_rows(area, panel, row)
 }
 
-/// Where a container draws its surface: inside the border, below the title.
-pub fn panel_inner(area: Rect, panel: &crate::panels::Panel) -> Rect {
+/// Reserve a line for each row, then give most of the space to the focused
+/// one. In taller containers the other rows can show some content too.
+pub fn container_rows(area: Rect, panel: &crate::panels::Panel, row: Row) -> [Rect; 3] {
     let edge = u16::from(panel.border());
-    Rect::new(
-        area.x + edge,
-        area.y + 1,
+    let inner = Rect::new(
+        area.x + edge.min(area.width),
+        area.y + 1.min(area.height),
         area.width.saturating_sub(2 * edge),
         area.height.saturating_sub(1 + edge),
-    )
-    .intersection(area)
+    );
+    let mut heights = [0; 3];
+    if inner.height < 3 {
+        heights[row as usize] = u16::from(inner.height > 0);
+        heights[row.step(-1) as usize] = u16::from(inner.height == 2);
+    } else {
+        let preview = if row == Row::Content { 11 } else { 18 };
+        heights.fill(1 + inner.height.saturating_sub(preview) / 4);
+        heights[row as usize] =
+            inner.height - heights[row.step(1) as usize] - heights[row.step(-1) as usize];
+    }
+    let mut y = inner.y;
+    heights.map(|height| {
+        let rect = Rect { y, height, ..inner };
+        y += height;
+        rect
+    })
 }
 
-pub fn panel_size(area: Rect, panel: &crate::panels::Panel) -> (u16, u16) {
-    let inner = panel_inner(area, panel);
-    (inner.height, inner.width)
+pub fn terminal_body(row: Rect) -> Rect {
+    below(row)
+}
+
+pub fn container_tabs(
+    frame: &mut Frame,
+    area: Rect,
+    row: Row,
+    tabs: Option<&Tabs>,
+    active: bool,
+    cut: Option<u64>,
+    d: &Decoration,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let theme = &d.theme;
+    let muted = Style::new().fg(theme.muted);
+    let chosen = Style::new()
+        .fg(if active { theme.accent } else { theme.active })
+        .reversed()
+        .bold();
+    let bar = frame.buffer_mut();
+    let title = match row {
+        Row::Global => " Global ",
+        Row::Local => " Pane ",
+        Row::Content => "",
+    };
+    let x = bar
+        .set_stringn(
+            area.x,
+            area.y,
+            title,
+            area.width as usize,
+            if active {
+                Style::new().fg(theme.accent).bold()
+            } else {
+                muted
+            },
+        )
+        .0;
+    let room = usize::from(area.right().saturating_sub(x));
+    let Some(tabs) = tabs.filter(|t| !t.tabs.is_empty()) else {
+        bar.set_stringn(x, area.y, format!("{}: add", d.hint("add")), room, muted);
+        return;
+    };
+    let mut first = tabs.active;
+    let mut width = tabs.tabs[first].name.width() + 2;
+    while first > 0 {
+        let more = tabs.tabs[first - 1].name.width() + 2;
+        if width + more > room {
+            break;
+        }
+        width += more;
+        first -= 1;
+    }
+    let mut x = x;
+    for (i, tab) in tabs.tabs.iter().enumerate().skip(first) {
+        if x >= area.right() {
+            break;
+        }
+        let style = if i == tabs.active { chosen } else { muted };
+        let style = if Some(tab.terminal) == cut {
+            style.fg(theme.error)
+        } else {
+            style
+        };
+        x = bar
+            .set_stringn(
+                x,
+                area.y,
+                format!(" {} ", tab.name),
+                (area.right() - x) as usize,
+                style,
+            )
+            .0;
+    }
+}
+
+pub fn container_terminal(
+    frame: &mut Frame,
+    area: Rect,
+    terminal: &Terminal,
+    screen: Option<&crate::runtime::Screen>,
+    cursor: bool,
+    mark: Option<Mark>,
+    d: &Decoration,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let running = terminal.status == Status::Running;
+    let buffer = frame.buffer_mut();
+    let position = screen.and_then(|screen| terminal_view(buffer, area, screen, mark, running));
+    if cursor && let Some(position) = position {
+        frame.set_cursor_position(position);
+    }
+    if !running {
+        let (message, color) = status(terminal, &d.theme);
+        frame.buffer_mut().set_stringn(
+            area.x,
+            area.bottom() - 1,
+            format!(" {message} · {}: restart ", d.hint("enter")),
+            area.width as usize,
+            color,
+        );
+    }
+}
+
+pub fn container_content_label(
+    frame: &mut Frame,
+    area: Rect,
+    surface: crate::panels::Surface,
+    theme: &Theme,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let text = match surface {
+        crate::panels::Surface::Navigation => " Navigation ",
+        crate::panels::Surface::Visits => " Visits ",
+        crate::panels::Surface::Empty => " Empty ",
+    };
+    frame
+        .buffer_mut()
+        .set_stringn(area.x, area.y, text, area.width as usize, theme.muted);
+}
+
+pub fn container_prompt(
+    frame: &mut Frame,
+    area: Rect,
+    p: &crate::container::Prompt,
+    name: &str,
+    theme: &Theme,
+) {
+    let (title, input) = match &p.operation {
+        Operation::Create { input } => ("New terminal:", Some(input.as_str())),
+        Operation::Rename { input } => ("Rename terminal:", Some(input.as_str())),
+        Operation::Remove => ("Remove terminal?", None),
+        Operation::Stop => ("Stop terminal?", None),
+    };
+    if area.height < 3 || area.width < 3 {
+        return;
+    }
+    let width = area.width.min(42);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - 3) / 2,
+        width,
+        3,
+    );
+    frame.render_widget(Clear, popup);
+    if let Some(text) = input {
+        let (shown, cell) = line_input::view(text, p.caret, width - 2);
+        frame.render_widget(
+            Paragraph::new(shown).block(popup_block(title, theme)),
+            popup,
+        );
+        frame.set_cursor_position((popup.x + 1 + cell, popup.y + 1));
+    } else {
+        frame.render_widget(
+            Paragraph::new(format!("{name} · enter: confirm  esc: cancel"))
+                .block(popup_block(title, theme)),
+            popup,
+        );
+    }
 }
 
 pub fn panel_terminal(
@@ -186,6 +373,7 @@ pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decor
         ("Window", "lays out panes"),
         ("Pane", "shows a terminal"),
         ("Terminal", "runs a program"),
+        ("Container", "holds content and terminal tabs"),
     ];
     let width = area.width.saturating_sub(4);
     let columns = width >= 70;
@@ -193,6 +381,7 @@ pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decor
     let mut keys = vec![Line::styled("Keybindings", heading)];
     let open = &[
         ("edit-config", "Settings"),
+        ("global-search", "Pane search"),
         ("direct-nav", "Navigate"),
         ("direct-files", "Files"),
         ("direct-visits", "Visits"),
@@ -251,6 +440,9 @@ pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decor
                 ("container:bottom", "Bottom"),
                 ("container:top", "Top"),
                 ("container:right", "Right"),
+                ("next-row", "Next row"),
+                ("previous-row", "Previous row"),
+                ("insert", "Type in tab"),
             ],
         ),
         ("Leave", &[("detach", "Detach"), ("quit", "Shut down")]),
@@ -588,6 +780,162 @@ fn search_panel(
                     input.y,
                 ));
             }
+        }
+    }
+}
+
+/// A framed popup centered over the current surface, with one result column
+/// per way to match and a single preview that follows the focused result.
+pub fn pane_search(
+    frame: &mut Frame,
+    nui: &Nui,
+    runtime: &impl Screens,
+    popup: &Popup,
+    results: &Results,
+    d: &Decoration,
+) {
+    let area = frame.area();
+    if area.is_empty() {
+        return;
+    }
+    let margin_x = area.width / 16;
+    let margin_y = area.height / 10;
+    let area = Rect::new(
+        area.x + margin_x,
+        area.y + margin_y,
+        area.width - 2 * margin_x,
+        area.height - 2 * margin_y,
+    );
+    let theme = &d.theme;
+    let block = popup_block(" Pane search ", theme);
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
+    let [query, body, preview, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let columns: [Rect; 3] = Layout::horizontal([Constraint::Fill(1); 3])
+        .spacing(1)
+        .areas(body);
+    let buffer = frame.buffer_mut();
+    for (i, (column, hits)) in columns.into_iter().zip(results).enumerate() {
+        let focused = i == popup.column;
+        let heading = format!(" {} · {}", COLUMNS[i], hits.len());
+        let title = if focused {
+            Span::raw(heading).fg(theme.accent).bold()
+        } else {
+            Span::raw(heading).fg(theme.muted)
+        };
+        let highlight = if focused {
+            Style::new().bold().reversed()
+        } else {
+            Style::new().underlined()
+        };
+        listing(
+            buffer,
+            column,
+            title,
+            hits.len(),
+            Some((popup.selected[i], highlight)),
+            |index| {
+                let hit = &hits[index];
+                let line = format!(" {} {}", d.icons.terminal(), hit.name);
+                let detail = hit
+                    .excerpt
+                    .as_deref()
+                    .or(hit.cwd.as_deref())
+                    .unwrap_or(&hit.context);
+                Entry {
+                    label: Line::raw(line),
+                    path: Some(Span::raw(detail.to_owned()).fg(theme.muted)),
+                }
+            },
+        );
+        if hits.is_empty() && column.height > 1 && column.width > 0 {
+            let message = if i == 2 && popup.query.trim().is_empty() {
+                " Type to search output"
+            } else {
+                " No matches"
+            };
+            buffer.set_stringn(
+                column.x,
+                column.y + 1,
+                message,
+                column.width as usize,
+                theme.muted,
+            );
+        }
+    }
+    rules(buffer, &columns, theme);
+    if !preview.is_empty()
+        && let Some(hit) = popup.hit(results)
+    {
+        let title = format!(" Preview · {} › {} ", hit.context, hit.name);
+        buffer.set_stringn(
+            preview.x,
+            preview.y,
+            &title,
+            preview.width as usize,
+            theme.accent,
+        );
+        let mut view = below(preview);
+        if !view.is_empty()
+            && let Some(detail) = hit.excerpt.as_deref().or(hit.cwd.as_deref())
+        {
+            buffer.set_stringn(
+                view.x,
+                view.y,
+                format!(" {detail}"),
+                view.width as usize,
+                theme.muted,
+            );
+            view = below(view);
+        }
+        if let Some((session, terminal)) = hit.target.terminal(nui) {
+            if let Some(screen) = runtime.screen_at(session, terminal) {
+                terminal_view(buffer, view, screen, None, true);
+            } else if let Some(t) = nui.sessions[session].terminal(terminal)
+                && !view.is_empty()
+            {
+                let (message, color) = self::status(t, theme);
+                buffer.set_stringn(view.x, view.y, message, view.width as usize, color);
+            }
+        }
+    }
+    if !status.is_empty() {
+        let hint = if popup.editing {
+            "Type to filter · Tab: browse · Enter: open · Esc: close".into()
+        } else {
+            format!(
+                "{}{}{}{}: move · Tab: filter · Enter: open · Esc: close",
+                d.hint("left"),
+                d.hint("next"),
+                d.hint("previous"),
+                d.hint("right")
+            )
+        };
+        buffer.set_stringn(status.x, status.y, hint, status.width as usize, theme.muted);
+    }
+    if !query.is_empty() {
+        let width = query.width.saturating_sub(2);
+        let caret = if popup.editing { popup.caret } else { None };
+        let (shown, cell) = line_input::view(&popup.query, caret, width);
+        buffer.set_stringn(
+            query.x,
+            query.y,
+            format!("/ {shown}"),
+            query.width as usize,
+            theme.accent,
+        );
+        if popup.editing {
+            frame.set_cursor_position((query.x + (2 + cell).min(query.width - 1), query.y));
         }
     }
 }
@@ -1342,29 +1690,37 @@ fn pane(
     scroll: Option<Mark>,
 ) -> Option<Position> {
     let terminal = nui.shown(shown.at)?;
-    let running = terminal.status == Status::Running;
-    runtime
-        .screen_at(shown.at.session, terminal.id)
-        .and_then(|screen| {
-            let parser = lock(screen);
-            if let Some(mark) = scroll.filter(|_| !parser.screen().alternate_screen()) {
-                let history = &parser.callbacks().history;
-                let offset = history.offset(mark);
-                if offset > 0 && !shown.area.is_empty() {
-                    draw_history(
-                        buffer,
-                        shown.area,
-                        parser.screen(),
-                        history,
-                        offset,
-                        !running,
-                    );
-                    return None;
-                }
-            }
-            let cursor = draw_screen(buffer, shown.area, parser.screen(), !running);
-            cursor.filter(|_| running && !parser.screen().hide_cursor())
-        })
+    terminal_view(
+        buffer,
+        shown.area,
+        runtime.screen_at(shown.at.session, terminal.id)?,
+        scroll,
+        terminal.status == Status::Running,
+    )
+}
+
+fn terminal_view(
+    buffer: &mut Buffer,
+    area: Rect,
+    screen: &crate::runtime::Screen,
+    mark: Option<Mark>,
+    running: bool,
+) -> Option<Position> {
+    if area.is_empty() {
+        return None;
+    }
+    let parser = lock(screen);
+    let screen = parser.screen();
+    if let Some(mark) = mark.filter(|_| !screen.alternate_screen()) {
+        let history = &parser.callbacks().history;
+        let offset = history.offset(mark);
+        if offset > 0 {
+            draw_history(buffer, area, screen, history, offset, !running);
+            return None;
+        }
+    }
+    let cursor = draw_screen(buffer, area, screen, !running);
+    cursor.filter(|_| running && !screen.hide_cursor())
 }
 
 /// Keep only one copy of the history. Decode the visible rows, with their
@@ -1603,6 +1959,39 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn search_popup_and_container_rows_fit_small_screens() {
+        let d = Decoration::default();
+        let mut nui = sample();
+        nui.normalize().unwrap();
+        let origin = Place::at(&nui, Level::Pane, Location::default()).unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        let runtime = Runtime::new(events, (24, 80));
+        let panels = crate::panels::Panels::default();
+        let panel = panels.named("top").unwrap();
+        let popup = Popup::new(origin);
+        let results = crate::global_search::matches(&nui, &panels, &runtime, "");
+        for (w, h) in [(1, 1), (10, 2), (20, 3), (30, 8), (110, 30)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = panel.area(frame.area());
+                    for row in Row::ALL {
+                        let rows = container(frame, area, panel, true, row, false, &d);
+                        assert!(
+                            rows.windows(2)
+                                .all(|pair| pair[0].bottom() == pair[1].top())
+                        );
+                        for at in rows {
+                            assert!(at.right() <= area.right() && at.bottom() <= area.bottom());
+                        }
+                    }
+                    pane_search(frame, &nui, &runtime, &popup, &results, &d);
+                })
+                .unwrap();
         }
     }
 

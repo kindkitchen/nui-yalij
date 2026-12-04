@@ -23,9 +23,12 @@
 
 use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 
-use crate::state::{
-    ContainerSize, DEFAULT_LAYOUT, Level, Location, Navigation, Nui, Operation, Pane, Search,
-    SearchHit, Session, Status, Terminal, Window, Workspace,
+use crate::{
+    container::Container,
+    state::{
+        DEFAULT_LAYOUT, Level, Location, Navigation, Nui, Operation, Pane, Search, SearchHit,
+        Session, Status, Terminal, Window, Workspace,
+    },
 };
 
 const HEADER: &str = "// nui-yalij state: the single source of truth, applied live when changed.\n";
@@ -67,19 +70,11 @@ fn session(session: &Session) -> KdlNode {
         session.active,
     );
     if !session.containers.is_empty() {
-        let sizes = session
+        let containers = session
             .containers
             .iter()
-            .fold(self::node("containers"), |n, c| {
-                n.child(
-                    self::node("container")
-                        .arg(c.name.as_str())
-                        .option("height", c.height.map(i128::from))
-                        .option("width", c.width.map(i128::from))
-                        .0,
-                )
-            });
-        node = node.child(sizes.0);
+            .fold(self::node("containers"), |n, c| n.child(c.encode()));
+        node = node.child(containers.0);
     }
     for terminal in &session.terminals {
         node = node.child(self::terminal(terminal));
@@ -223,7 +218,7 @@ impl Node {
         self
     }
 
-    fn option(self, key: &str, value: Option<impl Into<KdlValue>>) -> Node {
+    pub(crate) fn option(self, key: &str, value: Option<impl Into<KdlValue>>) -> Node {
         match value {
             Some(value) => self.prop(key, value),
             None => self,
@@ -348,20 +343,20 @@ impl<'a> Decoder<'a> {
             active: entries.index("active")?.unwrap_or(0),
             ..Session::default()
         };
+        let mut containers = false;
         for child in self.children(node, &["containers", "terminal", "workspace", "window"])? {
             match child.name().value() {
-                "containers" => {
-                    self.read(child, &[])?;
-                    for size in self.children(child, &["container"])? {
-                        let entries = self.read(size, &["height", "width"])?;
-                        self.children(size, &[])?;
-                        session.containers.push(ContainerSize {
-                            name: entries.string_arg()?,
-                            height: entries.number("height")?,
-                            width: entries.number("width")?,
-                        });
+                "containers" if !containers => {
+                    containers = true;
+                    crate::global::check(child, "containers", &[], &["container"], 0)?;
+                    for container in crate::global::children(child) {
+                        session.containers.push(
+                            Container::decode(container)
+                                .map_err(|error| self.error(container, &error))?,
+                        );
                     }
                 }
+                "containers" => return Err(self.error(child, "duplicate containers")),
                 "terminal" => session.terminals.push(self.terminal(child)?),
                 // the older shape: a window of tabs is a workspace of windows
                 "window" => session.workspaces.push(self.workspace(child, "tab")?),
@@ -646,15 +641,16 @@ mod tests {
         nui.sessions[0].layout = "columns".into();
         nui.sessions[0].active = 1;
         nui.sessions[0].containers = vec![
-            ContainerSize {
+            Container {
                 name: "top".into(),
                 height: Some(70),
-                width: None,
+                ..Default::default()
             },
-            ContainerSize {
+            Container {
                 name: "moved".into(),
                 height: Some(20),
                 width: Some(45),
+                ..Default::default()
             },
         ];
         let terminal = &mut nui.sessions[0].terminals[1];
@@ -763,7 +759,7 @@ mod tests {
         assert!(
             decode("session main { containers { container top depth=3 } }")
                 .unwrap_err()
-                .contains("unknown property depth")
+                .contains("property depth")
         );
         assert!(decode("attached 0").is_err());
     }

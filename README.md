@@ -186,26 +186,34 @@ starts a daemon or writes state.
 
 ## Primitives and keys
 
-`Session -> Workspace -> Window -> Pane`, each container holding at least one child.
+`Session -> Workspace -> Window -> Pane`. Each group in that tree holds at least one child.
 
 - A **session** owns terminals, independently persisted.
 - **Workspaces** and **windows** are groupings, each a marker of one visualization.
 - A **pane** shows a terminal by id; many panes may show the same terminal.
-- A container's layout strategy places its children. Built-in `tabs` shows the
+- A group's layout strategy places its children. Built-in `tabs` shows the
   active child; plugins provide other strategies.
+- A **container** is an overlay with content and two rows of terminal tabs.
+  Those tabs use session-owned terminals but are not panes in the tree.
 
 Default keys (overridable by decoration):
 
 | Where      | Key         | Action |
 |------------|-------------|--------|
 | anywhere in nui-yalij | Ctrl+Alt+, | Edit global settings in a private fullscreen editor |
+| anywhere in nui-yalij | Ctrl+Alt+/ | Search names, locations, and terminal output |
 | view / containers | Ctrl+Alt+T / F / B | Open native navigation, the file tree, or visits fullscreen, without a container |
 | view / containers | Ctrl+Alt+Command+Space | Open, raise, or close the container showing navigation (`t` in a pane does too) |
 | view / containers | Ctrl+Alt+H/J/K/L | Toggle the left/bottom/top/right container |
 | view / containers | Esc twice | Open or raise navigation without closing other containers (300 ms) |
 | view       | Esc held    | Open navigation (600 ms) |
-| container  | i / Esc     | Show its own shell / hide it and return to normal content |
-| container  | mouse wheel | Scroll its shell's output back; typing returns to the bottom |
+| container  | Tab / Shift+Tab | Focus the next / previous row |
+| terminal tab, normal | [ / ] | Select the previous / next tab in this row |
+| terminal tab, normal | i / Esc | Enter insert mode / close the container |
+| terminal tab, insert | Esc | Return to normal mode, keeping the terminal in view |
+| terminal tab, normal | a / r / x / s | Add / rename / remove / stop the selected tab |
+| terminal tab, normal | K / J or d then p / P | Reorder, or cut and paste after / before another tab in this row |
+| terminal tab | mouse wheel | Scroll output back; typing returns to the bottom |
 | containers | drag the inner edge | Resize it; the attached session keeps the size |
 | view       | wheel / Ctrl+Alt+Page Up or Page Down | Scroll this pane’s history |
 | view       | enter       | Restart the focused stopped/exited terminal |
@@ -289,7 +297,28 @@ to as well. Navigation overlays the full terminal scene. Cells outside the panel
   folders follow shells as they `cd`; the place stays by path, not position.
   An icon tells a folder from a terminal: see `icons` in decoration.
 
-### Pane search
+### Search from anywhere
+
+**Ctrl+Alt+/** (Control+Option+/ on Mac) opens a framed popup above the current
+view, container, or editor. Type one query. Three columns show matches by
+**Name**, **Location**, and **Content** across all sessions. Names and current
+directories are fuzzy-ranked separately. Content finds literal text in the
+live screen and up to 10,000 retained output rows per terminal. Uppercase
+makes the content query case-sensitive. Output is searched in memory only.
+
+Press **Tab** to browse; **h/l** switch columns and **j/k** move through results.
+Arrows also work while browsing. The preview follows the selected result.
+**Enter** opens it straight from either the query or the list. **Esc** returns
+to the same view. Rebind the popup with `global-search` if the outer terminal
+does not forward the default key.
+
+A pane result enters that pane. A result in a container opens the container
+and selects that terminal tab. A shared tab opens over the pane where search
+started, or over the active pane of its own session for a match in another
+session. A pane-local tab opens over the pane that owns it. Both restore the
+tab's saved mode.
+
+### Search inside navigation
 
 `/` in either representation opens a search prompt with a pane list below and
 a preview alongside. Every key updates the fuzzy-ranked matches across **all
@@ -349,15 +378,20 @@ For a global file `/path/global-state.kdl`, session 4 lives in:
 ```kdl
 session main id=4 active=1 {
     containers {
-        container left width=50
+        container left width=50 focus=local {
+            global { tab root terminal=3 }
+            local 3 { tab tools terminal=4 insert=#true }
+        }
     }
     terminal 1 command="/bin/zsh" cwd="/home/me" pid=4242 program=vim title="~"
     terminal 2 command=htop status=stopped {
         args "-d" "10"
     }
+    terminal 3 command="/bin/zsh" cwd="/"
+    terminal 4 command="/bin/zsh" cwd="/home/me"
     workspace dev {
         window layout=columns {
-            pane terminal=1
+            pane terminal=1 uid=3
             pane monitor terminal=2
         }
     }
@@ -365,8 +399,10 @@ session main id=4 active=1 {
 ```
 
 The session id stays fixed across renames and catalog reordering. Terminal ids
-are local to a session. `containers` holds the sizes its containers were
-dragged to, percentages from 1 to 100; it is written only once one was. Defaults are `layout=tabs`, `active=1`, `status=running`;
+are local to a session. `containers` holds sizes, focused rows, and tabs.
+`local 3` names the pane placement with `uid=3`; moving that pane keeps its
+rows, and removing it removes them. Sizes are percentages from 1 to 100.
+Defaults are `layout=tabs`, `active=1`, `status=running`;
 other statuses are `stopped` and `exited`. Unnamed workspaces/windows/panes derive
 their labels from what they show. The earlier shape, sessions of `window`s of
 `tab`s, still reads as the same levels and is written in the current one.
@@ -442,16 +478,20 @@ containers {
   first one that holds it. To rebind navigation and a named container
   separately, use e.g. `keys { panel f1; "container:extra" f2 }` in decoration.
   Client presence records open names back-to-front, e.g. `overlays bottom top`.
-- **Each container has one private shell.** Press `i` in normal mode to open
-  it in the current pane's directory. Escape returns to normal mode without
-  stopping the shell. Closing or raising the container keeps its mode: a
-  container closed in insert mode shows its shell again when reopened.
-  Enter `exit` to end the shell and return to normal mode. Other viewers
-  can't see it. It is not saved and ends on disconnect.
-  The mouse wheel scrolls its output back, up to 10 000 rows. `↑n/m` at
-  the top right tells how far. Typing or pasting returns to the bottom. A
-  program asking for the mouse gets the wheel itself; one on the alternate
-  screen (vim, less) gets arrows.
+- **Each container has three rows.** On top, its global tabs are shared
+  by all panes in the session. The first tab starts in `/`. In the middle,
+  the container shows its usual navigation, visits, or empty content.
+  On the bottom, each main pane has its own tabs. Its first tab starts
+  in that pane's current directory. The default tabs are created on
+  first open; added tabs inherit the selected tab's directory.
+- **Tabs and focus are saved in the session.** Use Tab or Shift+Tab to focus
+  a row. In a terminal row, use `[`/`]` to select a tab. Press `i` to type
+  and Escape to leave the tab in normal mode. In insert mode Tab and brackets
+  go to the program for completion and text. Hidden tabs keep running.
+  Reopening a container restores its focused row, active tab, and mode.
+  The mouse wheel or Ctrl+Alt+Page Up/Down scrolls the output for this viewer.
+  Typing or pasting returns to the bottom. Enter restarts a stopped or
+  exited terminal.
 - **Visits are decorated as navigation.** A tab counts them, the visited panes
   fill the left half, and the right half previews the selected pane's terminal,
   as navigation previews the hovered pane. The keys are on the status line.
@@ -526,6 +566,7 @@ layers use the same schema.
 editor "vi"
 keys {
     edit-config "ctrl-alt-,"
+    global-search "ctrl-alt-/"
     direct-nav ctrl-alt-t
     direct-files ctrl-alt-f
     direct-visits ctrl-alt-b
@@ -536,6 +577,9 @@ keys {
     previous k up
     previous-tab "["
     next-tab "]"
+    previous-row shift-tab
+    next-row tab
+    insert i
     add a
     rename r
     remove x
@@ -593,8 +637,8 @@ works in the terminal view and containers. Hold works only in the terminal view.
 gestures double-escape-ms=0 hold-escape-ms=800
 ```
 
-The main pane receives the first Escape immediately. In a container shell,
-the first Escape hides the shell immediately. In a normal container, a single
+The main pane receives the first Escape immediately. In a terminal tab,
+the first Escape leaves insert mode immediately. In a normal container, a single
 Escape waits out the double-press window so a double press keeps the stack.
 Precise holds require the outer terminal's kitty keyboard repeat/
 release reports, which the client now requests. Other terminals use a recent
@@ -780,12 +824,13 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Tests include real multi-client PTYs, same/different sessions, foreign-session
-navigation edits, Escape gestures, live/frozen fuzzy search, config/skill CLI
+navigation edits, Escape gestures, fuzzy navigation search, global pane and
+terminal-output search, config/skill CLI
 commands, concurrent startup, live files, reconnect/restart, per-instance
 profiles, decoration precedence/reload, inside attach and commands, resize
 ownership, REPL confirmation, forced shutdown, the fs representation following
-shells into folders, container shells scrolling and containers dragged to a
-size their session keeps, and the conversations of programs with the terminal
+shells into folders, persistent container tabs and per-view scroll positions,
+container resizing, and the conversations of programs with the terminal
 around (keys, focus, colors, clipboard, titles, progress, history, screens).
 
 PTY content stays in memory: disconnect/reconnect preserves it, server restart
