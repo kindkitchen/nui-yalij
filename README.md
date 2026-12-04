@@ -195,6 +195,9 @@ starts a daemon or writes state.
   active child; plugins provide other strategies.
 - A **container** is an overlay with content and two rows of terminal tabs.
   Those tabs use session-owned terminals but are not panes in the tree.
+  Each row starts with a rule. Only the focused row has a heavy colored rule
+  and a reversed choice. In insert mode, keys go into the terminal: its rule
+  ends with `INSERT`, and the frame and the rule take the `active` color.
 
 Default keys (overridable by decoration):
 

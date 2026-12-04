@@ -125,7 +125,7 @@ pub fn container(
     };
     let title = format!(" {mark} {} · {hint} ", panel.name);
     let style = if active {
-        Style::new().fg(d.theme.accent).bold()
+        Style::new().fg(focus(&d.theme, insert)).bold()
     } else {
         Style::new().fg(d.theme.muted)
     };
@@ -176,6 +176,46 @@ pub fn terminal_body(row: Rect) -> Rect {
     below(row)
 }
 
+/// Where keys go: the accent, or the active color while they go into a terminal.
+fn focus(theme: &Theme, insert: bool) -> Color {
+    if insert { theme.active } else { theme.accent }
+}
+
+/// How the names on the rule of a row look.
+struct Look {
+    title: Style,
+    chosen: Style,
+    other: Style,
+}
+
+/// The first line of a container row: a rule under its names. The focused
+/// row has a heavy one in the focus color, and only it reverses its choice.
+fn rule(buffer: &mut Buffer, area: Rect, focus: Option<Color>, theme: &Theme) -> Look {
+    let (symbol, color) = focus.map_or(("─", theme.muted), |color| ("━", color));
+    if !area.is_empty() {
+        let width = usize::from(area.width);
+        buffer.set_stringn(area.x, area.y, symbol.repeat(width), width, color);
+    }
+    let other = Style::new().fg(theme.muted);
+    match focus {
+        Some(color) => Look {
+            title: Style::new().fg(color).bold(),
+            chosen: Style::new().fg(color).reversed().bold(),
+            other,
+        },
+        None => Look {
+            title: other,
+            chosen: Style::new().fg(Color::Reset).bold(),
+            other,
+        },
+    }
+}
+
+/// The width of ` INSERT `.
+const BADGE: u16 = 8;
+
+/// The rule of a terminal row: its name, its tabs and, when keys go into
+/// its terminal, ` INSERT ` at the end.
 pub fn container_tabs(
     frame: &mut Frame,
     area: Rect,
@@ -189,12 +229,9 @@ pub fn container_tabs(
         return;
     }
     let theme = &d.theme;
-    let muted = Style::new().fg(theme.muted);
-    let chosen = Style::new()
-        .fg(if active { theme.accent } else { theme.active })
-        .reversed()
-        .bold();
+    let insert = tabs.and_then(Tabs::selected).is_some_and(|tab| tab.insert);
     let bar = frame.buffer_mut();
+    let look = rule(bar, area, active.then(|| focus(theme, insert)), theme);
     let title = match row {
         Row::Global => " Global ",
         Row::Local => " Pane ",
@@ -202,20 +239,24 @@ pub fn container_tabs(
     };
     let x = bar
         .set_stringn(
-            area.x,
+            area.x + 1,
             area.y,
             title,
-            area.width as usize,
-            if active {
-                Style::new().fg(theme.accent).bold()
-            } else {
-                muted
-            },
+            area.width.saturating_sub(1) as usize,
+            look.title,
         )
-        .0;
-    let room = usize::from(area.right().saturating_sub(x));
+        .0
+        .saturating_add(1);
+    let mut end = area.right();
+    if active && insert && end.saturating_sub(x) >= 2 * BADGE {
+        end -= BADGE + 1;
+        bar.set_string(end, area.y, " INSERT ", look.chosen);
+        end -= 1;
+    }
+    let room = usize::from(end.saturating_sub(x));
     let Some(tabs) = tabs.filter(|t| !t.tabs.is_empty()) else {
-        bar.set_stringn(x, area.y, format!("{}: add", d.hint("add")), room, muted);
+        let hint = format!(" {}: add ", d.hint("add"));
+        bar.set_stringn(x, area.y, hint, room, look.other);
         return;
     };
     let mut first = tabs.active;
@@ -230,10 +271,14 @@ pub fn container_tabs(
     }
     let mut x = x;
     for (i, tab) in tabs.tabs.iter().enumerate().skip(first) {
-        if x >= area.right() {
+        if x >= end {
             break;
         }
-        let style = if i == tabs.active { chosen } else { muted };
+        let style = if i == tabs.active {
+            look.chosen
+        } else {
+            look.other
+        };
         let style = if Some(tab.terminal) == cut {
             style.fg(theme.error)
         } else {
@@ -244,7 +289,7 @@ pub fn container_tabs(
                 x,
                 area.y,
                 format!(" {} ", tab.name),
-                (area.right() - x) as usize,
+                (end - x) as usize,
                 style,
             )
             .0;
@@ -285,6 +330,7 @@ pub fn container_content_label(
     frame: &mut Frame,
     area: Rect,
     surface: crate::panels::Surface,
+    active: bool,
     theme: &Theme,
 ) {
     if area.is_empty() {
@@ -295,9 +341,10 @@ pub fn container_content_label(
         crate::panels::Surface::Visits => " Visits ",
         crate::panels::Surface::Empty => " Empty ",
     };
-    frame
-        .buffer_mut()
-        .set_stringn(area.x, area.y, text, area.width as usize, theme.muted);
+    let buffer = frame.buffer_mut();
+    let look = rule(buffer, area, active.then_some(theme.accent), theme);
+    let room = area.width.saturating_sub(1) as usize;
+    buffer.set_stringn(area.x + 1, area.y, text, room, look.title);
 }
 
 pub fn container_prompt(
@@ -598,7 +645,7 @@ pub fn navigation_in(
     let columns = native_columns(nui, navigation, sections, decoration.columns);
     let buffer = frame.buffer_mut();
     let theme = &decoration.theme;
-    tabs(buffer, bar, nui.representation, theme);
+    tabs(buffer, bar, nui.representation, active, theme);
     match nui.representation {
         StateRepresentation::Native => native(
             buffer, nui, runtime, navigation, &columns, decoration, shelf,
@@ -940,17 +987,18 @@ pub fn pane_search(
     }
 }
 
-/// A tab for each representation, independent of the container's border.
-fn tabs(buffer: &mut Buffer, area: Rect, shown: StateRepresentation, theme: &Theme) {
+/// A tab for each representation, on the rule of the row showing them.
+fn tabs(buffer: &mut Buffer, area: Rect, shown: StateRepresentation, active: bool, theme: &Theme) {
     if area.is_empty() {
         return;
     }
+    let look = rule(buffer, area, active.then_some(theme.accent), theme);
     let mut x = area.x + 1;
     for representation in StateRepresentation::ALL {
         let style = if representation == shown {
-            Style::new().fg(theme.accent).bold().reversed()
+            look.chosen
         } else {
-            Style::new().fg(theme.muted)
+            look.other
         };
         let name = format!(" {} ", representation.name());
         let room = area.right().saturating_sub(x) as usize;
@@ -1135,6 +1183,7 @@ pub fn visits(
     runtime: &impl Screens,
     visits: &crate::panels::Visits,
     decoration: &Decoration,
+    active: bool,
 ) {
     if area.is_empty() {
         return;
@@ -1194,9 +1243,10 @@ pub fn visits(
             Constraint::Length(Line::raw(&counter).width() as u16),
         ])
         .areas(bar);
+        let look = rule(buffer, bar, active.then_some(theme.accent), theme);
         if tab.width > 1 {
-            let style = Style::new().fg(theme.accent).bold().reversed();
-            buffer.set_stringn(tab.x + 1, tab.y, " visits ", tab.width as usize - 1, style);
+            let room = tab.width as usize - 1;
+            buffer.set_stringn(tab.x + 1, tab.y, " visits ", room, look.chosen);
         }
         buffer.set_stringn(
             number.x,
@@ -1996,6 +2046,63 @@ mod tests {
     }
 
     #[test]
+    fn only_the_focused_row_is_heavy_reversed_and_tells_insert_mode() {
+        let d = Decoration::default();
+        let panels = crate::panels::Panels::default();
+        let panel = panels.named("top").unwrap();
+        let tabs = |insert| Tabs {
+            active: 1,
+            tabs: ["one", "two"]
+                .into_iter()
+                .zip(1..)
+                .map(|(name, terminal)| crate::container::Tab {
+                    name: name.into(),
+                    terminal,
+                    insert,
+                })
+                .collect(),
+        };
+        for insert in [false, true] {
+            let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = panel.area(frame.area());
+                    let rows = container(frame, area, panel, true, Row::Global, insert, &d);
+                    for row in [Row::Global, Row::Local] {
+                        let at = rows[row as usize];
+                        let focused = row == Row::Global;
+                        container_tabs(frame, at, row, Some(&tabs(insert)), focused, None, &d);
+                    }
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let rows: Vec<String> = (0..20)
+                .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
+                .collect();
+            let global = rows.iter().position(|r| r.contains(" Global ")).unwrap();
+            let local = rows.iter().position(|r| r.contains(" Pane ")).unwrap();
+            assert!(rows[global].contains('━'), "{}", rows[global]);
+            assert_eq!(
+                rows[global].contains(" INSERT "),
+                insert,
+                "{}",
+                rows[global]
+            );
+            assert!(rows[local].contains('─') && !rows[local].contains('━'));
+            assert!(!rows[local].contains(" INSERT "), "{}", rows[local]);
+            assert!(marked(buffer, &rows, global, " two ").contains(Modifier::REVERSED));
+            assert!(!marked(buffer, &rows, local, " two ").contains(Modifier::REVERSED));
+            // the frame takes the color of where keys go
+            let color = if insert {
+                d.theme.active
+            } else {
+                d.theme.accent
+            };
+            assert_eq!(buffer[(0, 0)].fg, color);
+        }
+    }
+
+    #[test]
     fn named_panes_have_a_dim_path_on_the_next_line() {
         let mut nui = sample();
         let first = Location::default();
@@ -2141,7 +2248,8 @@ mod tests {
             terminal
                 .draw(|frame| {
                     let area = frame.area();
-                    super::visits(frame, area, &nui, &runtime, visits, &Decoration::default())
+                    let d = Decoration::default();
+                    super::visits(frame, area, &nui, &runtime, visits, &d, true)
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();

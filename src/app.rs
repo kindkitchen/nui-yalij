@@ -2551,9 +2551,9 @@ impl App {
                                 &c.shelf,
                                 !searching,
                             ),
-                            Surface::Visits => {
-                                ui::visits(frame, area, &nui, &screens, &c.visits, &base)
-                            }
+                            Surface::Visits => ui::visits(
+                                frame, area, &nui, &screens, &c.visits, &base, !searching,
+                            ),
                             Surface::Empty => {}
                         }
                     } else {
@@ -2626,11 +2626,13 @@ impl App {
                                 }
                             }
                             let content = rows[Row::Content as usize];
+                            let focused = active && !searching && row == Row::Content;
                             if content.height < 3 || panel.surface == Surface::Empty {
                                 ui::container_content_label(
                                     frame,
                                     content,
                                     panel.surface,
+                                    focused,
                                     &d.theme,
                                 );
                             } else {
@@ -2642,11 +2644,11 @@ impl App {
                                         &decoration,
                                         content,
                                         &c.shelf,
-                                        active && !searching && row == Row::Content,
+                                        focused,
                                     ),
-                                    Surface::Visits => {
-                                        ui::visits(frame, content, &nui, &screens, &c.visits, d)
-                                    }
+                                    Surface::Visits => ui::visits(
+                                        frame, content, &nui, &screens, &c.visits, d, focused,
+                                    ),
                                     Surface::Empty => {}
                                 }
                             }

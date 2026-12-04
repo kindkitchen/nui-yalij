@@ -253,7 +253,9 @@ The top row is shared across the session and starts with a tab at `/`. The
 bottom row belongs to the current pane and starts with a tab in its directory.
 Use `[`/`]` to switch tabs and `a`/`r`/`x`/`s` to add, rename, delete, or stop.
 Use K/J to move a tab or d and p/P to cut and paste within its row. Press `i`
-to type; Esc returns to normal without hiding the tab. The session saves the
+to type; Esc returns to normal without hiding the tab. Only the focused row
+has a heavy colored rule and a reversed tab. In insert mode its rule ends
+with `INSERT`, and the frame takes the `active` color. The session saves the
 focused row, selected tabs, and their modes. Tabs keep running when hidden or
 when a client disconnects. The wheel scrolls tab output for that viewer.
 Dragging the inner edge resizes the container in the session file; the catalog
