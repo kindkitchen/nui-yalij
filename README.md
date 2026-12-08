@@ -217,12 +217,13 @@ Default keys (overridable by decoration):
 |------------|-------------|--------|
 | anywhere in nui-yalij | Ctrl+Alt+, | Edit global settings in a private fullscreen editor |
 | anywhere in nui-yalij | Ctrl+Alt+/ | Search names, locations, and terminal output |
+| anywhere in nui-yalij | Ctrl+Alt+Space | Toggle keyboard pass-through for this client |
 | view / containers | Ctrl+Alt+T / F / B | Open native navigation, the file tree, or visits fullscreen, without a container |
 | view / containers | Ctrl+Alt+Command+Space | Open, raise, or close the container showing navigation (`t` in a pane does too) |
 | view / containers | Ctrl+Alt+H/J/K/L | Toggle the left/bottom/top/right container |
-| view / containers | Esc twice | Open or raise navigation without closing other containers (300 ms) |
-| view       | Esc held    | Open navigation (600 ms) |
-| main pane  | Esc / i | Leave Insert mode / return to Insert mode |
+| view / containers | Ctrl+Alt+Backspace twice | Open or raise navigation without closing other containers (300 ms) |
+| view       | Ctrl+Alt+Backspace held | Open navigation (600 ms) |
+| main pane  | Ctrl+Alt+Backspace / Ctrl+Alt+I | Leave Insert mode / enter Insert mode |
 | main pane  | Alt+Esc | Send Escape to the running program; keep the current mode |
 | outside Insert | ? | Open shortcut help; press `/` to filter, Esc to close |
 | main pane  | Ctrl+Alt+P then s / v | Split into top/bottom or left/right panes |
@@ -230,8 +231,8 @@ Default keys (overridable by decoration):
 | split panes | click pane / drag its divider | Focus a pane / resize the split |
 | container  | Tab / Shift+Tab | Focus the next / previous row |
 | terminal tab, normal | [ / ] | Select the previous / next tab in this row |
-| terminal tab, normal | i / Esc | Enter insert mode / close the container |
-| terminal tab, insert | Esc | Return to normal mode, keeping the terminal in view |
+| terminal tab, normal | Ctrl+Alt+I / Esc | Enter Insert mode / close the container |
+| terminal tab, insert | Ctrl+Alt+Backspace | Return to Normal mode, keeping the terminal in view |
 | terminal tab, normal | a / r / x / s | Add / rename / remove / stop the selected tab |
 | terminal tab, normal | K / J or d then p / P | Reorder, or cut and paste after / before another tab in this row |
 | terminal tab | wheel / Ctrl+Alt+Page Up or Page Down | Scroll output; typing returns to live |
@@ -270,12 +271,17 @@ each pane name. Fullscreen navigation uses the same keys as the container.
 Escape returns to the view. The Welcome activity groups shortcuts and includes
 a glossary.
 
-Main panes start in Insert mode. A single Escape switches this viewer to
-Normal mode without sending a key to the program. Press `i` to type again.
-Use Alt+Escape to send Escape to the program. If your terminal doesn't report
-Alt+Escape separately, rebind `send-escape`. Press `?` in Normal mode or from
-a panel to see the current keys. Press `/` to filter them by key or action.
-Help does not take over a terminal in Insert mode or a text prompt.
+Main panes start in Insert mode. Plain `i` and Escape go to the program.
+Ctrl+Alt+Backspace switches to Normal mode. Ctrl+Alt+I returns to Insert mode.
+Alt+Escape can still send Escape to the main pane without changing modes.
+Press `?` in Normal mode or from a panel to see the current keys. Press `/`
+to filter them. Help does not take over a terminal in Insert mode or a text prompt.
+
+Ctrl+Alt+Space is reserved. Press it to send all other keys and pasted text
+to the settings editor, the focused terminal tab, or the active pane. This
+bypasses Yalij shortcuts and gestures, even in Normal mode or over a menu.
+Press it again to restore the previous keyboard behavior. It only affects
+this client and does not change how the mouse works.
 
 Splitting starts a shell in the focused pane's directory. Each split group
 uses one slot in its window's layout; each pane still has its own row in
@@ -554,9 +560,9 @@ containers {
   The focused row gets the remaining space. Default tabs are created on first
   open. New terminal tabs inherit the selected tab's directory.
 - **Tabs and focus are saved in the session.** Use Tab or Shift+Tab to focus
-  a row. In a terminal row, use `[`/`]` to select a tab. Press `i` to type
-  and Escape to leave the tab in normal mode. In insert mode Tab and brackets
-  go to the program for completion and text. Hidden tabs keep running.
+  a row. In a terminal row, use `[`/`]` to select a tab. Press Ctrl+Alt+I to
+  type and Ctrl+Alt+Backspace to return to Normal mode. In Insert mode, Tab and
+  brackets go to the program for completion and text. Hidden tabs keep running.
   Reopening a container restores its focused row, active tab, and mode.
   The mouse wheel or Ctrl+Alt+Page Up/Down scrolls the output for this viewer.
   Typing or pasting returns to the bottom. Enter restarts a stopped or
@@ -675,8 +681,8 @@ keys {
     vimcp-terminal ctrl-alt-super-v
     previous-row shift-tab
     next-row tab
-    insert i
-    normal esc
+    insert ctrl-alt-i
+    normal ctrl-alt-backspace
     send-escape alt-esc
     help "?"
     split ctrl-alt-p
@@ -707,8 +713,10 @@ plugin "~/path/to/plugins/example.lua"
 default, or `plain` (`▸`, `$`) where the font has none. No terminal tells
 which, so a profile, decorating the instance in that terminal, can say it.
 
-Older explicit key lists still override new defaults. To enable the common
-StartLine/EndLine terminal reports in such a list, update these two actions:
+Older explicit key lists still override new defaults, except that `insert i`
+and `normal esc` are read as the new prefixed keys. Saved files are not changed.
+To enable the common StartLine/EndLine terminal reports in an old list, update
+these two actions:
 
 ```kdl
 keys {
@@ -730,20 +738,20 @@ Unknown nodes, actions, properties, keys and colors are errors. Two actions
 that use the same key in the same mode are checked for conflicts. An explicit
 global shortcut can take precedence over a local default.
 
-Escape gestures **open or raise**, never toggle, navigation. Double Escape
-works in the terminal view and containers. Hold works only in the terminal view.
+Double or held Ctrl+Alt+Backspace **opens or raises**, never toggles, navigation.
+Double press works in the terminal view and containers. Hold works only in
+the terminal view. The gesture settings keep their old names:
 `double-escape-ms` and `hold-escape-ms` take integers from 0 to 60000 milliseconds;
 **0 disables that gesture independently**. For example:
 
 ```kdl
-// Double Escape off; hold for 800 ms instead. The panel key still works.
+// Double press off; hold Ctrl+Alt+Backspace for 800 ms instead.
 gestures double-escape-ms=0 hold-escape-ms=800
 ```
 
-The first Escape leaves Insert mode immediately in the main pane or a
-terminal tab. In a normal container, a single
-Escape waits out the double-press window so a double press keeps the stack.
-Precise holds require the outer terminal's kitty keyboard repeat/
+The first press leaves Insert mode immediately by default. Plain Escape still
+closes or cancels menus and prompts. Precise holds require the outer terminal's
+kitty keyboard repeat/
 release reports, which the client now requests. Other terminals use a recent
 auto-repeat burst: no repeat means no detectable hold, and rapid presses cannot
 always be distinguished from repeats. If your terminal does not forward
@@ -932,7 +940,7 @@ cargo clippy --locked --all-targets -- -D warnings
 ```
 
 Tests include real multi-client PTYs, same/different sessions, foreign-session
-navigation edits, Escape gestures, fuzzy navigation search, global pane and
+navigation edits, prefixed navigation gestures, fuzzy navigation search, global pane and
 terminal-output search, config/skill CLI
 commands, concurrent startup, live files, reconnect/restart, per-instance
 profiles, decoration precedence/reload, inside attach and commands, resize

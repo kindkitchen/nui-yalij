@@ -17,6 +17,10 @@ use unicode_width::UnicodeWidthStr;
 const BIN: &str = env!("CARGO_BIN_EXE_nui-yalij");
 // Keyboard reports for the default container shortcuts.
 const PANEL_KEY: &str = "\x1b[32;15u";
+const INSERT_KEY: &str = "\x1b[105;7u";
+const NORMAL_KEY: &str = "\x1b[127;7u";
+const NORMAL_RELEASE: &str = "\x1b[127;7:3u";
+const PASSTHROUGH_KEY: &str = "\x1b[32;7u";
 const CONFIG_KEY: &str = "\x1b[44;7u";
 const SEARCH_KEY: &str = "\x1b[47;7u";
 const TERMINAL_COPY: &str = "\x1b[118;15u";
@@ -874,7 +878,7 @@ fn programs_talk_to_the_terminal_around_through_the_client() {
     plain.wait("questions", |tui| tui.raw().contains("\x1b[c"));
     plain.send("\x1b[?62;22c");
     plain.wait("modifyOtherKeys", |tui| tui.raw().contains("\x1b[>4;2m"));
-    plain.detach("\x1b\x1b");
+    plain.detach(&"\x1b[27;7;127~".repeat(2));
     plain.wait("taken back", |tui| tui.raw().contains("\x1b[>4;0m"));
     tui.detach(PANEL_KEY);
     tui.wait("taken back", |tui| tui.raw().contains("\x1b[<u"));
@@ -1358,7 +1362,7 @@ fn configuration_and_skill_commands_are_local_explicit_and_never_overwrite() {
 }
 
 #[test]
-fn escape_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled() {
+fn navigation_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled() {
     let home = Home::new("gestures");
     home.write(
         &home.config().join("profiles/quiet.kdl"),
@@ -1370,67 +1374,69 @@ fn escape_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled()
     );
     let mut tui = Tui::start(&home, &[]);
     tui.prompt();
-    // Check routing before the Escape gestures switch to Normal.
+    // Check routing before the navigation gestures switch to Normal.
     tui.send(&format!("'{BIN}' config path\r"));
     tui.text_is(home.config().join("decoration.kdl").to_str().unwrap());
     let mut quiet = Tui::start(&home, &["--profile", "quiet"]);
     quiet.prompt();
-    tui.send("\x1b\x1b");
-    tui.wait("legacy double Escape opens navigation", |tui| {
+    tui.send(&NORMAL_KEY.repeat(2));
+    tui.wait("legacy double chord opens navigation", |tui| {
         tui.text().contains(" native ")
     });
     assert!(!quiet.text().contains(" native "));
     tui.send(PANEL_KEY);
     tui.view();
-    quiet.send("\x1b\x1b");
+    quiet.send(&NORMAL_KEY.repeat(2));
     thread::sleep(Duration::from_millis(750));
     assert!(!quiet.text().contains(" native "));
-    // A lone Escape on a terminal without releases is never a guessed hold.
-    tui.send("\x1b");
+    // A single press on a terminal without releases is never a guessed hold.
+    tui.send(NORMAL_KEY);
     thread::sleep(Duration::from_millis(750));
     assert!(!tui.text().contains(" native "));
 
     // Negotiate kitty event types. A short press/release cancels the hold timer.
     tui.send("\x1b[?7u\x1b[?62;22c");
-    tui.send("\x1b[27u\x1b[27;1:3u");
+    tui.send(&format!("{NORMAL_KEY}{NORMAL_RELEASE}"));
     thread::sleep(Duration::from_millis(750));
     assert!(!tui.text().contains(" native "));
-    tui.send("\x1b[27u\x1b[27;1:3u\x1b[27u\x1b[27;1:3u");
-    tui.wait("reported double Escape opens navigation", |tui| {
+    tui.send(&format!(
+        "{NORMAL_KEY}{NORMAL_RELEASE}{NORMAL_KEY}{NORMAL_RELEASE}"
+    ));
+    tui.wait("reported double chord opens navigation", |tui| {
         tui.text().contains(" native ")
     });
     tui.send(PANEL_KEY);
     tui.view();
-    tui.send("\x1b[27u");
+    tui.send(NORMAL_KEY);
     tui.wait(
         "reported hold opens navigation without repeat events",
         |tui| tui.text().contains(" native "),
     );
-    tui.send("\x1b[27;1:2u\x1b[27;1:2u");
+    tui.send("\x1b[127;7:2u\x1b[127;7:2u");
     assert!(
         tui.text().contains(" native "),
         "repeats must not close the panel"
     );
-    tui.send("\x1b[27;1:3u\x1b[27u\x1b[27;1:3u");
+    tui.send(&format!("{NORMAL_RELEASE}\x1b"));
     tui.view();
-    tui.send("\x1b[27u\x1b[O");
+    tui.send(&format!("{NORMAL_KEY}\x1b[O"));
     thread::sleep(Duration::from_millis(750));
     assert!(
         !tui.text().contains(" native "),
         "focus loss cancels a pending hold"
     );
-    tui.send("\x1b[I\x1b[27;1:3u");
+    tui.send(&format!("\x1b[I{NORMAL_RELEASE}"));
 
     let mut repeat = Tui::start(&home, &["--profile", "repeat"]);
     repeat.prompt();
-    repeat.send("\x1b");
+    repeat.send(NORMAL_KEY);
     thread::sleep(Duration::from_millis(400));
     // A held key repeats until release, not just twice. Keep sending until
     // the panel opens so a single busy-runner scheduling gap cannot end the
     // simulated hold before its threshold.
     let deadline = Instant::now() + Duration::from_secs(10);
     while !repeat.text().contains(" native ") && Instant::now() < deadline {
-        repeat.send("\x1b");
+        repeat.send(NORMAL_KEY);
     }
     repeat.wait("legacy hold opens navigation during auto-repeat", |tui| {
         tui.text().contains(" native ")
@@ -1443,12 +1449,14 @@ fn escape_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled()
         &home.decoration(1),
         "gestures double-escape-ms=0 hold-escape-ms=0",
     );
-    tui.send("\x1b[27u\x1b[27;1:3u\x1b[27u\x1b[27;1:3u");
+    tui.send(&format!(
+        "{NORMAL_KEY}{NORMAL_RELEASE}{NORMAL_KEY}{NORMAL_RELEASE}"
+    ));
     assert!(!tui.text().contains(" native "));
-    tui.send("\x1b[27u");
+    tui.send(NORMAL_KEY);
     thread::sleep(Duration::from_millis(750));
     assert!(!tui.text().contains(" native "));
-    tui.send("\x1b[27;1:3u");
+    tui.send(NORMAL_RELEASE);
     tui.detach(PANEL_KEY);
     quiet.detach(PANEL_KEY);
     repeat.detach(PANEL_KEY);
@@ -1738,45 +1746,45 @@ fn four_sides_stack_and_keep_session_tabs_alive_when_hidden() {
     let mut watcher = Tui::start(&home, &[]);
     watcher.prompt();
 
-    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}i"));
-    tui.text_is("▸ left · Esc: normal");
+    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}{INSERT_KEY}"));
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     tui.send("saved=left; printf 'LEFT_%s\\n' READY\r");
     tui.text_is("LEFT_READY");
     tui.send(LEFT_KEY);
     tui.wait("left container hidden", |t| !t.text().contains("▸ left"));
     watcher.send(LEFT_KEY);
-    watcher.text_is("▸ left · Esc: normal");
+    watcher.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     watcher.text_is("LEFT_READY");
     watcher.send(LEFT_KEY);
     tui.send(LEFT_KEY);
-    tui.text_is("▸ left · Esc: normal");
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     tui.text_is("LEFT_READY");
-    tui.send("\x1b");
-    tui.text_is("▸ left · i: insert");
+    tui.send(NORMAL_KEY);
+    tui.text_is("▸ left · Ctrl+Alt+I: insert");
     tui.send(&format!("{LEFT_KEY}{LEFT_KEY}"));
-    tui.text_is("▸ left · i: insert");
+    tui.text_is("▸ left · Ctrl+Alt+I: insert");
 
-    tui.send(&format!("{RIGHT_KEY}{PREVIOUS_ROW}i"));
-    tui.text_is("▸ right · Esc: normal");
+    tui.send(&format!("{RIGHT_KEY}{PREVIOUS_ROW}{INSERT_KEY}"));
+    tui.text_is("▸ right · Ctrl+Alt+Backspace: normal");
     tui.send("printf 'RIGHT_%s\\n' \"\x24{saved:-fresh}\"\r");
     tui.text_is("RIGHT_fresh");
-    tui.send("\x1b\x1b");
+    tui.send(&NORMAL_KEY.repeat(2));
     tui.text_is("▸ top");
     let catalog = || fs::read_to_string(home.global()).unwrap();
-    home.wait("double Escape preserves both side panels", || {
+    home.wait("double chord preserves both side panels", || {
         catalog().contains("overlays left right top")
     });
 
     tui.send(BOTTOM_KEY);
     tui.text_is("▸ bottom");
-    tui.send("\x1b\x1b");
-    home.wait("double Escape raises existing navigation", || {
+    tui.send(&NORMAL_KEY.repeat(2));
+    home.wait("double chord raises existing navigation", || {
         catalog().contains("overlays left right bottom top")
     });
     tui.send(TOP_KEY);
     tui.text_is("▸ bottom");
-    tui.send(&format!("{LEFT_KEY}i"));
-    tui.text_is("▸ left · Esc: normal");
+    tui.send(&format!("{LEFT_KEY}{INSERT_KEY}"));
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     tui.send("printf 'STILL_%s\\n' \"$saved\"\r");
     tui.text_is("STILL_left");
     tui.send("exit\r");
@@ -1812,10 +1820,10 @@ fn container_tabs_edit_and_follow_the_main_pane_after_restart() {
     );
     let mut tui = Tui::start(&home, &[]);
     tui.prompt();
-    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}i"));
+    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}{INSERT_KEY}"));
     tui.send("printf 'ROOT_%s\\n' \"$PWD\"\r");
     tui.text_is("ROOT_/");
-    tui.send("\x1b");
+    tui.send(NORMAL_KEY);
     tui.send("\t\taA-build\r");
     tui.text_is("terminal-1  A-build");
     tui.send("K");
@@ -1828,7 +1836,7 @@ fn container_tabs_edit_and_follow_the_main_pane_after_restart() {
     home.wait("only the chosen local tab was removed", || {
         home.read(1).matches("tab terminal-1").count() == 1
     });
-    tui.send("i");
+    tui.send(INSERT_KEY);
     tui.send("saved=alpha; printf 'LOCAL_%s\\n' \"\x24{PWD##*/}\"\r");
     tui.text_is("LOCAL_alpha-cwd");
     tui.send(&format!("{LEFT_KEY}{DIRECT_NAV}"));
@@ -1836,9 +1844,9 @@ fn container_tabs_edit_and_follow_the_main_pane_after_restart() {
     tui.send("j\r");
     tui.view();
     tui.send(LEFT_KEY);
-    tui.text_is("▸ left · i: insert");
+    tui.text_is("▸ left · Ctrl+Alt+I: insert");
     assert!(!tui.text().contains("A-console"));
-    tui.send("i");
+    tui.send(INSERT_KEY);
     tui.send("printf 'LOCAL_%s-%s\\n' \"\x24{PWD##*/}\" \"\x24{saved:-fresh}\"\r");
     tui.text_is("LOCAL_beta-cwd-fresh");
 
@@ -1847,7 +1855,7 @@ fn container_tabs_edit_and_follow_the_main_pane_after_restart() {
     tui.send("k\r");
     tui.view();
     tui.send(LEFT_KEY);
-    tui.text_is("▸ left · Esc: normal");
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     tui.text_is("A-console");
     tui.send("printf 'KEPT_%s\\n' \"$saved\"\r");
     tui.text_is("KEPT_alpha");
@@ -1855,7 +1863,7 @@ fn container_tabs_edit_and_follow_the_main_pane_after_restart() {
     let mut tui = Tui::start(&home, &[]);
     tui.prompt();
     tui.send(LEFT_KEY);
-    tui.text_is("▸ left · Esc: normal");
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     tui.text_is("A-console");
     tui.send("printf 'RESTARTED_%s\\n' \"\x24{PWD##*/}\"\r");
     tui.text_is("RESTARTED_alpha-cwd");
@@ -1951,14 +1959,14 @@ fn search_portals_shared_tabs_over_the_origin_and_local_tabs_over_their_pane() {
     );
     let mut tui = Tui::start(&home, &[]);
     tui.prompt();
-    tui.send(&format!("{LEFT_KEY}\tr\x15source-local\ri"));
-    tui.text_is("▸ left · Esc: normal");
+    tui.send(&format!("{LEFT_KEY}\tr\x15source-local\r{INSERT_KEY}"));
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     tui.send("saved=private; printf 'LOCAL_%s\\n' READY\r");
     tui.text_is("LOCAL_READY");
     tui.send(&format!(
-        "{LEFT_KEY}{RIGHT_KEY}{PREVIOUS_ROW}r\x15shared-runner\ri"
+        "{LEFT_KEY}{RIGHT_KEY}{PREVIOUS_ROW}r\x15shared-runner\r{INSERT_KEY}"
     ));
-    tui.text_is("▸ right · Esc: normal");
+    tui.text_is("▸ right · Ctrl+Alt+Backspace: normal");
     tui.send("saved=shared; printf 'GLOBAL_%s\\n' READY\r");
     tui.text_is("GLOBAL_READY");
     tui.send(&format!("{RIGHT_KEY}{DIRECT_NAV}"));
@@ -1981,7 +1989,7 @@ fn search_portals_shared_tabs_over_the_origin_and_local_tabs_over_their_pane() {
         !home.read(1).contains("window active=2")
     });
     tui.send("\r");
-    tui.text_is("▸ right · Esc: normal");
+    tui.text_is("▸ right · Ctrl+Alt+Backspace: normal");
     tui.text_is("GLOBAL_READY");
     home.wait("the shared tab opens over the original beta pane", || {
         home.read(1).contains("window active=2")
@@ -1990,7 +1998,7 @@ fn search_portals_shared_tabs_over_the_origin_and_local_tabs_over_their_pane() {
     tui.send(SEARCH_KEY);
     tui.text_is("Pane search");
     tui.send("source-local\r");
-    tui.text_is("▸ left · Esc: normal");
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     tui.text_is("LOCAL_READY");
     home.wait("the local tab selects its alpha pane", || {
         !home.read(1).contains("window active=2")
@@ -2026,12 +2034,12 @@ esac
     let observer = Tui::start(&home, &[]);
     observer.prompt();
 
-    tui.send(&format!("{TOP_KEY}{PREVIOUS_ROW}i"));
-    tui.text_is("Esc: normal");
+    tui.send(&format!("{TOP_KEY}{PREVIOUS_ROW}{INSERT_KEY}"));
+    tui.text_is("Ctrl+Alt+Backspace: normal");
     tui.send(CONFIG_KEY);
     tui.text_is("CONFIG EDITOR: 30 110");
     tui.text_is("editor \"");
-    assert!(!tui.text().contains("Esc: normal"));
+    assert!(!tui.text().contains("Ctrl+Alt+Backspace: normal"));
     assert!(!observer.text().contains("CONFIG EDITOR"));
     tui.send(SEARCH_KEY);
     tui.text_is("Pane search");
@@ -2040,8 +2048,8 @@ esac
     tui.wait("search returns to the editor", |t| {
         t.text().contains("CONFIG EDITOR: 30 110") && !t.text().contains("Pane search")
     });
-    tui.send("good\r");
-    tui.text_is("Esc: normal");
+    tui.send(&format!("{PASSTHROUGH_KEY}good\r{PASSTHROUGH_KEY}"));
+    tui.text_is("Ctrl+Alt+Backspace: normal");
     let history = home.config().join("decoration.kdl.history");
     assert!(
         fs::read_to_string(history.join("00000002.kdl"))
@@ -2055,9 +2063,11 @@ esac
     tui.text_is("Config unchanged");
     assert!(!history.join("00000003.kdl").exists());
     tui.send(TOP_KEY);
-    tui.wait("container closed", |t| !t.text().contains("Esc: normal"));
+    tui.wait("container closed", |t| {
+        !t.text().contains("Ctrl+Alt+Backspace: normal")
+    });
     tui.send("\x1bOP");
-    tui.text_is("Esc: normal");
+    tui.text_is("Ctrl+Alt+Backspace: normal");
 }
 
 fn shell_editor_alias(shell: &Path, startup_path: &str, startup: &str) {
@@ -2197,19 +2207,21 @@ fn the_surface_shortcut_follows_navigation_and_can_be_rebound() {
 
     tui.send("\x1bOP");
     tui.view();
-    tui.send(&format!("\x1bOQ{PREVIOUS_ROW}i"));
-    tui.text_is("▸ navigator · Esc: normal");
+    tui.send(&format!("\x1bOQ{PREVIOUS_ROW}{INSERT_KEY}"));
+    tui.text_is("▸ navigator · Ctrl+Alt+Backspace: normal");
     tui.send("\x1bOP");
     tui.wait("navigator hidden", |t| !t.text().contains("▸ navigator"));
     tui.send("\x1bOP");
-    tui.text_is("▸ navigator · Esc: normal");
+    tui.text_is("▸ navigator · Ctrl+Alt+Backspace: normal");
     tui.send(LEFT_KEY);
     tui.text_is("▸ left");
-    tui.send("\x1b[27u\x1b[27;1:3u\x1b[27u\x1b[27;1:3u");
-    tui.text_is("▸ navigator · Esc: normal");
+    tui.send(&format!(
+        "{NORMAL_KEY}{NORMAL_RELEASE}{NORMAL_KEY}{NORMAL_RELEASE}"
+    ));
+    tui.text_is("▸ navigator · Ctrl+Alt+Backspace: normal");
     tui.text_is("· left");
-    tui.send("\x1b");
-    tui.text_is("▸ navigator · i: insert");
+    tui.send(NORMAL_KEY);
+    tui.text_is("▸ navigator · Ctrl+Alt+I: insert");
     tui.send("\t");
     tui.text_is(" native ");
 }
@@ -2418,8 +2430,8 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
             .collect::<String>()
     };
     let line = |t: &Tui, x: usize| column(t, x).chars().filter(|c| "┃┨┫".contains(*c)).count();
-    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}i"));
-    tui.text_is("▸ left · Esc: normal");
+    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}{INSERT_KEY}"));
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     tui.send("seq 1 100\r");
     let last = |t: &Tui| t.rows().iter().any(|r| r.starts_with("100 "));
     tui.wait("the shell's output", last);
@@ -2645,8 +2657,8 @@ fn terminal_copy_reads_pane_and_focused_drawer_history_without_chrome() {
         !t.text().contains("pane-history")
     });
 
-    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}i"));
-    tui.text_is("▸ left · Esc: normal");
+    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}{INSERT_KEY}"));
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
     populate(&mut tui, "tab-history");
     tui.send(&format!(
         "{TERMINAL_COPY}{}v{}y",
@@ -2854,7 +2866,7 @@ fn normal_mode_help_is_searchable_and_never_steals_insert_text() {
     tui.wait("literal question mark goes to the shell", |t| {
         t.rows().iter().any(|r| r == "literal?")
     });
-    tui.send("\x1b");
+    tui.send(NORMAL_KEY);
     tui.text_is("NORMAL");
     assert!(!other.text().contains("NORMAL"));
     tui.send("?");
@@ -2871,14 +2883,20 @@ fn normal_mode_help_is_searchable_and_never_steals_insert_text() {
     tui.send("echo should-stay-normal\r");
     assert!(!tui.text().contains("should-stay-normal"));
     assert!(tui.text().contains("NORMAL"));
-    tui.send("iprintf 'resumed-%d\\n' 42\r");
+    tui.send(&format!("{INSERT_KEY}printf 'resumed-%d\\n' 42\r"));
     tui.text_is("resumed-42");
-    tui.send("stty -icanon min 1 -echo; printf 'waiting-%d\\n' 42; od -An -N1 -t x1; stty sane\r");
+    tui.send("stty -icanon min 1 -echo; printf 'waiting-%d\\n' 42; od -An -N4 -t x1; stty sane\r");
     tui.text_is("waiting-42");
-    tui.send("\x1b[27;3u"); // Alt+Escape sends a bare Escape, not a mode change.
-    tui.wait("Escape reaches the program", |t| {
-        t.rows().iter().any(|r| r.trim() == "1b")
-    });
+    // Plain i and repeated Escape reach the program. Alt+Escape still sends Escape.
+    tui.send("i\x1b[27u\x1b[27u\x1b[27;3u");
+    tui.wait(
+        "plain keys reach the program without opening navigation",
+        |t| {
+            t.rows()
+                .iter()
+                .any(|r| r.split_whitespace().eq(["69", "1b", "1b", "1b"]))
+        },
+    );
     assert!(!tui.text().contains("NORMAL"));
     tui.send(&format!("{DIRECT_NAV}?"));
     tui.text_is("Shortcut help");
@@ -2886,6 +2904,62 @@ fn normal_mode_help_is_searchable_and_never_steals_insert_text() {
     tui.wait("back to navigation", |t| {
         !t.text().contains("Shortcut help") && t.text().contains(" native ")
     });
+}
+
+#[test]
+fn keyboard_passthrough_bypasses_shortcuts_without_changing_modes() {
+    let home = Home::new("passthrough");
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let mut watcher = Tui::start(&home, &[]);
+    watcher.prompt();
+
+    tui.send(NORMAL_KEY);
+    tui.text_is("NORMAL · Ctrl+Alt+I");
+    // Only the first press toggles. Neither repeats nor release reach the pane.
+    tui.send(&format!("{PASSTHROUGH_KEY}\x1b[32;7:2u\x1b[32;7:3u"));
+    tui.send("stty raw -echo; printf 'keys-ready-%d\\r\\n' 42; od -An -N10 -t x1; stty sane\r");
+    tui.text_is("keys-ready-42");
+    tui.send(&format!(
+        "{CONFIG_KEY}{DIRECT_NAV}{NORMAL_KEY}{INSERT_KEY}i\x1b[27u"
+    ));
+    tui.wait("all non-toggle keys reach the pane", |t| {
+        t.rows().iter().any(|r| {
+            r.split_whitespace()
+                .eq(["1b", "2c", "1b", "14", "1b", "08", "1b", "09", "69", "1b"])
+        })
+    });
+    tui.view();
+
+    watcher.send(DIRECT_NAV);
+    watcher.text_is(" native ");
+    tui.view();
+    watcher.send("\x1b");
+    watcher.view();
+
+    tui.send(&format!("{PASSTHROUGH_KEY}?"));
+    tui.text_is("Shortcut help");
+    // The global toggle takes precedence over help, even for bracketed paste.
+    tui.send(&format!(
+        "{PASSTHROUGH_KEY}\x1b[200~printf 'paste-%d\\n' 43\x1b[201~\r"
+    ));
+    watcher.text_is("paste-43");
+    tui.text_is("Shortcut help");
+    tui.send(&format!("{PASSTHROUGH_KEY}\x1b[27u"));
+    tui.wait("shortcuts restored in the original mode", |t| {
+        !t.text().contains("Shortcut help") && t.text().contains("NORMAL")
+    });
+
+    tui.send(&format!("{LEFT_KEY}{PREVIOUS_ROW}{INSERT_KEY}"));
+    tui.text_is("▸ left · Ctrl+Alt+Backspace: normal");
+    tui.send(NORMAL_KEY);
+    tui.text_is("▸ left · Ctrl+Alt+I: insert");
+    tui.send(&format!(
+        "{PASSTHROUGH_KEY}printf 'tab-%d\\n' 42\r{PASSTHROUGH_KEY}"
+    ));
+    tui.text_is("tab-42");
+    tui.text_is("▸ left · Ctrl+Alt+I: insert");
+    assert!(!watcher.text().contains("tab-42"));
 }
 
 #[test]

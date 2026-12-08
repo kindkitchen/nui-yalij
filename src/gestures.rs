@@ -1,4 +1,4 @@
-//! Temporal Escape gestures belong to an instance, never to its shared PTY.
+//! Navigation key gestures belong to an instance, never to its shared PTY.
 //! Single presses pass through immediately. Kitty's event reports make holds
 //! precise; without releases, only a recent auto-repeat burst is evidence.
 
@@ -6,8 +6,11 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
+use crate::keys;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Gestures {
+    // Keep the old property names for config compatibility.
     pub double_escape_ms: u64,
     pub hold_escape_ms: u64,
 }
@@ -31,7 +34,7 @@ pub enum Action {
 const REPEAT_GAP: Duration = Duration::from_millis(150);
 
 #[derive(Default)]
-pub struct Escapes {
+pub struct NavigationKey {
     /// The terminal reports repeats and releases (kitty flag 2).
     pub events: bool,
     last_press: Option<Instant>,
@@ -45,7 +48,7 @@ struct Down {
     repeats: usize,
 }
 
-impl Escapes {
+impl NavigationKey {
     pub fn reset(&mut self) {
         *self = Self {
             events: self.events,
@@ -60,7 +63,7 @@ impl Escapes {
         settings: Gestures,
         now: Instant,
     ) -> Action {
-        if key.code != KeyCode::Esc || !key.modifiers.is_empty() {
+        if !keys::ctrl_alt(key, KeyCode::Backspace) {
             if key.kind != KeyEventKind::Release && !self.fired {
                 self.reset();
             }
@@ -187,26 +190,30 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
 
-    fn esc(kind: KeyEventKind) -> KeyEvent {
-        KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, kind)
+    fn chord(kind: KeyEventKind) -> KeyEvent {
+        KeyEvent::new_with_kind(
+            KeyCode::Backspace,
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            kind,
+        )
     }
 
     #[test]
-    fn double_press_is_per_view_and_does_not_delay_single_escape() {
+    fn double_press_is_per_view_and_does_not_delay_single_press() {
         let now = Instant::now();
         let settings = Gestures::default();
         for events in [false, true] {
-            let mut keys = Escapes {
+            let mut keys = NavigationKey {
                 events,
-                ..Escapes::default()
+                ..NavigationKey::default()
             };
             assert_eq!(
-                keys.key(&esc(KeyEventKind::Press), true, settings, now),
+                keys.key(&chord(KeyEventKind::Press), true, settings, now),
                 Action::Pass
             );
             if events {
                 keys.key(
-                    &esc(KeyEventKind::Release),
+                    &chord(KeyEventKind::Release),
                     true,
                     settings,
                     now + Duration::from_millis(40),
@@ -214,7 +221,7 @@ mod tests {
             }
             assert_eq!(
                 keys.key(
-                    &esc(KeyEventKind::Press),
+                    &chord(KeyEventKind::Press),
                     true,
                     settings,
                     now + Duration::from_millis(100)
@@ -223,7 +230,7 @@ mod tests {
             );
             assert_eq!(
                 keys.key(
-                    &esc(KeyEventKind::Repeat),
+                    &chord(KeyEventKind::Repeat),
                     false,
                     settings,
                     now + Duration::from_millis(130)
@@ -232,12 +239,12 @@ mod tests {
             );
             keys.reset();
             assert_eq!(
-                keys.key(&esc(KeyEventKind::Press), false, settings, now),
+                keys.key(&chord(KeyEventKind::Press), false, settings, now),
                 Action::Pass
             );
             assert_eq!(
                 keys.key(
-                    &esc(KeyEventKind::Press),
+                    &chord(KeyEventKind::Press),
                     true,
                     settings,
                     now + Duration::from_millis(100)
@@ -251,15 +258,15 @@ mod tests {
     fn hold_uses_release_reports_not_a_guess_from_a_single_press() {
         let now = Instant::now();
         let settings = Gestures::default();
-        let mut keys = Escapes {
+        let mut keys = NavigationKey {
             events: true,
-            ..Escapes::default()
+            ..NavigationKey::default()
         };
-        keys.key(&esc(KeyEventKind::Press), true, settings, now);
+        keys.key(&chord(KeyEventKind::Press), true, settings, now);
         assert!(!keys.poll(settings, now + Duration::from_millis(599)));
         assert_eq!(
             keys.key(
-                &esc(KeyEventKind::Repeat),
+                &chord(KeyEventKind::Repeat),
                 true,
                 settings,
                 now + Duration::from_millis(200)
@@ -269,14 +276,14 @@ mod tests {
         assert!(keys.poll(settings, now + Duration::from_millis(600)));
         assert!(!keys.poll(settings, now + Duration::from_millis(700)));
         keys.key(
-            &esc(KeyEventKind::Release),
+            &chord(KeyEventKind::Release),
             false,
             settings,
             now + Duration::from_millis(800),
         );
         assert_eq!(
             keys.key(
-                &esc(KeyEventKind::Press),
+                &chord(KeyEventKind::Press),
                 false,
                 settings,
                 now + Duration::from_millis(900)
@@ -284,13 +291,13 @@ mod tests {
             Action::Pass
         );
         keys.key(
-            &esc(KeyEventKind::Press),
+            &chord(KeyEventKind::Press),
             true,
             settings,
             now + Duration::from_secs(2),
         );
         keys.key(
-            &esc(KeyEventKind::Release),
+            &chord(KeyEventKind::Release),
             true,
             settings,
             now + Duration::from_millis(2100),
@@ -298,7 +305,7 @@ mod tests {
         assert!(!keys.poll(settings, now + Duration::from_secs(3)));
         keys.events = false;
         keys.key(
-            &esc(KeyEventKind::Press),
+            &chord(KeyEventKind::Press),
             true,
             settings,
             now + Duration::from_secs(4),
@@ -310,11 +317,11 @@ mod tests {
     fn legacy_hold_requires_a_recent_repeat_burst() {
         let now = Instant::now();
         let settings = Gestures::default();
-        let mut keys = Escapes::default();
+        let mut keys = NavigationKey::default();
         for ms in [0, 500] {
             assert_eq!(
                 keys.key(
-                    &esc(KeyEventKind::Press),
+                    &chord(KeyEventKind::Press),
                     true,
                     settings,
                     now + Duration::from_millis(ms)
@@ -326,7 +333,7 @@ mod tests {
         for ms in [530, 560, 590] {
             assert_eq!(
                 keys.key(
-                    &esc(KeyEventKind::Press),
+                    &chord(KeyEventKind::Press),
                     true,
                     settings,
                     now + Duration::from_millis(ms)
@@ -337,7 +344,7 @@ mod tests {
         assert!(keys.poll(settings, now + Duration::from_millis(600)));
         assert_eq!(
             keys.key(
-                &esc(KeyEventKind::Press),
+                &chord(KeyEventKind::Press),
                 false,
                 settings,
                 now + Duration::from_millis(620)
@@ -346,7 +353,7 @@ mod tests {
         );
         assert_eq!(
             keys.key(
-                &esc(KeyEventKind::Press),
+                &chord(KeyEventKind::Press),
                 false,
                 settings,
                 now + Duration::from_millis(900)
@@ -358,7 +365,7 @@ mod tests {
     #[test]
     fn disabling_holds_does_not_turn_taps_into_repeats_and_idle_bursts_expire() {
         let now = Instant::now();
-        let mut keys = Escapes::default();
+        let mut keys = NavigationKey::default();
         let double_only = Gestures {
             hold_escape_ms: 0,
             ..Gestures::default()
@@ -366,7 +373,7 @@ mod tests {
         for ms in [0, 500] {
             assert_eq!(
                 keys.key(
-                    &esc(KeyEventKind::Press),
+                    &chord(KeyEventKind::Press),
                     true,
                     double_only,
                     now + Duration::from_millis(ms)
@@ -376,7 +383,7 @@ mod tests {
         }
         assert_eq!(
             keys.key(
-                &esc(KeyEventKind::Press),
+                &chord(KeyEventKind::Press),
                 true,
                 double_only,
                 now + Duration::from_millis(600)
@@ -390,7 +397,7 @@ mod tests {
         };
         for ms in [0, 500, 530] {
             keys.key(
-                &esc(KeyEventKind::Press),
+                &chord(KeyEventKind::Press),
                 true,
                 hold_only,
                 now + Duration::from_millis(ms),
@@ -404,9 +411,9 @@ mod tests {
     #[test]
     fn settings_and_intervening_keys_cancel_gestures() {
         let now = Instant::now();
-        let mut keys = Escapes {
+        let mut keys = NavigationKey {
             events: true,
-            ..Escapes::default()
+            ..NavigationKey::default()
         };
         let settings = Gestures {
             double_escape_ms: 0,
@@ -415,7 +422,7 @@ mod tests {
         for ms in [0, 100, 200] {
             assert_eq!(
                 keys.key(
-                    &esc(KeyEventKind::Press),
+                    &chord(KeyEventKind::Press),
                     true,
                     settings,
                     now + Duration::from_millis(ms)
@@ -424,7 +431,7 @@ mod tests {
             );
         }
         assert!(!keys.poll(settings, now + Duration::from_secs(1)));
-        keys.key(&esc(KeyEventKind::Press), true, Gestures::default(), now);
+        keys.key(&chord(KeyEventKind::Press), true, Gestures::default(), now);
         let other = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
         keys.key(
             &other,
@@ -434,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             keys.key(
-                &esc(KeyEventKind::Press),
+                &chord(KeyEventKind::Press),
                 true,
                 Gestures::default(),
                 now + Duration::from_millis(100)

@@ -165,8 +165,7 @@ impl App {
             region.and_then(|r| self.freeze_terminal(id, r, matches!(entry, Entry::Mouse(_))));
         let cursor = terminal.as_ref().map_or(point, |c| c.snapshot.point(point));
         let outer = self.outer.entry(id).or_default();
-        outer.escapes.reset();
-        outer.pending_back = None;
+        outer.nav_key.reset();
         outer.glass = Some(render.cells().clone());
         outer.terminal_copy = terminal;
         if let Some(c) = self.catalog.client_mut(id) {
@@ -187,7 +186,7 @@ impl App {
             o.glass = None;
             o.terminal_copy = None;
             o.drag = None;
-            o.escapes.reset();
+            o.nav_key.reset();
         }
         self.dirty = true;
     }

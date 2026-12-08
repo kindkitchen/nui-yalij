@@ -39,7 +39,7 @@ $KEYS
 native-columns 2 3 4 5 10
 // Use outer to leave plain-view mouse input to the outer terminal.
 mouse selection
-// Milliseconds, 0 disables that gesture. Both OPEN navigation, never toggle it.
+// Double or held Ctrl+Alt+Backspace opens navigation. 0 disables the gesture.
 gestures double-escape-ms=300 hold-escape-ms=600
 commands {
     panel t

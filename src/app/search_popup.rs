@@ -35,8 +35,7 @@ impl App {
                             Some(Popup::new(origin));
                         self.cancel_pointer(client);
                         let outer = self.outer.entry(client).or_default();
-                        outer.escapes.reset();
-                        outer.pending_back = None;
+                        outer.nav_key.reset();
                         self.refresh_search(client, true);
                     }
                 }
@@ -157,7 +156,7 @@ impl App {
         self.catalog.client_mut(client).unwrap().pane_search = None;
         let outer = self.outer.entry(client).or_default();
         outer.search_results = Default::default();
-        outer.escapes.reset();
+        outer.nav_key.reset();
         self.dirty = true;
     }
 

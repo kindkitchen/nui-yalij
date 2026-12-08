@@ -137,13 +137,13 @@ pub fn container(
     frame.render_widget(Clear, area);
     let mark = if active { "▸" } else { "·" };
     let hint = if insert {
-        "Esc: normal".into()
+        format!("{}: normal", display_key(d.hint("normal")))
     } else if row == Row::Content {
         format!("{}: rows", d.hint("next-row"))
     } else {
         format!(
             "{}: insert · {}: rows",
-            d.hint("insert"),
+            display_key(d.hint("insert")),
             d.hint("next-row")
         )
     };
@@ -408,7 +408,7 @@ pub fn mode(frame: &mut Frame, d: &Decoration, split: bool) {
     } else {
         format!(
             " NORMAL · {}: insert · {}: help ",
-            d.hint("insert"),
+            display_key(d.hint("insert")),
             d.hint("help")
         )
     };
@@ -690,6 +690,7 @@ pub(crate) fn display_key(mut key: &str) -> String {
         "space" => text.push_str("Space"),
         "esc" => text.push_str("Esc"),
         "enter" => text.push_str("Enter"),
+        "backspace" => text.push_str("Backspace"),
         _ if !text.is_empty() => text.push_str(&key.to_ascii_uppercase()),
         _ => text.push_str(key),
     }

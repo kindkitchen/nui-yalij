@@ -24,8 +24,7 @@ impl App {
                 self.cancel_pointer(client);
                 let o = self.outer.get_mut(&client).unwrap();
                 o.help = Some(help::Popup::default());
-                o.escapes.reset();
-                o.pending_back = None;
+                o.nav_key.reset();
                 self.dirty = true;
             }
             return Ok(true);

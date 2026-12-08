@@ -2,6 +2,14 @@
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+pub const INSERT_KEY: &str = "ctrl-alt-i";
+pub const NORMAL_KEY: &str = "ctrl-alt-backspace";
+pub const PASSTHROUGH_KEY: &str = "ctrl-alt-space";
+
+pub fn ctrl_alt(key: &KeyEvent, code: KeyCode) -> bool {
+    key.code == code && key.modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
 /// Keys with a name in the notation, besides characters and `f1`..`f12`.
 const NAMED: [(&str, KeyCode); 18] = [
     ("space", KeyCode::Char(' ')),

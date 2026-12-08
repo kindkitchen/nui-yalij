@@ -20,8 +20,6 @@ impl App {
     ) -> Result<bool, String> {
         if d.binds("normal", notation) {
             if key.kind == KeyEventKind::Press {
-                // Sending a bare Escape to a line editor makes its next
-                // key a Meta chord instead of text. Reserve it for Normal.
                 self.outer.entry(client).or_default().normal = true;
                 self.dirty = true;
             }
@@ -59,7 +57,7 @@ impl App {
             if key.kind == KeyEventKind::Press {
                 let outer = self.outer.get_mut(&client).unwrap();
                 outer.split_prefix = true;
-                outer.escapes.reset();
+                outer.nav_key.reset();
                 self.dirty = true;
             }
         } else if d.binds("split-fullscreen", notation) {

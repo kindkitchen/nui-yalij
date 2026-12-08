@@ -1,6 +1,6 @@
 ---
 name: nui-yalij
-description: Explain and configure nui-yalij, a Unix terminal multiplexer with shared sessions, layered KDL configuration, and fuzzy pane navigation. Use when editing its config, key bindings, Escape gestures, themes, profiles, or plugins.
+description: Explain and configure nui-yalij, a Unix terminal multiplexer with shared sessions, layered KDL configuration, and fuzzy pane navigation. Use when editing its config, key bindings, navigation gestures, themes, profiles, or plugins.
 ---
 
 # nui-yalij
@@ -131,8 +131,8 @@ keys {
     next-tab "]"
     previous-row shift-tab
     next-row tab
-    insert i
-    normal esc
+    insert ctrl-alt-i
+    normal ctrl-alt-backspace
     send-escape alt-esc
     help "?"
     split ctrl-alt-p
@@ -169,23 +169,27 @@ keys {
 Each action replaces its inherited list. An action with no arguments disables
 it, e.g. `keys { search; }`. Supported modifiers: `ctrl-`, `alt-`, `super-`,
 `shift-`; named keys include `esc`, `enter`, arrows, and `f1` through `f12`.
-Text prompts use literal input rather than navigation remappings.
+Text prompts use literal input rather than navigation remappings. Old `insert i`
+and `normal esc` entries are read as the new prefixed keys.
 
-`gestures` has exactly two integer properties, each **0..60000 milliseconds**:
+Ctrl+Alt+Space toggles keyboard pass-through for this client. When on, other
+keys and pasted text go to the settings editor, focused terminal tab, or
+active pane, even in Normal mode or over a menu. The toggle is reserved.
 
-- `double-escape-ms=300`: two fast unmodified Escape presses open navigation.
-- `hold-escape-ms=600`: holding unmodified Escape opens navigation.
+`gestures` keeps two old property names, each **0..60000 milliseconds**:
+
+- `double-escape-ms=300`: two fast Ctrl+Alt+Backspace presses open navigation.
+- `hold-escape-ms=600`: holding Ctrl+Alt+Backspace in the main view opens navigation.
 - **0 disables that gesture independently.** For example,
-  `gestures double-escape-ms=0 hold-escape-ms=800` keeps only held Escape.
+  `gestures double-escape-ms=0 hold-escape-ms=800` keeps only the hold.
 
-Gestures in the terminal view open rather than toggle navigation. The first
-Escape switches the viewer to Normal mode. Use `i` to return to Insert, or
-Alt+Escape to send Escape to the main program without changing mode. `?`
-opens shortcut help outside Insert mode; `/` filters it. Kitty keyboard event reports allow
-precise holds. Other terminals need auto-repeat; holds and rapid repeat presses
-cannot be distinguished perfectly there. A lone Escape must never be treated
-as a hold without release reports. Use `t` inside a pane or rebind `panel` if
-the terminal does not forward Ctrl+Alt+Command+Space.
+Gestures open or raise navigation. They do not toggle it. The first
+Ctrl+Alt+Backspace press switches to Normal mode. Use Ctrl+Alt+I to return to
+Insert. Plain `i` and Escape go to the program in Insert mode. Alt+Escape can
+also send Escape to the main pane without changing mode. `?` opens shortcut
+help outside Insert mode; `/` filters it. Kitty keyboard event reports allow
+precise holds. Other terminals need auto-repeat. Use `t` inside a pane or
+rebind `panel` if the terminal does not forward Ctrl+Alt+Command+Space.
 
 ### Other settings
 
@@ -206,8 +210,9 @@ keys, or gestures: those files are authoritative shared session state.
 
 ## Navigation and search
 
-Ctrl+Alt+Command+Space, double Escape, held Escape in the main view, or `t`
-inside a pane opens navigation. Double Escape also raises navigation from a container.
+Ctrl+Alt+Command+Space or `t` inside a pane opens navigation. Press
+Ctrl+Alt+Backspace twice to open or raise it from a pane or container.
+Holding that chord opens it from the main view.
 `[`/`]` switch native hierarchy and filesystem representations. `h/j/k/l` or
 arrows move; Enter on a window or workspace follows its active pane. Escape
 returns to the original attachment.
@@ -273,8 +278,9 @@ Tab and Shift+Tab focus the terminal rows above and below the middle content.
 The top row is shared across the session and starts with a tab at `/`. The
 bottom row belongs to the current pane and starts with a tab in its directory.
 Use `[`/`]` to switch tabs and `a`/`r`/`x`/`s` to add, rename, delete, or stop.
-Use K/J to move a tab or d and p/P to cut and paste within its row. Press `i`
-to type; Esc returns to normal without hiding the tab. Only the focused row
+Use K/J to move a tab or d and p/P to cut and paste within its row. Press
+Ctrl+Alt+I to type. Ctrl+Alt+Backspace returns to Normal mode without hiding
+the tab. Only the focused row
 has a heavy colored rule and a reversed tab. In insert mode its rule ends
 with `INSERT`, and the container's line takes the `active` color. The session
 saves the focused row, selected tabs, and their modes. Tabs keep running when

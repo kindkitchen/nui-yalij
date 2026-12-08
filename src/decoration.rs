@@ -47,8 +47,8 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("nav-next-tab", &["}", "alt-right"]),
     ("next-row", &["tab"]),
     ("previous-row", &["backtab"]),
-    ("insert", &["i"]),
-    ("normal", &["esc"]),
+    ("insert", &[keys::INSERT_KEY]),
+    ("normal", &[keys::NORMAL_KEY]),
     ("send-escape", &["alt-esc"]),
     ("help", &["?"]),
     ("split", &["ctrl-alt-p"]),
@@ -555,6 +555,19 @@ impl Layer {
                     layer.keys = actions(node, ACTIONS, |key| {
                         keys::canonical(key).ok_or_else(|| format!("{key} is not a key"))
                     })?;
+                    // Old starter files wrote these defaults explicitly.
+                    for (action, old, new) in [
+                        ("insert", "i", keys::INSERT_KEY),
+                        ("normal", "esc", keys::NORMAL_KEY),
+                    ] {
+                        if let Some(keys) = layer.keys.get_mut(action) {
+                            if keys.iter().any(|key| key == new) {
+                                keys.retain(|key| key != old);
+                            } else if let Some(key) = keys.iter_mut().find(|key| *key == old) {
+                                *key = new.into();
+                            }
+                        }
+                    }
                 }
                 "commands" => {
                     layer.commands = actions(node, &COMMANDS, |name| {
@@ -1015,6 +1028,18 @@ mod tests {
             ["/config/global.lua", "/config/session.lua"]
         );
         assert!(library.effective(Some("missing"), &session).is_err());
+    }
+
+    #[test]
+    fn old_mode_bindings_use_the_new_prefix_without_changing_back() {
+        let layer = Layer::decode(
+            "keys { insert i f2; normal esc ctrl-alt-backspace; back esc }",
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(layer.keys["insert"], [keys::INSERT_KEY, "f2"]);
+        assert_eq!(layer.keys["normal"], [keys::NORMAL_KEY]);
+        assert_eq!(layer.keys["back"], ["esc"]);
     }
 
     #[test]

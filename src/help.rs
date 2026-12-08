@@ -80,12 +80,17 @@ impl Popup {
                 (keys, description(action))
             })
             .collect();
+        rows.push((
+            display_key(keys::PASSTHROUGH_KEY),
+            "Toggle keyboard pass-through".into(),
+        ));
+        let chord = display_key(keys::NORMAL_KEY);
         if d.gestures.double_escape_ms != 0 {
-            rows.push(("Esc twice".into(), "Open navigation".into()));
+            rows.push((format!("{chord} twice"), "Open navigation".into()));
         }
         if d.gestures.hold_escape_ms != 0 {
             rows.push((
-                "Hold Esc".into(),
+                format!("Hold {chord}"),
                 "Open navigation from the main pane".into(),
             ));
         }
@@ -164,7 +169,7 @@ fn description(action: &str) -> String {
         "edit-config" => "Edit settings",
         "global-search" => "Search panes and output",
         "help" => "Show searchable shortcut help",
-        "normal" => "Leave Insert mode in the main pane",
+        "normal" => "Leave Insert mode in a terminal",
         "send-escape" => "Send Escape to the program in the main pane",
         "insert" => "Enter Insert mode in a terminal",
         "split" => "Split pane horizontally (s) or vertically (v)",

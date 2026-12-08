@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyEvent, KeyEventKind};
 
 use super::App;
 use crate::{
-    container::{Prompt, Row, Scope, TabPlace, Tabs},
+    container::{Prompt, Row, Scope, Tab, TabPlace, Tabs},
     decoration::Decoration,
     keys, line_input,
     panels::Panel,
@@ -77,11 +77,15 @@ impl App {
         Some((c.session, scope, container.tabs(scope)?))
     }
 
-    pub(super) fn front_insert_tab(&self, client: u64) -> Option<(u64, u64)> {
+    pub(super) fn front_tab(&self, client: u64) -> Option<(u64, &Tab)> {
         let panel = self.catalog.front(client)?;
         let (session, _, tabs) = self.focused_tabs(client, &panel.name)?;
-        let tab = tabs.selected().filter(|tab| tab.insert)?;
-        Some((session, tab.terminal))
+        Some((session, tabs.selected()?))
+    }
+
+    pub(super) fn front_insert_tab(&self, client: u64) -> Option<(u64, u64)> {
+        let (session, tab) = self.front_tab(client)?;
+        tab.insert.then_some((session, tab.terminal))
     }
 
     pub(super) fn row_step(d: &Decoration, key: &str) -> Option<isize> {
@@ -153,14 +157,17 @@ impl App {
                 }
                 return Ok(());
             }
-            if tab.insert && notation == "esc" {
-                let tabs = session
-                    .container_mut(&panel.name)
-                    .unwrap()
-                    .tabs_mut(scope)
-                    .unwrap();
-                tabs.tabs[tabs.active].insert = false;
-                return self.commit(client, next);
+            if tab.insert && d.binds("normal", notation) {
+                if key.kind == KeyEventKind::Press {
+                    let tabs = session
+                        .container_mut(&panel.name)
+                        .unwrap()
+                        .tabs_mut(scope)
+                        .unwrap();
+                    tabs.tabs[tabs.active].insert = false;
+                    return self.commit(client, next);
+                }
+                return Ok(());
             }
             if !running && d.binds("enter", notation) {
                 session

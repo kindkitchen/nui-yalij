@@ -15,7 +15,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, mpsc::Sender},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use ratatui::{
@@ -27,7 +27,7 @@ use crate::{
     config::{self, Edit, Mode, Stamp},
     container::{Row, Tabs},
     decoration::{Decoration, Layer, Library, Prepared},
-    gestures::{Action, Escapes},
+    gestures::{Action, NavigationKey},
     global::{Catalog, Client},
     global_search::Results,
     ipc::{self, Peer, Render, Request, Response},
@@ -87,8 +87,8 @@ pub struct App {
 /// The terminal around a client, as far as programs reach it.
 #[derive(Default)]
 struct Outer {
-    escapes: Escapes,
-    pending_back: Option<(String, Instant)>,
+    nav_key: NavigationKey,
+    passthrough: bool,
     editor: Option<Editor>,
     welcome: HashMap<Place, (String, String)>,
     glass: Option<ratatui::buffer::Buffer>,
@@ -627,7 +627,13 @@ impl App {
             .iter()
             .filter_map(|client| {
                 let outer = self.outer.get(&client.id)?;
-                if outer.unfocused || client.pane_search.is_some() || outer.help.is_some() {
+                if outer.unfocused {
+                    return None;
+                }
+                if outer.passthrough {
+                    return self.passthrough_target(client.id);
+                }
+                if client.pane_search.is_some() || outer.help.is_some() {
                     return None;
                 }
                 if let Some(editor) = outer.editor.as_ref().filter(|e| !e.suspended) {
@@ -1178,7 +1184,7 @@ impl App {
                     let outer = self.outer.entry(id).or_default();
                     outer.unfocused = input == Input::FocusLost;
                     if outer.unfocused {
-                        outer.escapes.reset();
+                        outer.nav_key.reset();
                         outer.pointer = None;
                         self.cancel_pointer(id);
                     }
@@ -1187,9 +1193,9 @@ impl App {
             },
             Request::Input(_) => return Err("attach before sending input".into()),
             Request::Keyboard(flags) if self.catalog.client(id).is_some() => {
-                let escapes = &mut self.outer.entry(id).or_default().escapes;
-                escapes.reset();
-                escapes.events = flags & 2 != 0;
+                let nav_key = &mut self.outer.entry(id).or_default().nav_key;
+                nav_key.reset();
+                nav_key.events = flags & 2 != 0;
             }
             Request::Keyboard(_) => return Err("attach before telling keyboard flags".into()),
             Request::Colors(palette) if self.catalog.client(id).is_some() => {
@@ -1532,7 +1538,7 @@ impl App {
         presence.visits.open = false;
         presence.direct = None;
         presence.overlays = Default::default();
-        self.outer.entry(client).or_default().pending_back = None;
+        self.outer.entry(client).or_default().nav_key.reset();
         nui.focus(at);
         self.commit_view(client, nui, true)
     }
@@ -1745,9 +1751,7 @@ impl App {
             }
             next.representation = representation;
         }
-        let outer = self.outer.entry(client).or_default();
-        outer.pending_back = None;
-        outer.escapes.reset();
+        self.outer.entry(client).or_default().nav_key.reset();
         self.commit(client, next)
     }
 
@@ -1766,8 +1770,7 @@ impl App {
             && let Some(editor) = &mut outer.editor
         {
             editor.suspended = false;
-            outer.escapes.reset();
-            outer.pending_back = None;
+            outer.nav_key.reset();
             self.dirty = true;
             return Ok(());
         }
@@ -1799,8 +1802,7 @@ impl App {
             suspended: false,
             scroll: None,
         });
-        outer.escapes.reset();
-        outer.pending_back = None;
+        outer.nav_key.reset();
         self.dirty = true;
         Ok(())
     }
@@ -1839,21 +1841,67 @@ impl App {
         }
     }
 
-    fn finish_back(&mut self, client: u64) -> Result<(), String> {
-        if let Some((panel, _)) = self.outer.entry(client).or_default().pending_back.take()
-            && self.catalog.front(client).is_some_and(|p| p.name == panel)
-        {
-            self.outer.entry(client).or_default().escapes.reset();
-            self.key_inner(
-                client,
-                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-                false,
-            )?;
+    fn passthrough_target(&self, client: u64) -> Option<(u64, u64)> {
+        if let Some(id) = self.editor_terminal(client) {
+            return Some((0, id));
         }
-        Ok(())
+        let c = self.catalog.client(client)?;
+        let state = &self.owners.get(&c.session)?.state;
+        let tab = if c.direct.is_none() {
+            self.front_tab(client).map(|(_, tab)| tab.terminal)
+        } else {
+            None
+        };
+        let id = tab.or_else(|| state.active_terminal())?;
+        (state.terminal(id)?.status == Status::Running).then_some((c.session, id))
+    }
+
+    fn passthrough_input(&mut self, client: u64, send: impl FnOnce(&Runtime, u64)) {
+        let Some((session, id)) = self.passthrough_target(client) else {
+            return;
+        };
+        let outer = self.outer.get_mut(&client).unwrap();
+        let runtime = if session == 0 {
+            outer.editor.as_mut().unwrap().scroll = None;
+            &self.shells
+        } else {
+            outer.tab_scrolls.remove(&(session, id));
+            if let Some(pane) = self.owners[&session].state.active_pane()
+                && pane.terminal == id
+            {
+                let place = Place {
+                    session,
+                    uid: pane.uid,
+                };
+                outer.scrolls.remove(&place);
+                outer.welcome.remove(&place);
+            }
+            self.input_owner(session, id, client);
+            &self.owners[&session].runtime
+        };
+        send(runtime, id);
+        self.dirty = true;
     }
 
     fn key(&mut self, client: u64, key: KeyEvent) -> Result<(), String> {
+        let outer = self.outer.entry(client).or_default();
+        if keys::ctrl_alt(&key, KeyCode::Char(' ')) {
+            if key.kind == KeyEventKind::Press {
+                outer.passthrough = !outer.passthrough;
+                outer.nav_key.reset();
+                outer.split_prefix = false;
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        if outer.passthrough {
+            if key.kind != KeyEventKind::Release {
+                self.passthrough_input(client, |runtime, id| {
+                    runtime.write(id, &keys::encode(&key, runtime.keys(id)));
+                });
+            }
+            return Ok(());
+        }
         if key.kind != KeyEventKind::Release {
             self.finish_mouse_copy(client);
         }
@@ -1885,23 +1933,6 @@ impl App {
         if self.split_input(client, &key)? {
             return Ok(());
         }
-        let escape = key.code == KeyCode::Esc && key.modifiers.is_empty();
-        let now = Instant::now();
-        if self
-            .outer
-            .get(&client)
-            .and_then(|o| o.pending_back.as_ref())
-            .is_some_and(|(_, due)| now >= *due || (!escape && key.kind != KeyEventKind::Release))
-        {
-            self.finish_back(client)?;
-        }
-        if self.catalog.client(client).is_none() {
-            return Ok(());
-        }
-        self.key_inner(client, key, true)
-    }
-
-    fn key_inner(&mut self, client: u64, key: KeyEvent, gestures: bool) -> Result<(), String> {
         let front = self.catalog.front(client).cloned();
         let direct = self.catalog.client(client).and_then(|c| c.direct);
         let row = front.as_ref().map_or(Row::Content, |panel| {
@@ -1914,43 +1945,21 @@ impl App {
                 .map(|p| p.surface)
         });
         let (session, decoration) = self.decoration(client, surface)?;
-        if gestures
-            && direct.is_none()
+        if direct.is_none()
             && self
                 .catalog
                 .client(client)
                 .is_some_and(|c| c.visual.is_none())
         {
-            let escape = key.code == KeyCode::Esc && key.modifiers.is_empty();
-            let now = Instant::now();
-            let in_shell = self.front_insert_tab(client).is_some();
             let mut settings = decoration.gestures;
             if front.is_some() {
                 settings.hold_escape_ms = 0;
             }
-            let outer = self.outer.entry(client).or_default();
-            match outer.escapes.key(&key, true, settings, now) {
-                Action::Open => {
-                    outer.pending_back = None;
-                    return self.raise_navigation(client);
-                }
+            let nav_key = &mut self.outer.entry(client).or_default().nav_key;
+            match nav_key.key(&key, true, settings, Instant::now()) {
+                Action::Open => return self.raise_navigation(client),
                 Action::Consume => return Ok(()),
                 Action::Pass => {}
-            }
-            if let Some(panel) = &front
-                && escape
-                && !in_shell
-                && settings.double_escape_ms != 0
-            {
-                // In a panel, the first Escape might close it. Defer that
-                // action so the double gesture can keep the whole stack.
-                if key.kind == KeyEventKind::Press {
-                    outer.pending_back = Some((
-                        panel.name.clone(),
-                        now + Duration::from_millis(settings.double_escape_ms),
-                    ));
-                }
-                return Ok(());
             }
         }
         if key.kind == KeyEventKind::Release {
@@ -2009,7 +2018,7 @@ impl App {
                 self.catalog.panels.named(name)
             } else if decoration.binds("panel", &k) {
                 if key.kind == KeyEventKind::Press {
-                    self.outer.entry(client).or_default().escapes.reset();
+                    self.outer.entry(client).or_default().nav_key.reset();
                     return self.toggle_navigation(client);
                 }
                 return Ok(());
@@ -2020,7 +2029,7 @@ impl App {
             };
             if let Some(panel) = toggle.cloned() {
                 if key.kind == KeyEventKind::Press {
-                    self.outer.entry(client).or_default().escapes.reset();
+                    self.outer.entry(client).or_default().nav_key.reset();
                     self.catalog.toggle_panel(client, &panel, &mut next);
                     return self.commit(client, next);
                 }
@@ -2292,6 +2301,10 @@ impl App {
     }
 
     fn paste(&mut self, client: u64, text: &str) -> Result<(), String> {
+        if self.outer.get(&client).is_some_and(|o| o.passthrough) {
+            self.passthrough_input(client, |runtime, id| runtime.paste(id, text));
+            return Ok(());
+        }
         self.finish_mouse_copy(client);
         if let Some(help) = self.outer.entry(client).or_default().help.as_mut() {
             help.paste(text);
@@ -2313,8 +2326,7 @@ impl App {
             self.dirty = true;
             return Ok(());
         }
-        self.finish_back(client)?;
-        self.outer.entry(client).or_default().escapes.reset();
+        self.outer.entry(client).or_default().nav_key.reset();
         if self
             .catalog
             .client(client)
@@ -2501,7 +2513,6 @@ impl App {
     /// Hold timers run at the input-loop cadence, not the slower file/PTY tick.
     pub fn poll_gestures(&mut self) {
         let now = Instant::now();
-        let mut back = Vec::new();
         for (id, outer) in &mut self.outer {
             self.dirty |= outer.notices.expire(now);
             if outer.drag.is_some()
@@ -2509,23 +2520,11 @@ impl App {
             {
                 self.dirty |= copy_mode::poll_drag(outer, visual, now);
             }
-            if outer
-                .pending_back
-                .as_ref()
-                .is_some_and(|(_, due)| *due <= now)
-            {
-                back.push(*id);
-            }
-        }
-        for id in back {
-            if let Err(error) = self.finish_back(id) {
-                self.notice(id, error);
-            }
         }
         let pending: Vec<u64> = self
             .outer
             .iter()
-            .filter(|(_, outer)| outer.escapes.waiting())
+            .filter(|(_, outer)| !outer.passthrough && outer.nav_key.waiting())
             .map(|(id, _)| *id)
             .collect();
         for id in pending {
@@ -2545,7 +2544,7 @@ impl App {
                 .outer
                 .get_mut(&id)
                 .unwrap()
-                .escapes
+                .nav_key
                 .poll(decoration.gestures, now)
                 && let Err(error) = self.raise_navigation(id)
             {
