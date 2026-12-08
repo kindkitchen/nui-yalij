@@ -28,6 +28,9 @@ const LEFT_KEY: &str = "\x1b[104;7u";
 const BOTTOM_KEY: &str = "\x1b[106;7u";
 const TOP_KEY: &str = "\x1b[107;7u";
 const RIGHT_KEY: &str = "\x1b[108;7u";
+const SPLIT_KEY: &str = "\x1b[112;7u";
+const SPLIT_FULLSCREEN: &str = "\x1b[13;7u";
+const SPLIT_DETACH: &str = "\x1b[109;7u";
 const ROWS: u16 = 30;
 const COLS: u16 = 110;
 /// The rows the terminal around a client keeps of its history.
@@ -1367,7 +1370,7 @@ fn escape_gestures_are_per_instance_use_reports_or_repeats_and_can_be_disabled()
     );
     let mut tui = Tui::start(&home, &[]);
     tui.prompt();
-    // Check routing before Escape gestures leave input in the shell's editor.
+    // Check routing before the Escape gestures switch to Normal.
     tui.send(&format!("'{BIN}' config path\r"));
     tui.text_is(home.config().join("decoration.kdl").to_str().unwrap());
     let mut quiet = Tui::start(&home, &["--profile", "quiet"]);
@@ -2433,9 +2436,17 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
         top(t) == Some(live) && t.rows().iter().any(|r| r.starts_with("$ x"))
     });
     tui.send("\x15");
-    // dragging the grip to the 55th column
+    // Hover advertises the grip. Dragging previews its position, while the
+    // session keeps its old size until the button comes up.
     tui.wait("the grip", |t| line(t, 37) == ROWS as usize);
-    tui.send("\x1b[<0;38;12M\x1b[<32;45;12M\x1b[<32;55;12M\x1b[<0;55;12m");
+    tui.send("\x1b[<35;38;12M");
+    tui.wait("resize pointer", |t| {
+        t.raw().contains("\x1b]22;ew-resize\x07")
+    });
+    tui.send("\x1b[<0;38;12M\x1b[<32;55;12M");
+    tui.wait("preview of width", |t| line(t, 54) == ROWS as usize);
+    assert!(!home.read(1).contains("container left width=50"));
+    tui.send("\x1b[<3;55;12M");
     home.wait("the session keeps the width", || {
         home.read(1).contains("container left width=50")
     });
@@ -2818,6 +2829,169 @@ printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
             .contains("question-blue")
     );
     assert!(!home.read(1).contains("answer-green"));
+
+    // A dismissed toast still appears in the right drawer. Its row can
+    // jump to the original live pane, without saving any excerpt to disk.
+    other.send(RIGHT_KEY);
+    other.text_is("Notifications · 2");
+    other.text_is("noopi · Info");
+    other.send("k");
+    other.text_is("question-blue");
+    other.send("\r");
+    other.wait("focus from the list closes the drawer", |t| {
+        !t.text().contains("Notifications ·")
+    });
+}
+
+#[test]
+fn normal_mode_help_is_searchable_and_never_steals_insert_text() {
+    let home = Home::new("shortcut-help");
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let other = Tui::start(&home, &[]);
+    other.prompt();
+    tui.send("printf '%s\\n' 'literal?'\r");
+    tui.wait("literal question mark goes to the shell", |t| {
+        t.rows().iter().any(|r| r == "literal?")
+    });
+    tui.send("\x1b");
+    tui.text_is("NORMAL");
+    assert!(!other.text().contains("NORMAL"));
+    tui.send("?");
+    tui.text_is("Shortcut help");
+    tui.send("/fullscreen");
+    tui.text_is("Toggle fullscreen for the focused split pane");
+    assert!(!tui.text().contains("Split pane horizontally"));
+    tui.send("\x15not-a-binding");
+    tui.text_is("No matching shortcuts");
+    tui.send("\x1b");
+    tui.wait("help closes back to normal", |t| {
+        !t.text().contains("Shortcut help") && t.text().contains("NORMAL")
+    });
+    tui.send("echo should-stay-normal\r");
+    assert!(!tui.text().contains("should-stay-normal"));
+    assert!(tui.text().contains("NORMAL"));
+    tui.send("iprintf 'resumed-%d\\n' 42\r");
+    tui.text_is("resumed-42");
+    tui.send("stty -icanon min 1 -echo; printf 'waiting-%d\\n' 42; od -An -N1 -t x1; stty sane\r");
+    tui.text_is("waiting-42");
+    tui.send("\x1b[27;3u"); // Alt+Escape sends a bare Escape, not a mode change.
+    tui.wait("Escape reaches the program", |t| {
+        t.rows().iter().any(|r| r.trim() == "1b")
+    });
+    assert!(!tui.text().contains("NORMAL"));
+    tui.send(&format!("{DIRECT_NAV}?"));
+    tui.text_is("Shortcut help");
+    tui.send("\x1b");
+    tui.wait("back to navigation", |t| {
+        !t.text().contains("Shortcut help") && t.text().contains(" native ")
+    });
+}
+
+#[test]
+fn split_drag_fullscreen_detach_and_merge_keep_the_live_panes() {
+    let home = Home::new("live-splits");
+    home.write(
+        &home.global(),
+        r#"
+        session main id=1 {
+            terminal 1 command="/bin/sh"
+            workspace project { window work { pane root terminal=1 } }
+        }
+    "#,
+    );
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let root = home.pid(1, 1).unwrap();
+    tui.send(SPLIT_KEY);
+    tui.text_is("Split: s horizontal");
+    tui.send("v");
+    home.wait("split saved", || home.read(1).contains("split vertical"));
+    home.wait("new terminal is running", || home.pid(1, 2).is_some());
+    let split = home.pid(1, 2).unwrap();
+    tui.wait("the pane on the right", |t| {
+        t.rows()[0].contains("│ $") || t.rows()[0].contains("│$")
+    });
+    tui.send("printf 'right-%d\\n' 42\r");
+    tui.text_is("right-42");
+    tui.send("\x1b[<35;55;6M");
+    tui.wait("split divider cursor", |t| {
+        t.raw().contains("\x1b]22;ew-resize\x07")
+    });
+    tui.send("\x1b[<0;55;6M\x1b[<32;70;6M\x1b[<0;70;6m");
+    home.wait("divider share saved", || home.read(1).contains("share=634"));
+    let divider_at = |t: &Tui| t.rows()[0].chars().nth(69) == Some('│');
+    tui.wait("divider follows the mouse", divider_at);
+    let other = Tui::start(&home, &[]);
+    other.wait("second viewer gets the saved split size", divider_at);
+
+    tui.send(SPLIT_FULLSCREEN);
+    tui.wait("fullscreen hides the divider only for this viewer", |t| {
+        t.text().contains("right-42") && !divider_at(t)
+    });
+    assert!(divider_at(&other));
+    tui.send(SPLIT_FULLSCREEN);
+    tui.wait("restored split", divider_at);
+    // Focus the original pane by clicking without dragging.
+    tui.send("\x1b[<0;10;6M\x1b[<0;10;6m");
+    tui.send("printf 'root-%d\\n' 43\r");
+    tui.wait("click transfers typing to the left pane", |t| {
+        t.rows().iter().any(|r| r.starts_with("root-43"))
+    });
+    tui.send(SPLIT_DETACH);
+    home.wait("focused pane is now alone, next to its old group", || {
+        !home.read(1).contains("split vertical") && home.pane_terminals(1) == [2, 1]
+    });
+    tui.send(&format!("{DIRECT_NAV}m"));
+    tui.text_is("Merge root: Enter on a target pane");
+    tui.send("\x1b");
+    tui.wait("Esc cancels without closing navigation", |t| {
+        t.text().contains(" native ") && !t.text().contains("Merge root")
+    });
+    assert!(!home.read(1).contains("split vertical"));
+    tui.send("mk\r");
+    home.wait("merge restores a group", || {
+        home.read(1).contains("split vertical")
+    });
+    tui.text_is("╎1");
+    assert_eq!(home.pid(1, 1), Some(root));
+    assert_eq!(home.pid(1, 2), Some(split));
+    tui.send("\r");
+    tui.view();
+    tui.text_is("right-42");
+    tui.text_is("root-43");
+}
+
+#[test]
+fn selecting_after_a_resize_uses_the_visible_rows_and_reaches_live_again() {
+    let home = Home::new("drag-resize");
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.send("printf '\\033[3J\\033[2J\\033[H'; seq 1 800\r");
+    tui.wait("live output", |t| {
+        t.rows().iter().any(|row| row.trim() == "800")
+    });
+    // Both the outer emulator and its PTY resize, as when a window moves
+    // between monitors. Select a row from history in that new geometry.
+    tui.screen
+        .lock()
+        .unwrap()
+        .set_size(NonZeroU16::new(18).unwrap(), NonZeroU16::new(COLS).unwrap());
+    tui.resize(18, COLS);
+    tui.send(&"\x1b[<64;5;9M".repeat(12));
+    let scrolled = |t: &Tui| t.rows()[4].trim().parse::<u32>().ok();
+    tui.wait("looking back through history", |t| {
+        scrolled(t).is_some_and(|row| row < 780)
+    });
+    let visible = scrolled(&tui).unwrap().to_string();
+    tui.send("\x1b[<0;1;5M\x1b[<32;3;5M\x1b[<3;3;5m");
+    tui.wait("selection copies the exact row under the pointer", |t| {
+        t.copied().as_deref() == Some(visible.as_str())
+    });
+    tui.send(&"\x1b[<65;5;9M".repeat(18));
+    tui.wait("wheel alone returns to live", |t| {
+        t.rows().iter().any(|row| row.trim() == "800")
+    });
 }
 
 #[test]

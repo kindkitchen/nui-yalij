@@ -776,6 +776,10 @@ pub struct Viewport {
 }
 
 impl Viewport {
+    pub fn top(self) -> u64 {
+        self.top
+    }
+
     pub fn history_offset(self) -> usize {
         self.screen.saturating_sub(self.top) as usize
     }

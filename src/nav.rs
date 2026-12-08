@@ -151,7 +151,7 @@ fn native(nui: &mut Nui, focus: Level, cursor: Location, code: KeyCode, shell: &
         }
         KeyCode::Char('x') => set_operation(nui, Some(Operation::Remove)),
         KeyCode::Char('s') => set_operation(nui, Some(Operation::Stop)),
-        KeyCode::Enter if focus == Level::Pane => nui.enter(cursor),
+        KeyCode::Enter if focus != Level::Session => nui.enter(nui.descend(focus, cursor)),
         KeyCode::Enter => move_focus(nui, 1),
         _ => {}
     }
@@ -333,13 +333,30 @@ mod tests {
         );
         press(&mut nui, "jjjk");
         assert_eq!(cursor(&nui).1.workspace, 0);
-        // enter on a workspace moves to its windows; on a pane, into the pane
-        press(&mut nui, "\nj\n\n");
+        // Enter from the window column follows its active pane directly.
+        press(&mut nui, "lj\n");
         assert!(nui.navigation.is_none());
         assert_eq!(
             nui.location(),
             Some(Location {
                 window: 1,
+                ..Location::default()
+            })
+        );
+    }
+
+    #[test]
+    fn enter_on_a_workspace_follows_its_active_window_and_pane() {
+        let mut nui = sample();
+        nui.sessions[0].workspaces[0].windows[0].active = 1;
+        nui.sessions[0].active = 1;
+        open(&mut nui);
+        press(&mut nui, "hhk\n");
+        assert!(nui.navigation.is_none());
+        assert_eq!(
+            nui.location(),
+            Some(Location {
+                pane: 1,
                 ..Location::default()
             })
         );

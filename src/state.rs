@@ -79,6 +79,8 @@ pub struct Window {
     #[serde(with = "one_based")]
     pub active: usize,
     pub panes: Vec<Pane>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<crate::split::Split>,
 }
 
 /// What shows a terminal; many panes may show the same one.
@@ -324,6 +326,7 @@ impl Default for Window {
             layout: DEFAULT_LAYOUT.into(),
             active: 0,
             panes: Vec::new(),
+            splits: Vec::new(),
         }
     }
 }
@@ -438,6 +441,11 @@ impl Terminal {
 }
 
 impl Session {
+    pub(crate) fn next_placement(&mut self) -> Result<u64, String> {
+        self.sequence = self.sequence.checked_add(1).ok_or("too many placements")?;
+        Ok(self.sequence)
+    }
+
     pub fn terminal(&self, id: u64) -> Option<&Terminal> {
         self.terminals.iter().find(|terminal| terminal.id == id)
     }
@@ -477,7 +485,7 @@ impl Session {
     /// Remove the node at `level` of `at` and the containers it leaves empty,
     /// as every container holds at least one child. False when that empties
     /// the session itself.
-    fn remove(&mut self, level: Level, at: Location) -> bool {
+    pub(crate) fn remove(&mut self, level: Level, at: Location) -> bool {
         if level == Level::Session {
             return false;
         }
@@ -492,7 +500,8 @@ impl Session {
                 if at.pane >= window.panes.len() {
                     return true;
                 }
-                window.panes.remove(at.pane);
+                let pane = window.panes.remove(at.pane);
+                window.leave_split(pane.uid);
                 shift(&mut window.active, at.pane, window.panes.len());
                 if !window.panes.is_empty() {
                     return true;
@@ -926,12 +935,16 @@ impl Nui {
             return;
         }
         self.attached = at.session;
+        self.activate(at);
+        self.navigation = None;
+    }
+
+    pub(crate) fn activate(&mut self, at: Location) {
         let session = &mut self.sessions[at.session];
         session.active = at.workspace;
         let workspace = &mut session.workspaces[at.workspace];
         workspace.active = at.window;
         workspace.windows[at.window].active = at.pane;
-        self.navigation = None;
     }
 
     /// Entering from navigation also starts a stopped terminal.
@@ -1066,6 +1079,7 @@ impl Nui {
                         ));
                     }
                     clamp(&mut window.active, window.panes.len());
+                    window.settle_splits()?;
                     if let Some(pane) = window
                         .panes
                         .iter()

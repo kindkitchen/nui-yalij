@@ -39,7 +39,8 @@ const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 pub const CLEAR: &[u8] = b"\x1b[m\x1b[H\x1b[J";
 /// The most of a history passed on with one drawing; a longer one goes on
 /// with the next.
-const PUSHED: usize = 256 << 10;
+const PUSHED_BYTES: usize = 64 << 10;
+const PUSHED_ROWS: usize = 128;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
@@ -289,7 +290,7 @@ impl Render {
         let mut bytes: Vec<u8> = Vec::new();
         let mut count = 0;
         for row in rows {
-            if bytes.len() >= PUSHED {
+            if bytes.len() >= PUSHED_BYTES || count >= PUSHED_ROWS {
                 break;
             }
             // as wide as the screen at most: a wider one would wrap

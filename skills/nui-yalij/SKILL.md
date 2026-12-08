@@ -132,6 +132,13 @@ keys {
     previous-row shift-tab
     next-row tab
     insert i
+    normal esc
+    send-escape alt-esc
+    help "?"
+    split ctrl-alt-p
+    split-fullscreen ctrl-alt-enter
+    split-detach ctrl-alt-m
+    split-merge m
     add a
     rename r
     remove x
@@ -171,8 +178,10 @@ Text prompts use literal input rather than navigation remappings.
 - **0 disables that gesture independently.** For example,
   `gestures double-escape-ms=0 hold-escape-ms=800` keeps only held Escape.
 
-Gestures apply in the terminal view, open rather than toggle, and never delay
-the first Escape sent to the program. Kitty keyboard event reports allow
+Gestures in the terminal view open rather than toggle navigation. The first
+Escape switches the viewer to Normal mode. Use `i` to return to Insert, or
+Alt+Escape to send Escape to the main program without changing mode. `?`
+opens shortcut help outside Insert mode; `/` filters it. Kitty keyboard event reports allow
 precise holds. Other terminals need auto-repeat; holds and rapid repeat presses
 cannot be distinguished perfectly there. A lone Escape must never be treated
 as a hold without release reports. Use `t` inside a pane or rebind `panel` if
@@ -200,7 +209,8 @@ keys, or gestures: those files are authoritative shared session state.
 Ctrl+Alt+Command+Space, double Escape, held Escape in the main view, or `t`
 inside a pane opens navigation. Double Escape also raises navigation from a container.
 `[`/`]` switch native hierarchy and filesystem representations. `h/j/k/l` or
-arrows move; Enter enters; Escape returns to the original attachment.
+arrows move; Enter on a window or workspace follows its active pane. Escape
+returns to the original attachment.
 `r`, `a`, `x`, `s` rename/add/remove/stop in native navigation.
 `q` disconnects only this instance; **`Q` stops the entire catalog**.
 If the active terminal has stopped or exited before attach, navigation opens
@@ -244,8 +254,16 @@ Navigation overlays the terminal. Home/End, Ctrl+A/E, or Ctrl+Alt+Left/Right
 jump to the workspace or active pane. Space marks panes or windows; d/y
 cut/copy them; p/P paste after/before, or append/prepend
 at the parent. Escape clears marks. Cut preserves a process inside its session;
-copy starts fresh terminals. Ctrl+Alt+H/J/K/L toggles the left/bottom/top/right
+copy starts fresh terminals. Ctrl+Alt+P then `s` makes a top/bottom split;
+`v` makes a left/right split. Drag the divider to set its saved size; click a
+pane to focus it. Ctrl+Alt+Enter toggles viewer-only fullscreen. Ctrl+Alt+M
+detaches the focused pane after its group. Native navigation shows split
+markers. Use `m` on a pane and Enter on another pane in the same session to
+merge; Escape cancels. Both moves preserve the running terminal.
+Ctrl+Alt+H/J/K/L toggles the left/bottom/top/right
 container. The bottom shows visits by default; J/K reorder that list only.
+The right shows recent notifications, including dismissed toasts. Browse with
+j/k or arrows and press Enter to focus the source. Excerpts are not saved.
 The front has a `▸` marker. Toggle another to raise it; toggle the front one to
 close it. Side containers use `width`; top/bottom use `height`. Rebind
 navigation and named placements separately with
@@ -263,8 +281,9 @@ saves the focused row, selected tabs, and their modes. Tabs keep running when
 hidden or when a client disconnects. The wheel and Ctrl+Alt+Page Up/Down scroll
 tab output for that viewer. Page keys use the height of the visible tab.
 A container is a drawer: flush with the screen edges, with one line facing
-the terminal. Dragging that line resizes the container in the session file;
-the catalog size stays the default.
+the terminal. Hovering the line highlights it and requests a resize cursor.
+Dragging it resizes the container in the session file; the catalog size stays
+the default.
 
 Ctrl+Alt+V enters Vimcp with no selection. Move with hjkl/arrows. Select
 linear text with `v` or Ctrl+Alt+D, or a rectangle with Shift+V or Ctrl+Alt+V.

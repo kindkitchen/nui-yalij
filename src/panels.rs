@@ -17,6 +17,7 @@ pub use visits::Visits;
 pub enum Surface {
     Navigation,
     Visits,
+    Notifications,
     Empty,
 }
 
@@ -130,6 +131,14 @@ impl Panel {
         }
     }
 
+    pub fn resize_axis(&self) -> crate::split::Axis {
+        if self.edge.height() {
+            crate::split::Axis::Horizontal
+        } else {
+            crate::split::Axis::Vertical
+        }
+    }
+
     /// The row or column facing the terminal, where it is dragged by.
     pub fn grip(&self, at: Rect, p: Position) -> bool {
         at.contains(p)
@@ -205,7 +214,7 @@ impl Default for Panels {
                 (Edge::Top, 50, Surface::Navigation),
                 (Edge::Bottom, 35, Surface::Visits),
                 (Edge::Left, 35, Surface::Empty),
-                (Edge::Right, 35, Surface::Empty),
+                (Edge::Right, 35, Surface::Notifications),
             ]
             .into_iter()
             .map(|(edge, percent, surface)| Panel {
@@ -237,6 +246,7 @@ impl Panels {
                         match p.surface {
                             Surface::Navigation => "navigation",
                             Surface::Visits => "visits",
+                            Surface::Notifications => "notifications",
                             Surface::Empty => "empty",
                         },
                     )
@@ -274,8 +284,13 @@ impl Panels {
                 Some(v) => match v.as_string() {
                     Some("navigation") => Surface::Navigation,
                     Some("visits") => Surface::Visits,
+                    Some("notifications") => Surface::Notifications,
                     Some("empty") => Surface::Empty,
-                    _ => return Err("container shows navigation, visits or empty".into()),
+                    _ => {
+                        return Err(
+                            "container shows navigation, visits, notifications or empty".into()
+                        );
+                    }
                 },
             };
             let border = p
@@ -305,6 +320,22 @@ impl Panels {
             {
                 return Ok(defaults);
             }
+        }
+        // Upgrade the old stock block, without changing custom empty drawers.
+        if panels.len() == defaults.0.len()
+            && panels.iter().zip(&defaults.0).all(|(p, d)| {
+                if d.surface == Surface::Notifications {
+                    p.surface == Surface::Empty
+                        && Panel {
+                            surface: d.surface,
+                            ..p.clone()
+                        } == *d
+                } else {
+                    p == d
+                }
+            })
+        {
+            return Ok(defaults);
         }
         Ok(Self(panels))
     }
@@ -379,7 +410,7 @@ impl Open {
             panels.named(name).is_some_and(|p| match p.surface {
                 Surface::Navigation => navigation,
                 Surface::Visits => visits,
-                Surface::Empty => true,
+                Surface::Notifications | Surface::Empty => true,
             })
         });
         for (shown, surface) in [(navigation, Surface::Navigation), (visits, Surface::Visits)] {

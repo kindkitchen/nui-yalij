@@ -257,7 +257,7 @@ impl Snapshot {
     /// Keep a changed mouse-scroll position after releasing the selection.
     pub fn bookmark(&self) -> Option<Option<Mark>> {
         (self.top != self.initial)
-            .then(|| (self.top != self.live).then(|| self.base.advance(self.top)))
+            .then(|| (self.top < self.live).then(|| self.base.advance(self.top)))
     }
 
     fn cells(&self, from: u16, height: u16) -> Buffer {

@@ -36,13 +36,14 @@ use crate::state::{
 fn hints(d: &Decoration, representation: StateRepresentation) -> String {
     let operations = match representation {
         StateRepresentation::Native => format!(
-            "  {} workspace  {} pane  {} add  {} rename  {} remove  {} stop",
+            "  {} workspace  {} pane  {} add  {} rename  {} remove  {} stop  {} merge",
             d.hint("workspace"),
             d.hint("pane"),
             d.hint("add"),
             d.hint("rename"),
             d.hint("remove"),
-            d.hint("stop")
+            d.hint("stop"),
+            d.hint("split-merge")
         ),
         StateRepresentation::Fs => String::new(),
     };
@@ -72,14 +73,19 @@ pub fn view(
     cursor_visible: bool,
     d: &Decoration,
     scrolls: &HashMap<Place, Mark>,
-) {
+) -> HashMap<Place, Mark> {
     let here = nui.location();
+    let mut tops = HashMap::new();
     for shown in &scene.panes {
         let focused = cursor_visible && Some(shown.at) == here;
         let buffer = frame.buffer_mut();
-        let scroll = Place::at(nui, Level::Pane, shown.at).and_then(|at| scrolls.get(&at).copied());
-        let cursor = pane(buffer, nui, runtime, shown, scroll);
-        if let Some(cursor) = cursor.filter(|_| focused) {
+        let place = Place::at(nui, Level::Pane, shown.at);
+        let scroll = place.and_then(|at| scrolls.get(&at).copied());
+        let view = pane(buffer, nui, runtime, shown, scroll);
+        if let (Some(place), Some(view)) = (place, view) {
+            tops.insert(place, view.top);
+        }
+        if let Some(cursor) = view.and_then(|v| v.cursor).filter(|_| focused) {
             frame.set_cursor_position(cursor);
         } else if focused
             && !shown.area.is_empty()
@@ -100,7 +106,22 @@ pub fn view(
             );
         }
     }
-    draws(frame.buffer_mut(), &scene.draws);
+    let buffer = frame.buffer_mut();
+    draws(buffer, &scene.draws);
+    for grip in &scene.grips {
+        let symbol = match grip.axis {
+            crate::split::Axis::Horizontal => "─",
+            crate::split::Axis::Vertical => "│",
+        };
+        for y in grip.line.y..grip.line.bottom() {
+            for x in grip.line.x..grip.line.right() {
+                let cell = &mut buffer[(x, y)];
+                cell.reset();
+                cell.set_symbol(symbol).set_fg(d.theme.muted);
+            }
+        }
+    }
+    tops
 }
 
 /// Paint the drawer and lay out the global, content and local rows.
@@ -354,14 +375,14 @@ pub fn container_terminal(
     cursor: bool,
     mark: Option<Mark>,
     d: &Decoration,
-) {
+) -> Option<Mark> {
     if area.is_empty() {
-        return;
+        return None;
     }
     let running = terminal.status == Status::Running;
     let buffer = frame.buffer_mut();
-    let position = screen.and_then(|screen| terminal_view(buffer, area, screen, mark, running));
-    if cursor && let Some(position) = position {
+    let view = screen.and_then(|screen| terminal_view(buffer, area, screen, mark, running));
+    if cursor && let Some(position) = view.and_then(|v| v.cursor) {
         frame.set_cursor_position(position);
     }
     if !running {
@@ -373,6 +394,41 @@ pub fn container_terminal(
             area.width as usize,
             color,
         );
+    }
+    view.map(|v| v.top)
+}
+
+pub fn mode(frame: &mut Frame, d: &Decoration, split: bool) {
+    let screen = frame.area();
+    if screen.is_empty() {
+        return;
+    }
+    let text = if split {
+        " Split: s horizontal · v vertical · Esc cancels ".to_owned()
+    } else {
+        format!(
+            " NORMAL · {}: insert · {}: help ",
+            d.hint("insert"),
+            d.hint("help")
+        )
+    };
+    let width = (Line::raw(&text).width() as u16).min(screen.width);
+    let at = Rect::new(screen.right() - width, screen.y, width, 1);
+    frame.render_widget(Clear, at);
+    frame.buffer_mut().set_stringn(
+        at.x,
+        at.y,
+        text,
+        usize::from(width),
+        Style::new().fg(d.theme.accent).reversed(),
+    );
+}
+
+pub fn highlight_grip(buffer: &mut Buffer, line: Rect, theme: &Theme) {
+    for y in line.y..line.bottom() {
+        for x in line.x..line.right() {
+            buffer[(x, y)].set_fg(theme.active).set_bg(theme.muted);
+        }
     }
 }
 
@@ -389,6 +445,7 @@ pub fn container_content_label(
     let text = match surface {
         crate::panels::Surface::Navigation => " Navigation ",
         crate::panels::Surface::Visits => " Visits ",
+        crate::panels::Surface::Notifications => " Notifications ",
         crate::panels::Surface::Empty => " Empty ",
     };
     let buffer = frame.buffer_mut();
@@ -444,8 +501,8 @@ pub fn panel_terminal(
     active: bool,
     mark: Option<Mark>,
 ) {
-    let cursor = terminal_view(frame.buffer_mut(), area, screen, mark, true);
-    if active && let Some(cursor) = cursor {
+    let view = terminal_view(frame.buffer_mut(), area, screen, mark, true);
+    if active && let Some(cursor) = view.and_then(|v| v.cursor) {
         frame.set_cursor_position(cursor);
     }
 }
@@ -472,6 +529,7 @@ pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decor
     let open = &[
         ("edit-config", "Settings"),
         ("global-search", "Pane search"),
+        ("help", "Shortcut help"),
         ("direct-nav", "Navigate"),
         ("direct-files", "Files"),
         ("direct-visits", "Visits"),
@@ -606,7 +664,7 @@ fn key_lines(d: &Decoration, actions: &[(&str, &str)], width: u16) -> Vec<Line<'
     lines
 }
 
-fn display_key(mut key: &str) -> String {
+pub(crate) fn display_key(mut key: &str) -> String {
     let mut text = String::new();
     for (prefix, name) in [
         ("ctrl-", "Ctrl+"),
@@ -1702,7 +1760,11 @@ fn item(
         Level::Session => nui.label(level, at),
         _ => format!("{} {}", index + 1, nui.label(level, at)),
     };
-    let mut spans = vec![" ".into(), dot, " ".into(), label.into()];
+    let mut spans = vec![" ".into(), dot, " ".into()];
+    if level == Level::Pane {
+        spans.extend(split_mark(nui, at, theme));
+    }
+    spans.push(label.into());
     if level == Level::Pane
         && let Some(agent) = nui.shown(at).and_then(|t| t.agent.as_deref())
     {
@@ -1744,13 +1806,20 @@ fn fs_item(
     } else {
         Span::raw(" ")
     };
-    let label = format!(" {} {}", icons.terminal(), nui.label(Level::Pane, *at));
-    let mut spans = vec![" ".into(), dot, label.into()];
+    let label = format!("{} {}", icons.terminal(), nui.label(Level::Pane, *at));
+    let mut spans = vec![" ".into(), dot, " ".into()];
+    spans.extend(split_mark(nui, *at, theme));
+    spans.push(label.into());
     if nui.sessions.len() > 1 {
         spans.push(Span::styled(format!(" · {}", session.name), theme.muted));
     }
     spans.extend(marks(nui, runtime, &[(at.session, id)], true, theme));
     Entry::pane(Line::from(spans), nui, Some(*at), theme)
+}
+
+fn split_mark(nui: &Nui, at: Location, theme: &Theme) -> Option<Span<'static>> {
+    let group = nui.window(at)?.split_group(nui.pane(at)?.uid)?;
+    Some(Span::styled(format!("╎{} ", group + 1), theme.accent))
 }
 
 /// What the terminals inside an item tell, by session and id: how the one of
@@ -1923,7 +1992,7 @@ fn pane(
     runtime: &impl Screens,
     shown: &Shown,
     scroll: Option<Mark>,
-) -> Option<Position> {
+) -> Option<TerminalView> {
     let terminal = nui.shown(shown.at)?;
     terminal_view(
         buffer,
@@ -1934,13 +2003,19 @@ fn pane(
     )
 }
 
+#[derive(Clone, Copy)]
+struct TerminalView {
+    cursor: Option<Position>,
+    top: Mark,
+}
+
 fn terminal_view(
     buffer: &mut Buffer,
     area: Rect,
     screen: &crate::runtime::Screen,
     mark: Option<Mark>,
     running: bool,
-) -> Option<Position> {
+) -> Option<TerminalView> {
     if area.is_empty() {
         return None;
     }
@@ -1963,7 +2038,10 @@ fn terminal_view(
     if view.pinned {
         scroll_mark(buffer, area, view);
     }
-    cursor.filter(|_| !view.pinned && running && !screen.hide_cursor())
+    Some(TerminalView {
+        cursor: cursor.filter(|_| !view.pinned && running && !screen.hide_cursor()),
+        top: history.mark(view.top()),
+    })
 }
 
 /// Decode just the visible history rows, with their colors.
@@ -2752,12 +2830,15 @@ mod tests {
                 Level::Session,
                 Location::default(),
                 area,
+                layout::View::default(),
                 &mut |_, c| layout::tabs(c),
             );
             let d = Decoration::default();
             let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
             terminal
-                .draw(|frame| view(frame, &nui, &runtime, &scene, true, &d, &Default::default()))
+                .draw(|frame| {
+                    view(frame, &nui, &runtime, &scene, true, &d, &Default::default());
+                })
                 .unwrap();
             let top: String = terminal.backend().buffer().content()[..area.width as usize]
                 .iter()

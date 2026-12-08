@@ -1,10 +1,10 @@
 //! Transient, per-viewer notification. Source identity, not screen coordinates, selects a pane.
-use crate::state::Place;
+use crate::{decoration::Decoration, state::Place};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
-    text::Line,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
     widgets::{Block, Clear, Paragraph},
 };
 use std::{
@@ -13,6 +13,7 @@ use std::{
 };
 
 const MAX_WAITING: usize = 8;
+const MAX_RECENT: usize = 50;
 const COMPLETION: Duration = Duration::from_secs(8);
 const NOTICE: Duration = Duration::from_secs(2);
 
@@ -20,10 +21,17 @@ const NOTICE: Duration = Duration::from_secs(2);
 pub struct Notices {
     current: Option<Toast>,
     waiting: VecDeque<(Alert, Option<Place>)>,
+    recent: VecDeque<(Alert, Option<Place>)>,
+    selected: usize,
 }
 
 impl Notices {
     pub fn push(&mut self, alert: Alert, source: Option<Place>) {
+        self.recent.push_front((alert.clone(), source));
+        self.recent.truncate(MAX_RECENT);
+        if self.selected > 0 {
+            self.selected = (self.selected + 1).min(self.recent.len() - 1);
+        }
         if self.current.is_none() {
             self.current = Some(Toast::new(alert, source, Instant::now()));
         } else {
@@ -32,6 +40,76 @@ impl Notices {
             }
             self.waiting.push_back((alert, source));
         }
+    }
+
+    pub fn step(&mut self, delta: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(delta)
+            .min(self.recent.len().saturating_sub(1));
+    }
+
+    pub fn source(&self) -> Option<Place> {
+        self.recent
+            .get(self.selected)
+            .and_then(|(_, source)| *source)
+    }
+
+    pub fn draw(&self, frame: &mut Frame, area: Rect, d: &Decoration, active: bool) {
+        let header = format!(" Notifications · {} ", self.recent.len());
+        let mut lines = vec![Line::styled(
+            header,
+            Style::default()
+                .fg(d.theme.accent)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if self.recent.is_empty() {
+            lines.push(Line::styled(" No notifications yet", d.theme.muted));
+        } else {
+            let details = if area.height >= 8 { 3 } else { 0 };
+            let count = usize::from(area.height.saturating_sub(1 + details));
+            let first = self.selected.saturating_add(1).saturating_sub(count);
+            for (i, (alert, _)) in self.recent.iter().enumerate().skip(first).take(count) {
+                let tag = Span::styled(
+                    format!(" {} ", alert.title),
+                    if alert.error {
+                        d.theme.error
+                    } else {
+                        d.theme.accent
+                    },
+                );
+                let answer = Span::raw(&alert.text);
+                let mut row = Line::from(vec![tag, answer]);
+                if active && i == self.selected {
+                    row = row.style(Style::new().add_modifier(Modifier::REVERSED));
+                }
+                lines.push(row);
+            }
+            if details > 0
+                && let Some((alert, source)) = self.recent.get(self.selected)
+            {
+                lines.resize(usize::from(area.height - details), Line::default());
+                lines.push(Line::styled(
+                    alert.user.as_deref().unwrap_or_default(),
+                    Color::Blue,
+                ));
+                lines.push(Line::styled(
+                    &alert.text,
+                    if alert.error {
+                        d.theme.error
+                    } else {
+                        Color::Green
+                    },
+                ));
+                let mut hint = format!(" {} / {} browse", d.hint("previous"), d.hint("next"));
+                if source.is_some() {
+                    hint.push_str(&format!(" · {} focus pane", d.hint("enter")));
+                }
+                lines.push(Line::styled(hint, d.theme.muted));
+            }
+        }
+        frame.render_widget(Clear, area);
+        frame.render_widget(Paragraph::new(lines), area);
     }
 
     pub fn current(&self) -> Option<&Toast> {

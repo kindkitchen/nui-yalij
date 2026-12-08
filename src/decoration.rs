@@ -48,6 +48,13 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("next-row", &["tab"]),
     ("previous-row", &["backtab"]),
     ("insert", &["i"]),
+    ("normal", &["esc"]),
+    ("send-escape", &["alt-esc"]),
+    ("help", &["?"]),
+    ("split", &["ctrl-alt-p"]),
+    ("split-fullscreen", &["ctrl-alt-enter"]),
+    ("split-detach", &["ctrl-alt-m"]),
+    ("split-merge", &["m"]),
     ("add", &["a"]),
     ("rename", &["r"]),
     ("remove", &["x"]),
@@ -317,6 +324,13 @@ impl Decoration {
                             | "next-row"
                             | "previous-row"
                             | "insert"
+                            | "normal"
+                            | "send-escape"
+                            | "help"
+                            | "split"
+                            | "split-fullscreen"
+                            | "split-detach"
+                            | "split-merge"
                     )
                     && self.binds(action, notation)
             })?
@@ -381,7 +395,21 @@ impl Decoration {
             }
             Ok(())
         };
-        mode("terminal", &["restart", "scroll-up", "scroll-down"], true)?;
+        let view = [
+            "restart",
+            "scroll-up",
+            "scroll-down",
+            "split",
+            "split-fullscreen",
+            "split-detach",
+            "send-escape",
+        ];
+        mode("terminal insert", &[&view[..], &["normal"]].concat(), true)?;
+        mode(
+            "terminal normal",
+            &[&view[..], &["insert", "help"]].concat(),
+            true,
+        )?;
         mode(
             "navigation",
             &[
@@ -413,6 +441,8 @@ impl Decoration {
                 "copy",
                 "paste",
                 "paste-before",
+                "split-merge",
+                "help",
             ],
             true,
         )?;
@@ -429,6 +459,7 @@ impl Decoration {
                 "back",
                 "next-row",
                 "previous-row",
+                "help",
             ],
             true,
         )?;
@@ -453,13 +484,14 @@ impl Decoration {
                 "lower",
                 "scroll-up",
                 "scroll-down",
+                "help",
             ],
             true,
         )?;
         mode(
             "pane search",
             &[
-                "left", "right", "next", "previous", "search", "enter", "back",
+                "left", "right", "next", "previous", "search", "enter", "back", "help",
             ],
             false,
         )?;
@@ -474,6 +506,7 @@ impl Decoration {
                 "select-text",
                 "select-block",
                 "copy-text",
+                "help",
             ],
             false,
         )
@@ -905,6 +938,7 @@ impl Library {
                 Level::Session,
                 Location::default(),
                 ratatui::layout::Rect::new(0, 0, 80, 24),
+                crate::layout::View::default(),
                 &mut |name, container| match plugins.checked_layout(name, container) {
                     Ok(Some(layout)) => layout,
                     missing => {

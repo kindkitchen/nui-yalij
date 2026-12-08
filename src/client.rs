@@ -42,7 +42,8 @@ use crate::{
 /// with the keys of the base layout; reports of focus and the color scheme.
 const SETUP: &[u8] = b"\x1b[22;2t\x1b[>7u\x1b[?1004h\x1b[?2031h";
 /// Taken back on exit, modifyOtherKeys too when it was the way.
-const TEARDOWN: &[u8] = b"\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[<u\x1b[?1004l\x1b[?2031l\x1b[23;2t";
+const TEARDOWN: &[u8] =
+    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b]22;default\x07\x1b[<u\x1b[?1004l\x1b[?2031l\x1b[23;2t";
 const MODIFY_OTHER_KEYS: &[u8] = b"\x1b[>4;2m";
 const MODIFY_OTHER_KEYS_OFF: &[u8] = b"\x1b[>4;0m";
 /// The screens of the terminal around: the alternate one keeps keys of its
@@ -271,7 +272,7 @@ impl Talk {
 
 /// Read the terminal around: events go to the server, answers settle how to
 /// talk to the terminal; a lone escape is a key once nothing follows in time.
-fn listen(mut stream: UnixStream, resized: RawFd) {
+fn listen(mut stream: UnixStream, resized: RawFd, mut size: (u16, u16)) {
     let mut decoder = Decoder::default();
     let mut talk = Talk {
         asked: 1,
@@ -284,7 +285,9 @@ fn listen(mut stream: UnixStream, resized: RawFd) {
         let timeout = if decoder.pending() {
             ESCAPE.as_millis() as libc::c_int
         } else {
-            -1
+            // A geometry change can precede installing SIGWINCH or arrive
+            // without a fresh signal. Check it before decoding pointer input.
+            250
         };
         let mut fds = [
             libc::pollfd {
@@ -307,9 +310,12 @@ fn listen(mut stream: UnixStream, resized: RawFd) {
         if fds[1].revents != 0 {
             // SAFETY: reading into a buffer as large as told.
             while unsafe { libc::read(resized, buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
-            if let Ok((cols, rows)) = terminal::size() {
-                inputs.push(Input::Event(Event::Resize(cols, rows)));
-            }
+        }
+        if let Ok(now @ (cols, rows)) = terminal::size()
+            && now != size
+        {
+            size = now;
+            inputs.push(Input::Event(Event::Resize(cols, rows)));
         }
         if fds[0].revents != 0 {
             // SAFETY: reading into a buffer as large as told.
@@ -377,7 +383,7 @@ pub fn attach(
     crate::server::signals();
     let resized = resizes()?;
     let input = stream.try_clone().map_err(|error| error.to_string())?;
-    thread::spawn(move || listen(input, resized));
+    thread::spawn(move || listen(input, resized, (cols, rows)));
     let (sent, received) = mpsc::sync_channel(8);
     thread::spawn(move || {
         while let Ok(response) = ipc::receive::<Response>(&mut stream) {

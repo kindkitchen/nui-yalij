@@ -222,6 +222,12 @@ Default keys (overridable by decoration):
 | view / containers | Ctrl+Alt+H/J/K/L | Toggle the left/bottom/top/right container |
 | view / containers | Esc twice | Open or raise navigation without closing other containers (300 ms) |
 | view       | Esc held    | Open navigation (600 ms) |
+| main pane  | Esc / i | Leave Insert mode / return to Insert mode |
+| main pane  | Alt+Esc | Send Escape to the running program; keep the current mode |
+| outside Insert | ? | Open shortcut help; press `/` to filter, Esc to close |
+| main pane  | Ctrl+Alt+P then s / v | Split into top/bottom or left/right panes |
+| split pane | Ctrl+Alt+Enter / Ctrl+Alt+M | Toggle fullscreen / detach from the split |
+| split panes | click pane / drag its divider | Focus a pane / resize the split |
 | container  | Tab / Shift+Tab | Focus the next / previous row |
 | terminal tab, normal | [ / ] | Select the previous / next tab in this row |
 | terminal tab, normal | i / Esc | Enter insert mode / close the container |
@@ -241,13 +247,15 @@ Default keys (overridable by decoration):
 | navigation | /           | Search all panes; type to filter, enter to browse results |
 | navigation | a           | Add after hovered item, naming each level |
 | navigation | r/x/s       | Rename/remove/stop hovered item |
-| navigation | enter       | Approve operation; enter pane or next section |
+| navigation | enter       | Confirm an operation; enter the hovered pane or the active pane of a window/workspace |
+| native pane list | m then Enter / Esc | Merge the marked pane into the target split / cancel |
 | navigation | esc         | Cancel operation or return to original attachment |
 | native | StartLine / EndLine | Jump to the parent workspace / its active pane. Home/End, Ctrl+A/E and Ctrl+Alt+Left/Right work by default. |
 | native | Space, d, y | Select panes or windows; cut or copy the selection (or hovered item) |
 | native | p / P | Paste after / before a sibling, or at the end / start of its parent |
 | visits | [ / ] | Cycle last visited, most visited, and longest total time |
 | visits | j/k, J/K, Enter | Browse, reorder the recent list, or enter a visited pane |
+| notifications | j/k, Enter | Browse recent notices or focus the source pane |
 | anywhere | Ctrl+Alt+V | Freeze the whole view for copy, with no selection |
 | anywhere | Ctrl+Alt+Shift+V | Freeze the whole view and start a rectangular selection |
 | anywhere | Ctrl+Alt+Command+V | Copy from the focused terminal and its scrollback, with no selection |
@@ -261,6 +269,24 @@ The native list, file tree, search, and visits show a dim directory line below
 each pane name. Fullscreen navigation uses the same keys as the container.
 Escape returns to the view. The Welcome activity groups shortcuts and includes
 a glossary.
+
+Main panes start in Insert mode. A single Escape switches this viewer to
+Normal mode without sending a key to the program. Press `i` to type again.
+Use Alt+Escape to send Escape to the program. If your terminal doesn't report
+Alt+Escape separately, rebind `send-escape`. Press `?` in Normal mode or from
+a panel to see the current keys. Press `/` to filter them by key or action.
+Help does not take over a terminal in Insert mode or a text prompt.
+
+Splitting starts a shell in the focused pane's directory. Each split group
+uses one slot in its window's layout; each pane still has its own row in
+navigation. Rows marked `╎1` belong to the same group in that window. Click
+a split pane to focus it, or drag across text to copy without changing focus.
+Borders resize live and save on release. Fullscreen hides the rest of the
+layout for this viewer only; it does not change the saved sizes. Detach
+places the focused pane after its old group. In native navigation, press
+`m` on a pane, move to another pane in the same session, and press Enter to
+merge it as a left/right split. Escape cancels. Detach and merge keep the
+running terminal and any pane-local tabs.
 
 Adding creates one of every child level down to a new shell, in the hovered
 terminal's directory. Enter takes a typed name and continues naming the next
@@ -419,9 +445,13 @@ session main id=4 active=1 {
     terminal 3 command="/bin/zsh" cwd="/"
     terminal 4 command="/bin/zsh" cwd="/home/me"
     workspace dev {
-        window layout=columns {
+        window {
             pane terminal=1 uid=3
-            pane monitor terminal=2
+            pane monitor terminal=2 uid=7
+            split vertical share=600 {
+                leaf 3
+                leaf 7
+            }
         }
     }
 }
@@ -430,7 +460,10 @@ session main id=4 active=1 {
 The session id stays fixed across renames and catalog reordering. Terminal ids
 are local to a session. `containers` holds sizes, focused rows, and tabs.
 `local 3` names the pane placement with `uid=3`; moving that pane keeps its
-rows, and removing it removes them. Sizes are percentages from 1 to 100.
+rows, and removing it removes them. Container sizes are percentages from 1
+to 100. A split has two children. They are either `leaf` nodes with pane
+identities or nested `split` nodes. Its `share` is the first child's portion
+of space, in thousandths (default 500). Removing a pane collapses its branch.
 Defaults are `layout=tabs`, `active=1`, `status=running`;
 other statuses are `stopped` and `exited`. Unnamed workspaces/windows/panes derive
 their labels from what they show. The earlier shape, sessions of `window`s of
@@ -469,7 +502,7 @@ containers {
     container top edge=top height=50 shows=navigation
     container bottom edge=bottom height=35 shows=visits
     container left edge=left width=35 shows=empty
-    container right edge=right width=35 shows=empty
+    container right edge=right width=35 shows=notifications
 }
 ```
 
@@ -487,17 +520,19 @@ containers {
   Do not open an untrusted catalog.
 - **Placement is separate from content.** Give each container a unique name
   and an edge. Set `height` for top/bottom or `width` for left/right, from
-  1 to 100 percent. Show `navigation`, `visits`, or `empty` (the default
+  1 to 100 percent. Show `navigation`, `visits`, `notifications`, or `empty` (the default
   when `shows` is omitted). A container opens like a drawer, flush with
   every screen edge it touches. It draws a single line on the side facing the
   terminal, and the rules of its rows join that line. `border=#false` hides
   the line. The title is the first row; on a bottom container it sits on the
   line. Untouched 0.5.1/0.5.2 default blocks gain the two sides.
-  Edited blocks keep the containers they define. Panels overlap without
+  Untouched four-drawer defaults gain notifications on the right. Edited
+  blocks keep the containers they define. Panels overlap without
   moving or shrinking the base terminal.
 - **Drag a container by its inner edge** to resize it: the row or column
   facing the terminal, its line by default. The topmost container there
-  wins. The size is kept on release, in the attached session's file:
+  wins. Hovering highlights the edge and shows a resize cursor on terminals
+  that support it. The size is kept on release, in the attached session's file:
   `containers { container top height=70 }`. Every viewer of that session
   sees it; other sessions keep their own. The catalog's size stays the
   default. Height and width are kept apart, so a container moved to another
@@ -513,7 +548,7 @@ containers {
   Client presence records open names back-to-front, e.g. `overlays bottom top`.
 - **Each container has three rows.** On top, its global tabs are shared
   by all panes in the session. The first tab starts in `/`. In the middle,
-  the container shows its usual navigation, visits, or empty content.
+  the container shows its navigation, visits, notifications, or empty content.
   On the bottom, each main pane has its own tabs. Its first tab starts
   in that pane's current directory. The two inactive rows use one line each.
   The focused row gets the remaining space. Default tabs are created on first
@@ -558,7 +593,9 @@ the snapshot.
 Drag across text to copy it on release. The selection freezes the terminal
 output at button-down, so incoming output does not change what you copy.
 Holding the pointer at the top or bottom scrolls and extends the selection.
-Dragging a container's inner edge still resizes it.
+The selection starts on the last drawn row, even if a wheel event is queued.
+A resize cancels an active drag and redraws using the new size. Dragging a
+split border or a container's inner edge still resizes it.
 
 The default `mouse selection` handles both wheel and drag in the pane view.
 Old `mouse native` settings now do the same. To use the outer terminal's
@@ -572,6 +609,9 @@ the source pane, even in another session. The last user text is blue; the final
 answer is green. **Every connected instance in the same catalog can see those
 excerpts.** They are not saved to the catalog or forwarded to the desktop.
 Only the active capability (`agent=pi` or `agent=noopi`) is session state.
+The right container's middle row keeps the last 50 notices received by this
+viewer, even after the toast closes. Use `j`/`k` or arrows to browse and Enter
+to focus the source pane. The list is cleared when you disconnect.
 
 Start `pi` or `noopi` normally inside a pane. The session's launchers load the
 bundled extension without editing Pi settings. The adapter uses Pi's
@@ -636,6 +676,13 @@ keys {
     previous-row shift-tab
     next-row tab
     insert i
+    normal esc
+    send-escape alt-esc
+    help "?"
+    split ctrl-alt-p
+    split-fullscreen ctrl-alt-enter
+    split-detach ctrl-alt-m
+    split-merge m
     add a
     rename r
     remove x
@@ -693,8 +740,8 @@ works in the terminal view and containers. Hold works only in the terminal view.
 gestures double-escape-ms=0 hold-escape-ms=800
 ```
 
-The main pane receives the first Escape immediately. In a terminal tab,
-the first Escape leaves insert mode immediately. In a normal container, a single
+The first Escape leaves Insert mode immediately in the main pane or a
+terminal tab. In a normal container, a single
 Escape waits out the double-press window so a double press keeps the stack.
 Precise holds require the outer terminal's kitty keyboard repeat/
 release reports, which the client now requests. Other terminals use a recent
@@ -770,6 +817,7 @@ return {
     columns = function(container)
       -- kind (session, workspace, window), area={x,y,w,h},
       -- active (1-based), children={{name}}, theme
+      -- One child per split group, or per independent pane in a window.
       return {
         areas = { [1] = { x=0, y=0, w=40, h=24 } },
         draw = { { x=0, y=0, text="…", style={fg=container.theme.accent} } },

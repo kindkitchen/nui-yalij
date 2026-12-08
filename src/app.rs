@@ -4,6 +4,8 @@
 
 mod container_input;
 mod copy_mode;
+mod help_input;
+mod pane_input;
 mod search_popup;
 
 use copy_mode::{Drag, Entry as CopyEntry, TerminalCopy};
@@ -36,6 +38,7 @@ use crate::{
     plugin::{ClientContext, Plugins},
     runtime::{Effect, Mark, Palette, Runtime, Screen, Screens, Scroll, lock},
     session::SessionServer,
+    split::Axis,
     state::{Fact, Level, Location, Nui, Operation, Place, Session, StateRepresentation, Status},
     store::{Store, suffixed},
     ui,
@@ -92,8 +95,19 @@ struct Outer {
     terminal_copy: Option<TerminalCopy>,
     drag: Option<Drag>,
     resize: Option<Resize>,
+    pointer: Option<Position>,
+    cursor: Option<Axis>,
     mouse: Option<MouseReports>,
+    grips: Vec<layout::Grip>,
+    zoom: Option<Place>,
+    normal: bool,
+    help: Option<crate::help::Popup>,
+    split_prefix: bool,
+    merge_source: Option<Place>,
     panes: Vec<(Rect, Place)>,
+    // The top rows of the last drawing, not pending wheel events.
+    pane_tops: HashMap<Place, Mark>,
+    tab_tops: HashMap<(u64, u64), Mark>,
     scrolls: HashMap<Place, Mark>,
     tab_scrolls: HashMap<(u64, u64), Mark>,
     search_results: Results,
@@ -124,25 +138,52 @@ enum MouseReports {
     Off,
     Wheel,
     Drag,
+    Motion,
 }
 
-/// A container dragged by its grip. Its session keeps the size on release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Grip {
+    Panel(String, Axis),
+    Split(layout::Grip),
+}
+
+impl Grip {
+    fn axis(&self) -> Axis {
+        match self {
+            Self::Panel(_, axis) => *axis,
+            Self::Split(grip) => grip.axis,
+        }
+    }
+}
+
+/// In-flight only for the viewer dragging. Its session keeps the final size.
 struct Resize {
-    panel: String,
-    from: ratatui::layout::Position,
-    /// The percentage it is dragged to, once moved off where it was taken.
-    percent: Option<u16>,
+    grip: Grip,
+    from: Position,
+    share: Option<u16>,
 }
 
 impl Outer {
     fn mouse_reports(&mut self, mode: MouseReports, switched: bool) {
         if self.mouse != Some(mode) || switched {
             self.bytes.extend_from_slice(match mode {
-                MouseReports::Off => b"\x1b[?1000l\x1b[?1002l\x1b[?1006l",
-                MouseReports::Wheel => b"\x1b[?1002l\x1b[?1000h\x1b[?1006h",
-                MouseReports::Drag => b"\x1b[?1000l\x1b[?1002h\x1b[?1006h",
+                MouseReports::Off => b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l",
+                MouseReports::Wheel => b"\x1b[?1002l\x1b[?1003l\x1b[?1016l\x1b[?1000h\x1b[?1006h",
+                MouseReports::Drag => b"\x1b[?1000l\x1b[?1003l\x1b[?1016l\x1b[?1002h\x1b[?1006h",
+                MouseReports::Motion => b"\x1b[?1000l\x1b[?1002l\x1b[?1016l\x1b[?1003h\x1b[?1006h",
             });
             self.mouse = Some(mode);
+        }
+    }
+
+    fn resize_cursor(&mut self, axis: Option<Axis>, switched: bool) {
+        if self.cursor != axis || (switched && axis.is_some()) {
+            self.bytes.extend_from_slice(match axis {
+                Some(Axis::Horizontal) => b"\x1b]22;ns-resize\x07",
+                Some(Axis::Vertical) => b"\x1b]22;ew-resize\x07",
+                None => b"\x1b]22;default\x07",
+            });
+            self.cursor = axis;
         }
     }
 }
@@ -586,7 +627,7 @@ impl App {
             .iter()
             .filter_map(|client| {
                 let outer = self.outer.get(&client.id)?;
-                if outer.unfocused || client.pane_search.is_some() {
+                if outer.unfocused || client.pane_search.is_some() || outer.help.is_some() {
                     return None;
                 }
                 if let Some(editor) = outer.editor.as_ref().filter(|e| !e.suspended) {
@@ -599,7 +640,7 @@ impl App {
                     return self.front_insert_tab(client.id);
                 }
                 let session = &self.owners.get(&client.session)?.state;
-                Some((client.session, session.active_terminal()?))
+                (!outer.normal).then_some((client.session, session.active_terminal()?))
             })
             .collect();
         for (gained, list) in [(true, &focused), (false, &self.focused)] {
@@ -703,6 +744,13 @@ impl App {
             };
             if let Some(tab) = saved {
                 presence.nav_tabs.hide(tab);
+            }
+            let outer = self.outer.entry(client).or_default();
+            if next.navigation.is_none() {
+                outer.merge_source = None;
+            }
+            if entered {
+                outer.normal = false;
             }
             presence.navigation = next.navigation;
             presence.representation = next.representation;
@@ -1017,6 +1065,16 @@ impl App {
                     Ok(())
                 }
             }
+            Event::Request(id, Request::Input(Input::Mouse(mouse)))
+                if mouse.kind == ratatui::crossterm::event::MouseEventKind::Moved =>
+            {
+                // Hover doesn't touch the state files. Let reports arrive
+                // at pointer speed without rereading every session.
+                if self.catalog.client(id).is_some() {
+                    let _ = self.mouse(id, mouse);
+                }
+                return;
+            }
             Event::Request(id, request) => {
                 if !self.peers.contains_key(&id) {
                     return;
@@ -1109,6 +1167,7 @@ impl App {
                         .and_then(|peer| peer.render.as_mut())
                     {
                         render.resize(rows, cols)?;
+                        self.outer.entry(id).or_default().pointer = None;
                         self.cancel_pointer(id);
                         self.end_visual(id);
                     }
@@ -1120,6 +1179,7 @@ impl App {
                     outer.unfocused = input == Input::FocusLost;
                     if outer.unfocused {
                         outer.escapes.reset();
+                        outer.pointer = None;
                         self.cancel_pointer(id);
                     }
                     self.dirty = true;
@@ -1331,6 +1391,9 @@ impl App {
 
     fn mouse(&mut self, id: u64, m: ratatui::crossterm::event::MouseEvent) -> Result<(), String> {
         use ratatui::crossterm::event::{MouseButton::Left, MouseEventKind::*};
+        if self.outer.get(&id).is_some_and(|o| o.help.is_some()) {
+            return Ok(());
+        }
         if self
             .catalog
             .client(id)
@@ -1348,6 +1411,15 @@ impl App {
         else {
             return Ok(());
         };
+        let old = std::mem::replace(
+            &mut self.outer.entry(id).or_default().pointer,
+            area.contains(p).then_some(p),
+        );
+        if m.kind == Moved {
+            self.dirty |= old.and_then(|old| self.grip(id, area, old))
+                != area.contains(p).then(|| self.grip(id, area, p)).flatten();
+            return Ok(());
+        }
         if !area.contains(p) {
             if area.is_empty() || !matches!(m.kind, Drag(Left) | Up(Left)) {
                 return Ok(());
@@ -1389,27 +1461,18 @@ impl App {
                     let source = t.source;
                     self.outer.entry(id).or_default().notices.dismiss();
                     if let Some(source) = source {
-                        let mut nui = self.projection(Some(id));
-                        if let Some(at) = source.resolve(&nui, Level::Pane) {
-                            self.end_visual(id);
-                            let presence = self.catalog.client_mut(id).unwrap();
-                            presence.visits.open = false;
-                            presence.direct = None;
-                            presence.overlays = Default::default();
-                            self.outer.entry(id).or_default().pending_back = None;
-                            nui.focus(at);
-                            self.commit(id, nui)?;
-                        }
+                        self.focus_notice(id, source)?;
                     }
                     self.dirty = true;
                     return Ok(());
                 }
-                if let Some(panel) = self.grip(id, area, p) {
+                if let Some(grip) = self.grip(id, area, p) {
                     self.outer.entry(id).or_default().resize = Some(Resize {
-                        panel: panel.name,
+                        grip,
                         from: p,
-                        percent: None,
+                        share: None,
                     });
+                    self.dirty = true;
                     return Ok(());
                 }
                 self.begin_drag(id, p, was);
@@ -1417,23 +1480,61 @@ impl App {
             Drag(Left) | Up(Left) if self.outer.get(&id).is_some_and(|o| o.resize.is_some()) => {
                 let outer = self.outer.entry(id).or_default();
                 let resize = outer.resize.as_mut().unwrap();
-                if p != resize.from
-                    && let Some(panel) = self.catalog.panels.named(&resize.panel)
-                {
-                    resize.percent = Some(panel.percent_at(area, p));
-                }
+                let same = match resize.grip.axis() {
+                    Axis::Horizontal => p.y == resize.from.y,
+                    Axis::Vertical => p.x == resize.from.x,
+                };
+                resize.share = if same {
+                    None
+                } else {
+                    match &resize.grip {
+                        Grip::Panel(name, _) => self
+                            .catalog
+                            .panels
+                            .named(name)
+                            .map(|pnl| pnl.percent_at(area, p)),
+                        Grip::Split(grip) => Some(grip.share_at(p)),
+                    }
+                };
                 if matches!(m.kind, Up(_)) {
                     let resize = outer.resize.take().unwrap();
-                    if let Some(percent) = resize.percent {
-                        self.keep_size(id, &resize.panel, percent)?;
+                    if let Some(share) = resize.share {
+                        match resize.grip {
+                            Grip::Panel(name, _) => self.keep_size(id, &name, share)?,
+                            Grip::Split(grip) => {
+                                let mut next = self.projection(Some(id));
+                                if next.resize_split(grip.key, share) {
+                                    self.commit(id, next)?;
+                                }
+                            }
+                        }
                     }
                 }
             }
-            Drag(Left) | Up(Left) => self.drag_mouse(id, raw, matches!(m.kind, Up(_))),
+            Drag(Left) | Up(Left) => {
+                if let Some(place) = self.drag_mouse(id, raw, matches!(m.kind, Up(_))) {
+                    self.focus_split_click(id, place)?;
+                }
+            }
             _ => {}
         }
         self.dirty = true;
         Ok(())
+    }
+
+    fn focus_notice(&mut self, client: u64, source: Place) -> Result<(), String> {
+        let mut nui = self.projection(Some(client));
+        let Some(at) = source.resolve(&nui, Level::Pane) else {
+            return Ok(());
+        };
+        self.end_visual(client);
+        let presence = self.catalog.client_mut(client).unwrap();
+        presence.visits.open = false;
+        presence.direct = None;
+        presence.overlays = Default::default();
+        self.outer.entry(client).or_default().pending_back = None;
+        nui.focus(at);
+        self.commit_view(client, nui, true)
     }
 
     /// The containers of the catalog, sized as the client's session keeps
@@ -1447,10 +1548,13 @@ impl App {
             .get(&c.session)
             .map_or(&[][..], |o| o.state.containers.as_slice());
         let mut panels = self.catalog.panels.sized(states);
-        if let Some(resize) = self.outer.get(&client).and_then(|o| o.resize.as_ref())
-            && let Some(percent) = resize.percent
+        if let Some(Resize {
+            grip: Grip::Panel(name, _),
+            share: Some(percent),
+            ..
+        }) = self.outer.get(&client).and_then(|o| o.resize.as_ref())
         {
-            panels.resize(&resize.panel, percent);
+            panels.resize(name, *percent);
         }
         panels
     }
@@ -1481,10 +1585,24 @@ impl App {
         client: u64,
         area: ratatui::layout::Rect,
         p: ratatui::layout::Position,
-    ) -> Option<Panel> {
-        self.panel_at(client, area, p)
-            .filter(|(panel, at)| panel.grip(*at, p))
-            .map(|(panel, _)| panel)
+    ) -> Option<Grip> {
+        let c = self.catalog.client(client)?;
+        if c.direct.is_some() || c.visual.is_some() || c.pane_search.is_some() {
+            return None;
+        }
+        if let Some((panel, at)) = self.panel_at(client, area, p) {
+            return panel
+                .grip(at, p)
+                .then(|| Grip::Panel(panel.name.clone(), panel.resize_axis()));
+        }
+        self.outer
+            .get(&client)?
+            .grips
+            .iter()
+            .rev()
+            .find(|g| g.line.contains(p))
+            .copied()
+            .map(Grip::Split)
     }
 
     /// Over a container, the wheel belongs to its shell. Otherwise it
@@ -1736,7 +1854,10 @@ impl App {
     }
 
     fn key(&mut self, client: u64, key: KeyEvent) -> Result<(), String> {
-        if self.search_input(client, &key)? {
+        if key.kind != KeyEventKind::Release {
+            self.finish_mouse_copy(client);
+        }
+        if self.help_input(client, &key)? || self.search_input(client, &key)? {
             return Ok(());
         }
         if let Some(id) = self.editor_terminal(client) {
@@ -1760,6 +1881,9 @@ impl App {
             } else {
                 Ok(())
             };
+        }
+        if self.split_input(client, &key)? {
+            return Ok(());
         }
         let escape = key.code == KeyCode::Esc && key.modifiers.is_empty();
         let now = Instant::now();
@@ -1925,6 +2049,26 @@ impl App {
                     return Ok(());
                 }
             }
+            if surface == Some(Surface::Notifications) {
+                if decoration.binds("back", &k)
+                    && let Some(panel) = &front
+                {
+                    self.catalog.toggle_panel(client, panel, &mut next);
+                    return self.commit(client, next);
+                }
+                let notices = &mut self.outer.entry(client).or_default().notices;
+                if decoration.binds("next", &k) {
+                    notices.step(1);
+                } else if decoration.binds("previous", &k) {
+                    notices.step(-1);
+                } else if decoration.binds("enter", &k)
+                    && let Some(source) = notices.source()
+                {
+                    return self.focus_notice(client, source);
+                }
+                self.dirty = true;
+                return Ok(());
+            }
             if surface == Some(Surface::Visits) {
                 let c = self.catalog.client_mut(client).unwrap();
                 let now = Instant::now();
@@ -1988,6 +2132,17 @@ impl App {
                     },
                 );
             }
+            return Ok(());
+        }
+        if surface.is_none()
+            && front.is_none()
+            && self.main_key(client, &key, &notation, &next, &decoration)?
+        {
+            return Ok(());
+        }
+        if surface == Some(Surface::Navigation)
+            && self.merge_input(client, &notation, &mut next, &decoration)?
+        {
             return Ok(());
         }
         if let Some(navigation) = &next.navigation {
@@ -2116,6 +2271,9 @@ impl App {
             && let Some(terminal) = next.shown(at)
         {
             let session = next.sessions[at.session].id;
+            if terminal.status == Status::Running && self.outer[&client].normal {
+                return Ok(());
+            }
             self.input_owner(session, terminal.id, client);
             if terminal.status == Status::Running {
                 if let Some(place) = Place::at(&next, Level::Pane, at) {
@@ -2134,6 +2292,12 @@ impl App {
     }
 
     fn paste(&mut self, client: u64, text: &str) -> Result<(), String> {
+        self.finish_mouse_copy(client);
+        if let Some(help) = self.outer.entry(client).or_default().help.as_mut() {
+            help.paste(text);
+            self.dirty = true;
+            return Ok(());
+        }
         if self.search_paste(client, text) {
             return Ok(());
         }
@@ -2176,6 +2340,12 @@ impl App {
                 nav::paste(&mut next, text);
                 return self.commit(client, next);
             }
+            return Ok(());
+        }
+        if self.outer[&client].normal
+            || std::mem::take(&mut self.outer.get_mut(&client).unwrap().split_prefix)
+        {
+            self.dirty = true;
             return Ok(());
         }
         let Some(at) = next.location() else {
@@ -2361,6 +2531,7 @@ impl App {
         for id in pending {
             if self.catalog.client(id).is_none_or(|client| {
                 client.pane_search.is_some()
+                    || self.outer[&id].help.is_some()
                     || client.direct.is_some()
                     || client.overlays.front().is_some()
                     || client.visual.is_some()
@@ -2443,11 +2614,21 @@ impl App {
                 self.draw_editor(client, id, render);
                 continue;
             }
-            let nui = self.projection(Some(client));
+            let mut nui = self.projection(Some(client));
+            if let Some(source) = self.outer[&client].merge_source
+                && let Some(at) = source.resolve(&nui, Level::Pane)
+                && nui.message.is_none()
+            {
+                nui.message = Some(format!(
+                    "Merge {}: Enter on a target pane · Esc cancels",
+                    nui.label(Level::Pane, at)
+                ));
+            }
             let Ok((_, decoration)) = self.decoration(client, Some(Surface::Navigation)) else {
                 continue;
             };
             let containers = self.panels(client);
+            let nav_keys = self.key_surface(client) == Some(Surface::Navigation);
             let c = self.catalog.client(client).unwrap();
             let base_session = c.session;
             let base = self
@@ -2472,7 +2653,37 @@ impl App {
                     ..Location::default()
                 };
                 let area = render.terminal.get_frame().area();
-                let scene = layout::scene(&nui, Level::Session, root, area, &mut place);
+                let outer = self.outer.entry(client).or_default();
+                let current = nui.location();
+                let zoom = current.filter(|&at| {
+                    let Some(pane) = nui.pane(at) else {
+                        return false;
+                    };
+                    outer.zoom == Place::at(&nui, Level::Pane, at)
+                        && outer.zoom.is_some()
+                        && nui
+                            .window(at)
+                            .is_some_and(|w| w.split_group(pane.uid).is_some())
+                });
+                if zoom.is_none() {
+                    outer.zoom = None;
+                }
+                let resize = match &outer.resize {
+                    Some(Resize {
+                        grip: Grip::Split(grip),
+                        share: Some(share),
+                        ..
+                    }) => Some((grip.key, *share)),
+                    _ => None,
+                };
+                let scene = layout::scene(
+                    &nui,
+                    Level::Session,
+                    root,
+                    area,
+                    layout::View { zoom, resize },
+                    &mut place,
+                );
                 let mut sized = HashSet::new();
                 for shown in scene
                     .panes
@@ -2550,15 +2761,28 @@ impl App {
                     || c.visual.is_some()
                     || c.direct.is_some()
                     || c.pane_search.is_some()
+                    || outer.help.is_some()
                     || c.overlays.front().is_some();
+                let hovering = !outer.unfocused
+                    && c.visual.is_none()
+                    && c.direct.is_none()
+                    && c.pane_search.is_none()
+                    && outer.help.is_none();
+                let hover = hovering
+                    .then(|| hover_grip(outer, &panels, &scene.grips))
+                    .flatten();
+                outer.resize_cursor(hover.as_ref().map(Grip::axis), switched.is_some());
                 outer.mouse_reports(
-                    if reports {
+                    if hovering && (!panels.is_empty() || !scene.grips.is_empty()) {
+                        MouseReports::Motion
+                    } else if reports {
                         MouseReports::Drag
                     } else {
                         MouseReports::Off
                     },
                     switched.is_some(),
                 );
+                outer.grips.clone_from(&scene.grips);
                 outer.panes = scene
                     .panes
                     .iter()
@@ -2567,7 +2791,7 @@ impl App {
                     })
                     .collect();
                 render.draw(|frame| {
-                    let searching = c.pane_search.is_some();
+                    let searching = c.pane_search.is_some() || outer.help.is_some();
                     if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {
                         if let Some(copy) = &outer.terminal_copy {
                             frame.buffer_mut().clone_from(glass);
@@ -2590,18 +2814,26 @@ impl App {
                             Surface::Visits => ui::visits(
                                 frame, area, &nui, &screens, &c.visits, &base, !searching,
                             ),
+                            Surface::Notifications => {
+                                outer.notices.draw(frame, area, &base, !searching)
+                            }
                             Surface::Empty => {}
                         }
                     } else {
-                        ui::view(
+                        outer.pane_tops = ui::view(
                             frame,
                             &nui,
                             &screens,
                             &scene,
-                            panels.is_empty() && !searching,
+                            panels.is_empty() && !searching && !outer.normal && !outer.split_prefix,
                             &base,
                             &outer.scrolls,
                         );
+                        if let Some(Grip::Split(grip)) = &hover
+                            && let Some(shown) = scene.grips.iter().find(|g| g.key == grip.key)
+                        {
+                            ui::highlight_grip(frame.buffer_mut(), shown.line, &base.theme);
+                        }
                         for shown in &scene.panes {
                             if let Some((name, event)) = Place::at(&nui, Level::Pane, shown.at)
                                 .and_then(|p| outer.welcome.get(&p))
@@ -2609,6 +2841,10 @@ impl App {
                                 ui::welcome(frame, shown.area, name, event, &base);
                             }
                         }
+                        if panels.is_empty() && !searching && (outer.normal || outer.split_prefix) {
+                            ui::mode(frame, &base, outer.split_prefix);
+                        }
+                        outer.tab_tops.clear();
                         for (panel, area) in panels {
                             let active = c.overlays.front() == Some(panel.name.as_str());
                             let d = if panel.surface == Surface::Navigation {
@@ -2650,7 +2886,7 @@ impl App {
                                         .tab_scrolls
                                         .get(&(base_session, tab.terminal))
                                         .copied();
-                                    ui::container_terminal(
+                                    if let Some(top) = ui::container_terminal(
                                         frame,
                                         ui::terminal_body(at),
                                         terminal,
@@ -2658,7 +2894,9 @@ impl App {
                                         focused && tab.insert,
                                         scroll,
                                         &base,
-                                    );
+                                    ) {
+                                        outer.tab_tops.insert((base_session, tab.terminal), top);
+                                    }
                                 }
                             }
                             let content = rows[Row::Content as usize];
@@ -2685,10 +2923,18 @@ impl App {
                                     Surface::Visits => ui::visits(
                                         frame, content, &nui, &screens, &c.visits, d, focused,
                                     ),
+                                    Surface::Notifications => {
+                                        outer.notices.draw(frame, content, d, focused)
+                                    }
                                     Surface::Empty => {}
                                 }
                             }
                             ui::container_joints(frame.buffer_mut(), area, panel);
+                            if matches!(&hover, Some(Grip::Panel(name, _)) if name == &panel.name)
+                                && let Some(line) = panel.chrome(area).line
+                            {
+                                ui::highlight_grip(frame.buffer_mut(), line, &base.theme);
+                            }
                             if active
                                 && !searching
                                 && let Some(scope) = row.scope(pane)
@@ -2709,6 +2955,9 @@ impl App {
                     }
                     if let Some(popup) = &c.pane_search {
                         ui::pane_search(frame, &nui, &screens, popup, &outer.search_results, &base);
+                    }
+                    if let Some(help) = &outer.help {
+                        help.draw(frame, if nav_keys { &decoration } else { &base });
                     }
                 })
             };
@@ -2788,6 +3037,7 @@ impl App {
                 })
                 .map_err(|error| error.to_string())?;
             let outer = self.outer.entry(client).or_default();
+            outer.resize_cursor(None, switched);
             outer.mouse_reports(MouseReports::Wheel, switched);
             let mut bytes = std::mem::take(&mut outer.bytes);
             bytes.extend(render.take());
@@ -2900,6 +3150,24 @@ impl App {
     }
 }
 
+fn hover_grip(outer: &Outer, panels: &[(&Panel, Rect)], splits: &[layout::Grip]) -> Option<Grip> {
+    if let Some(resize) = &outer.resize {
+        return Some(resize.grip.clone());
+    }
+    let p = outer.pointer?;
+    if let Some((panel, at)) = panels.iter().rev().find(|(_, at)| at.contains(p)) {
+        return panel
+            .grip(*at, p)
+            .then(|| Grip::Panel(panel.name.clone(), panel.resize_axis()));
+    }
+    splits
+        .iter()
+        .rev()
+        .find(|g| g.line.contains(p))
+        .copied()
+        .map(Grip::Split)
+}
+
 pub fn describe(sessions: &[Session], clients: &[Client]) -> String {
     sessions.iter().map(|session| {
         let windows = session.windows().count();
@@ -2913,6 +3181,85 @@ pub fn describe(sessions: &[Session], clients: &[Client]) -> String {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn drag_starts_on_the_drawn_row_even_when_a_wheel_event_is_waiting_to_draw() {
+        use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use std::{io::Read, os::unix::net::UnixStream};
+
+        let dir = std::env::temp_dir().join(format!("nui-drawn-mark-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config");
+        let (events, _queue) = mpsc::channel();
+        let mut store = Store::new(dir.join("global.kdl"));
+        assert!(store.lock().unwrap());
+        let mut app = App::open(
+            store,
+            config.clone(),
+            events.clone(),
+            "/bin/cat".into(),
+            None,
+        )
+        .unwrap();
+        let (peer, mut viewer) = UnixStream::pair().unwrap();
+        let reader = std::thread::spawn(move || {
+            let _ = std::io::copy(&mut viewer.by_ref(), &mut std::io::sink());
+        });
+        app.accept(1, Peer::spawn(1, peer, events).unwrap());
+        app.request(
+            1,
+            Request::Attach {
+                version: ipc::VERSION,
+                release: ipc::RELEASE.into(),
+                session: None,
+                profile: None,
+                config,
+                cwd: None,
+                size: (8, 40),
+                tty: None,
+            },
+        )
+        .unwrap();
+        let output = (1..=24)
+            .map(|i| format!("row-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let owner = &app.owners[&app.catalog.client(1).unwrap().session];
+        lock(
+            owner
+                .runtime
+                .screen(owner.state.active_terminal().unwrap())
+                .unwrap(),
+        )
+        .process(output.as_bytes());
+        app.outer.get_mut(&1).unwrap().welcome.clear();
+        app.draw();
+        let cells = app.peers[&1].render.as_ref().unwrap().cells();
+        let text: String = (0..6).map(|x| cells[(x, 1)].symbol()).collect();
+        assert_eq!(text, "row-18");
+        let mouse = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(1, mouse(MouseEventKind::ScrollUp, 3)).unwrap();
+        assert!(!app.outer[&1].scrolls.is_empty());
+        // Both pointer events arrive before the next draw can show the scroll.
+        app.mouse(1, mouse(MouseEventKind::Down(MouseButton::Left), 0))
+            .unwrap();
+        app.mouse(1, mouse(MouseEventKind::Up(MouseButton::Left), 5))
+            .unwrap();
+        assert!(
+            app.outer[&1]
+                .bytes
+                .ends_with(&crate::visual::clipboard(&text))
+        );
+        app.shutdown();
+        drop(app);
+        reader.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn default_legacy_import_respects_its_lock_and_leaves_the_original_untouched() {

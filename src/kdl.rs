@@ -25,6 +25,7 @@ use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 
 use crate::{
     container::Container,
+    split::{Axis, Split, Tile, WHOLE},
     state::{
         DEFAULT_LAYOUT, Level, Location, Navigation, Nui, Operation, Pane, Search, SearchHit,
         Session, Status, Terminal, Window, Workspace,
@@ -97,11 +98,30 @@ fn session(session: &Session) -> KdlNode {
                         .0,
                 );
             }
+            for split in &window.splits {
+                grandchild = grandchild.child(encode_split(split));
+            }
             child = child.child(grandchild.0);
         }
         node = node.child(child.0);
     }
     node.0
+}
+
+fn encode_split(split: &Split) -> KdlNode {
+    let tile = |tile: &Tile| match tile {
+        Tile::Pane(uid) => node("leaf").arg(i128::from(*uid)).0,
+        Tile::Split(s) => encode_split(s),
+    };
+    node("split")
+        .arg(split.axis.name())
+        .option(
+            "share",
+            (split.share != WHOLE / 2).then_some(i128::from(split.share)),
+        )
+        .child(tile(&split.first))
+        .child(tile(&split.second))
+        .0
 }
 
 fn terminal(terminal: &Terminal) -> KdlNode {
@@ -383,16 +403,62 @@ impl<'a> Decoder<'a> {
 
     fn window(&self, node: &KdlNode) -> Result<Window, String> {
         let entries = self.read(node, &["uid", "layout", "active"])?;
-        let panes = self
-            .children(node, &["pane"])?
-            .into_iter()
-            .map(|child| self.pane(child));
+        let mut panes = Vec::new();
+        let mut splits = Vec::new();
+        for child in self.children(node, &["pane", "split"])? {
+            if child.name().value() == "pane" {
+                panes.push(self.pane(child)?);
+            } else {
+                splits.push(self.split(child, 0)?);
+            }
+        }
         Ok(Window {
             uid: entries.number("uid")?.unwrap_or(0),
             name: entries.optional_string_arg()?,
             layout: entries.layout()?,
             active: entries.index("active")?.unwrap_or(0),
-            panes: panes.collect::<Result<_, _>>()?,
+            panes,
+            splits,
+        })
+    }
+
+    fn split(&self, node: &KdlNode, depth: u8) -> Result<Split, String> {
+        if depth >= 64 {
+            return Err(self.error(node, "split nesting is too deep"));
+        }
+        let fields = self.read(node, &["share"])?;
+        let axis = Axis::parse(&fields.string_arg()?)
+            .ok_or_else(|| fields.error("expected a horizontal or vertical split"))?;
+        let share = fields.number::<u16>("share")?.unwrap_or(WHOLE / 2);
+        if !(1..WHOLE).contains(&share) {
+            return Err(fields.error("split share must be 1 to 999"));
+        }
+        let kids = self.children(node, &["leaf", "split"])?;
+        let [first, second] = kids.as_slice() else {
+            return Err(fields.error("a split needs exactly two children"));
+        };
+        let tile = |node: &KdlNode| {
+            if node.name().value() == "split" {
+                return self
+                    .split(node, depth + 1)
+                    .map(|s| Tile::Split(Box::new(s)));
+            }
+            self.children(node, &[])?;
+            let fields = self.read(node, &[])?;
+            let [KdlValue::Integer(uid)] = fields.args.as_slice() else {
+                return Err(fields.error("a split leaf needs a pane identity"));
+            };
+            let uid = u64::try_from(*uid)
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| fields.error("a split leaf needs a positive pane identity"))?;
+            Ok(Tile::Pane(uid))
+        };
+        Ok(Split {
+            axis,
+            share,
+            first: tile(first)?,
+            second: tile(second)?,
         })
     }
 

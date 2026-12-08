@@ -140,13 +140,10 @@ impl Shelf {
                 // Give only the old placement a temporary identity. Insert first: orphan cleanup
                 // must never see a moved (possibly mirrored) terminal without its new placement.
                 let session = &mut nui.sessions[src.session];
-                session.sequence = session
-                    .sequence
-                    .checked_add(1)
-                    .ok_or("too many placements")?;
-                let old = session.sequence;
+                let old = session.next_placement()?;
                 let w = &mut session.workspaces[src.workspace].windows[src.window];
                 if level == Level::Pane {
+                    w.leave_split(p.uid);
                     w.panes[src.pane].uid = old;
                 } else {
                     w.uid = old;
@@ -163,8 +160,11 @@ impl Shelf {
                         w.panes.as_mut_slice()
                     }
                 };
+                let mut ids = HashMap::new();
                 for pane in panes {
-                    pane.uid = 0;
+                    let uid = nui.sessions[at.session].next_placement()?;
+                    ids.insert(pane.uid, uid);
+                    pane.uid = uid;
                     let key = (p.session, pane.terminal);
                     if let Some(id) = terminals.get(&key) {
                         pane.terminal = *id;
@@ -181,6 +181,9 @@ impl Shelf {
                     nui.sessions[at.session].terminals.push(fresh);
                     terminals.insert(key, id);
                     pane.terminal = id;
+                }
+                if let Item::Window(w) = &mut item {
+                    w.remap_splits(&ids);
                 }
             }
             inserting.push(item);

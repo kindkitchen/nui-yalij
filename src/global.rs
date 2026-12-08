@@ -128,7 +128,7 @@ impl Catalog {
                 }
                 c.visits.open = shown;
             }
-            Surface::Empty => {}
+            Surface::Notifications | Surface::Empty => {}
         }
     }
 

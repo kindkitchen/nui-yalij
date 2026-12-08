@@ -45,6 +45,7 @@ pub(super) struct Drag {
     press: Position,
     point: Position,
     was_visual: bool,
+    click: Option<Place>,
     moved: bool,
     edge: i16,
     due: Instant,
@@ -102,7 +103,12 @@ impl App {
         })
     }
 
-    fn freeze_terminal(&self, client: u64, region: Region) -> Option<TerminalCopy> {
+    fn freeze_terminal(
+        &self,
+        client: u64,
+        region: Region,
+        from_mouse: bool,
+    ) -> Option<TerminalCopy> {
         if region.area.is_empty() {
             return None;
         }
@@ -115,13 +121,25 @@ impl App {
                     .windows()
                     .flat_map(|w| &w.panes)
                     .find(|p| p.uid == place.uid)?;
-                (owner, pane.terminal, outer.scrolls.get(&place))
+                let marks = if from_mouse {
+                    &outer.pane_tops
+                } else {
+                    &outer.scrolls
+                };
+                (owner, pane.terminal, marks.get(&place))
             }
-            Source::Tab(session, terminal) => (
-                self.owners.get(&session)?,
-                terminal,
-                outer.tab_scrolls.get(&(session, terminal)),
-            ),
+            Source::Tab(session, terminal) => {
+                let marks = if from_mouse {
+                    &outer.tab_tops
+                } else {
+                    &outer.tab_scrolls
+                };
+                (
+                    self.owners.get(&session)?,
+                    terminal,
+                    marks.get(&(session, terminal)),
+                )
+            }
         };
         let screen = owner.runtime.screen(terminal)?;
         Some(TerminalCopy {
@@ -143,7 +161,8 @@ impl App {
             Entry::Mouse(p) => self.copy_region(id, render.cells().area, Some(p)),
             _ => None,
         };
-        let terminal = region.and_then(|region| self.freeze_terminal(id, region));
+        let terminal =
+            region.and_then(|r| self.freeze_terminal(id, r, matches!(entry, Entry::Mouse(_))));
         let cursor = terminal.as_ref().map_or(point, |c| c.snapshot.point(point));
         let outer = self.outer.entry(id).or_default();
         outer.escapes.reset();
@@ -178,6 +197,20 @@ impl App {
         let outer = self.outer.entry(client).or_default();
         self.dirty |= outer.resize.take().is_some();
         if outer.drag.take().is_some_and(|drag| !drag.was_visual) {
+            self.end_visual(client);
+        }
+    }
+
+    // A keyboard event can recover from a release lost outside the terminal.
+    // Don't exit Vimcp if the viewer explicitly entered it.
+    pub(super) fn finish_mouse_copy(&mut self, client: u64) {
+        if self
+            .outer
+            .get(&client)
+            .and_then(|o| o.drag.as_ref())
+            .is_some_and(|d| !d.was_visual)
+        {
+            self.keep_drag_scroll(client);
             self.end_visual(client);
         }
     }
@@ -266,27 +299,41 @@ impl App {
         else {
             return false;
         };
-        if let Some(copy) = self
-            .outer
-            .get_mut(&client)
-            .and_then(|o| o.terminal_copy.as_mut())
+        if let Some(o) = self.outer.get_mut(&client)
+            && let Some(copy) = &mut o.terminal_copy
             && copy
                 .snapshot
                 .scroll(if up { -EDGE_STEP } else { EDGE_STEP })
         {
-            visual.cursor.y = visual.cursor.y.clamp(
-                copy.snapshot.top,
-                copy.snapshot.top + copy.snapshot.area.height - 1,
-            );
+            if let Some(drag) = &mut o.drag {
+                drag.moved = true;
+                visual.anchor = Some(drag.start);
+                visual.cursor = copy.snapshot.point(drag.point);
+            } else {
+                visual.cursor.y = visual.cursor.y.clamp(
+                    copy.snapshot.top,
+                    copy.snapshot.top + copy.snapshot.area.height - 1,
+                );
+            }
             self.dirty = true;
         }
         true
     }
 
     pub(super) fn begin_drag(&mut self, client: u64, p: Position, was_visual: bool) {
-        if !was_visual {
+        let click = if !was_visual {
+            let area = self.peers[&client].render.as_ref().map(|r| r.cells().area);
+            let hit = area
+                .and_then(|a| self.copy_region(client, a, Some(p)))
+                .and_then(|r| match r.source {
+                    Source::Pane(place) => Some(place),
+                    Source::Tab(..) => None,
+                });
             self.begin_visual(client, Entry::Mouse(p));
-        }
+            hit
+        } else {
+            None
+        };
         let o = self.outer.entry(client).or_default();
         let start = o.terminal_copy.as_ref().map_or(p, |c| c.snapshot.point(p));
         o.drag = Some(Drag {
@@ -294,26 +341,23 @@ impl App {
             press: p,
             point: p,
             was_visual,
+            click,
             moved: false,
             edge: 0,
             due: Instant::now(),
         });
     }
 
-    pub(super) fn drag_mouse(&mut self, client: u64, p: Position, released: bool) {
-        let Some(o) = self.outer.get_mut(&client) else {
-            return;
-        };
-        let Some(drag) = &mut o.drag else {
-            return;
-        };
+    pub(super) fn drag_mouse(&mut self, client: u64, p: Position, released: bool) -> Option<Place> {
+        let o = self.outer.get_mut(&client)?;
+        let drag = o.drag.as_mut()?;
         let Some(visual) = self
             .catalog
             .client_mut(client)
             .and_then(|c| c.visual.as_mut())
         else {
             o.drag = None;
-            return;
+            return None;
         };
         drag.moved |= !released || drag.press != p;
         if drag.moved {
@@ -353,6 +397,7 @@ impl App {
                 visual.point(p, glass.area);
             }
         }
+        self.dirty = true;
         if released {
             let drag = o.drag.take().unwrap();
             if drag.moved {
@@ -362,8 +407,9 @@ impl App {
                 self.keep_drag_scroll(client);
                 self.end_visual(client);
             }
+            return drag.click.filter(|_| !drag.moved);
         }
-        self.dirty = true;
+        None
     }
 
     fn keep_drag_scroll(&mut self, client: u64) {

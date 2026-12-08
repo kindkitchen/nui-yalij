@@ -8,7 +8,12 @@ use ratatui::{
     style::Style,
 };
 
-use crate::state::{Level, Location, Nui};
+use std::collections::{HashMap, HashSet};
+
+use crate::{
+    split::{Axis, Divider, Split, Tile, WHOLE},
+    state::{Level, Location, Nui, Place, Window},
+};
 
 /// A container about to place its children.
 pub struct Container {
@@ -55,6 +60,33 @@ pub fn tabs(container: &Container) -> Placement {
 pub struct Scene {
     pub panes: Vec<Shown>,
     pub draws: Vec<Draw>,
+    pub grips: Vec<Grip>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct View {
+    pub zoom: Option<Location>,
+    pub resize: Option<(Divider, u16)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grip {
+    pub key: Divider,
+    pub axis: Axis,
+    pub line: Rect,
+    area: Rect,
+}
+
+impl Grip {
+    pub fn share_at(self, p: Position) -> u16 {
+        let (at, start, extent) = match self.axis {
+            Axis::Horizontal => (p.y, self.area.y, self.area.height),
+            Axis::Vertical => (p.x, self.area.x, self.area.width),
+        };
+        let available = extent - 1;
+        let cells = at.saturating_sub(start).clamp(1, available - 1);
+        (u32::from(cells) * u32::from(WHOLE)).div_ceil(u32::from(available)) as u16
+    }
 }
 
 /// A visible pane.
@@ -71,10 +103,15 @@ pub fn scene(
     level: Level,
     at: Location,
     area: Rect,
+    view: View,
     place: &mut dyn FnMut(&str, &Container) -> Placement,
 ) -> Scene {
     let mut scene = Scene::default();
-    walk(nui, level, at, area, place, &mut scene);
+    if let Some(at) = view.zoom {
+        show(nui, at, area, &mut scene);
+    } else {
+        walk(nui, level, at, area, view, place, &mut scene);
+    }
     scene
 }
 
@@ -83,6 +120,7 @@ fn walk(
     level: Level,
     at: Location,
     area: Rect,
+    view: View,
     place: &mut dyn FnMut(&str, &Container) -> Placement,
     scene: &mut Scene,
 ) {
@@ -98,20 +136,13 @@ fn walk(
             Some(workspace) => (&workspace.layout, workspace.active, workspace.windows.len()),
             None => return,
         },
-        Level::Window => match nui.window(at) {
-            Some(window) => (&window.layout, window.active, window.panes.len()),
-            None => return,
-        },
-        Level::Pane => {
-            if let Some(pane) = nui.pane(at) {
-                scene.panes.push(Shown {
-                    at,
-                    terminal: pane.terminal,
-                    area,
-                });
+        Level::Window => {
+            if let Some(window) = nui.window(at) {
+                walk_window(nui, at, window, area, view, place, scene);
             }
             return;
         }
+        Level::Pane => return show(nui, at, area, scene),
     };
     let child = level.step(1);
     let children = (0..count)
@@ -126,13 +157,7 @@ fn walk(
             children,
         },
     );
-    // a layout draws inside its own area only
-    scene
-        .draws
-        .extend(placement.draws.into_iter().filter_map(|mut draw| {
-            draw.width = draw.width.min(area.right().saturating_sub(draw.x));
-            area.contains(Position::new(draw.x, draw.y)).then_some(draw)
-        }));
+    keep_draws(scene, area, placement.draws);
     for (index, child_area) in placement.areas.into_iter().enumerate().take(count) {
         if let Some(child_area) = child_area {
             walk(
@@ -140,9 +165,176 @@ fn walk(
                 child,
                 at.with(child, index),
                 child_area.intersection(area),
+                view,
                 place,
                 scene,
             );
+        }
+    }
+}
+
+fn show(nui: &Nui, at: Location, area: Rect, scene: &mut Scene) {
+    if !area.is_empty()
+        && let Some(pane) = nui.pane(at)
+    {
+        scene.panes.push(Shown {
+            at,
+            terminal: pane.terminal,
+            area,
+        });
+    }
+}
+
+fn keep_draws(scene: &mut Scene, area: Rect, draws: Vec<Draw>) {
+    scene.draws.extend(draws.into_iter().filter_map(|mut draw| {
+        draw.width = draw.width.min(area.right().saturating_sub(draw.x));
+        area.contains(Position::new(draw.x, draw.y)).then_some(draw)
+    }));
+}
+
+/// A split group occupies one slot in the window's layout strategy, but the
+/// strategy is unchanged for the other panes (or for a window without splits).
+fn walk_window(
+    nui: &Nui,
+    at: Location,
+    window: &Window,
+    area: Rect,
+    view: View,
+    place: &mut dyn FnMut(&str, &Container) -> Placement,
+    scene: &mut Scene,
+) {
+    let mut membership = HashMap::new();
+    for (group, s) in window.splits.iter().enumerate() {
+        s.visit(&mut |uid| {
+            membership.insert(uid, group);
+        });
+    }
+    let mut seen = HashSet::new();
+    let groups: Vec<_> = window
+        .panes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let g = membership.get(&p.uid).copied();
+            g.is_none_or(|g| seen.insert(g)).then_some((i, g))
+        })
+        .collect();
+    let active_uid = window.panes[window.active].uid;
+    let active = groups
+        .iter()
+        .position(|&(i, group)| {
+            group.map_or(i == window.active, |g| {
+                membership.get(&active_uid) == Some(&g)
+            })
+        })
+        .unwrap_or(0);
+    let children = groups
+        .iter()
+        .map(|&(i, _)| nui.label(Level::Pane, Location { pane: i, ..at }))
+        .collect();
+    let placement = place(
+        &window.layout,
+        &Container {
+            kind: Level::Window,
+            area,
+            active,
+            children,
+        },
+    );
+    keep_draws(scene, area, placement.draws);
+    let key = Place {
+        session: nui.sessions[at.session].id,
+        uid: window.uid,
+    };
+    let mut branch = |uid, area| {
+        if let Some(i) = window.panes.iter().position(|p| p.uid == uid) {
+            show(nui, Location { pane: i, ..at }, area, scene);
+        }
+    };
+    // Collect all lines in this window after its layout draws.
+    let mut grips = Vec::new();
+    for ((i, group), part) in groups.into_iter().zip(placement.areas) {
+        let Some(part) = part.map(|p| area.intersection(p)).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        if let Some(group) = group {
+            split(
+                &window.splits[group],
+                part,
+                key,
+                active_uid,
+                view,
+                &mut branch,
+                &mut grips,
+            );
+        } else {
+            branch(window.panes[i].uid, part);
+        }
+    }
+    scene.grips.extend(grips);
+}
+
+fn split(
+    tree: &Split,
+    area: Rect,
+    window: Place,
+    active: u64,
+    view: View,
+    show: &mut dyn FnMut(u64, Rect),
+    grips: &mut Vec<Grip>,
+) {
+    let key = tree.divider(window);
+    let share = view
+        .resize
+        .filter(|&(k, _)| k == key)
+        .map_or(tree.share, |(_, share)| share);
+    let horizontal = tree.axis == Axis::Horizontal;
+    let extent = if horizontal { area.height } else { area.width };
+    let (a, b) = if extent < 3 {
+        // At least one cell per pane plus one for the divider. When there
+        // isn't room, retain the focused side, with no empty hit targets.
+        if tree.second.contains(active) {
+            (None, Some(area))
+        } else {
+            (Some(area), None)
+        }
+    } else {
+        let available = extent - 1;
+        let first = ((u32::from(available) * u32::from(share) / u32::from(WHOLE)) as u16)
+            .clamp(1, available - 1);
+        let (a, line, b) = if horizontal {
+            (
+                Rect {
+                    height: first,
+                    ..area
+                },
+                Rect::new(area.x, area.y + first, area.width, 1),
+                Rect::new(area.x, area.y + first + 1, area.width, available - first),
+            )
+        } else {
+            (
+                Rect {
+                    width: first,
+                    ..area
+                },
+                Rect::new(area.x + first, area.y, 1, area.height),
+                Rect::new(area.x + first + 1, area.y, available - first, area.height),
+            )
+        };
+        grips.push(Grip {
+            key,
+            axis: tree.axis,
+            area,
+            line,
+        });
+        (Some(a), Some(b))
+    };
+    for (child, area) in [(&tree.first, a), (&tree.second, b)] {
+        if let Some(area) = area {
+            match child {
+                Tile::Pane(uid) => show(*uid, area),
+                Tile::Split(s) => split(s, area, window, active, view, show, grips),
+            }
         }
     }
 }
@@ -161,6 +353,7 @@ mod tests {
             Level::Session,
             Location::default(),
             area,
+            View::default(),
             &mut |_, container| tabs(container),
         );
         assert_eq!(scene.panes.len(), 1);
@@ -173,10 +366,62 @@ mod tests {
             workspace: 1,
             ..Location::default()
         };
-        let scene = self::scene(&nui, Level::Workspace, at, area, &mut |_, container| {
-            tabs(container)
-        });
+        let scene = self::scene(
+            &nui,
+            Level::Workspace,
+            at,
+            area,
+            View::default(),
+            &mut |_, container| tabs(container),
+        );
         assert_eq!(scene.panes[0].terminal, 3);
+    }
+
+    #[test]
+    fn nested_splits_share_a_slot_and_keep_focus_when_space_runs_out() {
+        let mut nui = sample();
+        nui.normalize().unwrap();
+        let first = Location::default();
+        nui.split_pane(first, Axis::Vertical, "sh").unwrap();
+        nui.split_pane(nui.location().unwrap(), Axis::Horizontal, "sh")
+            .unwrap();
+        let make = |nui: &Nui, area, view| {
+            scene(nui, Level::Window, first, area, view, &mut |_, c| {
+                assert_eq!(c.children.len(), 2, "one group and one independent pane");
+                tabs(c)
+            })
+        };
+        let area = Rect::new(0, 0, 81, 25);
+        let full = make(&nui, area, View::default());
+        let positions: Vec<_> = full.panes.iter().map(|pane| pane.area).collect();
+        assert_eq!(
+            positions,
+            [
+                Rect::new(0, 0, 40, 25),
+                Rect::new(41, 0, 40, 12),
+                Rect::new(41, 13, 40, 12)
+            ]
+        );
+        assert_eq!(full.grips.len(), 2);
+
+        let grip = full.grips[1];
+        let share = grip.share_at(Position::new(42, 18));
+        assert!(nui.resize_split(grip.key, share));
+        let next = make(&nui, area, View::default());
+        assert_eq!(next.grips[1].line.y, 18);
+        let tiny = make(&nui, Rect::new(0, 0, 2, 2), View::default());
+        assert!(tiny.grips.is_empty());
+        assert_eq!(tiny.panes[0].at, nui.location().unwrap());
+        let zoom = make(
+            &nui,
+            area,
+            View {
+                zoom: nui.location(),
+                ..View::default()
+            },
+        );
+        assert!(zoom.grips.is_empty());
+        assert_eq!(zoom.panes[0].area, area);
     }
 
     #[test]
@@ -204,6 +449,7 @@ mod tests {
             Level::Window,
             Location::default(),
             area,
+            View::default(),
             &mut |_, container| columns(container),
         );
         let xs: Vec<u16> = scene.panes.iter().map(|shown| shown.area.x).collect();

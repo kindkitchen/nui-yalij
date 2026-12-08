@@ -318,7 +318,8 @@ fn sequence(body: &[u8], last: u8) -> Option<Input> {
                 (65, b'M') => MouseEventKind::ScrollDown,
                 (0, b'M') => MouseEventKind::Down(MouseButton::Left),
                 (32, b'M') => MouseEventKind::Drag(MouseButton::Left),
-                (0, b'm') => MouseEventKind::Up(MouseButton::Left),
+                (0 | 3, b'm') | (3, b'M') => MouseEventKind::Up(MouseButton::Left),
+                (35, b'M') => MouseEventKind::Moved,
                 _ => return None,
             };
             Some(Input::Event(Event::Mouse(MouseEvent {
@@ -598,6 +599,28 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             })))
         );
+    }
+
+    #[test]
+    fn unbuttoned_motion_and_generic_release_are_not_a_drag() {
+        use crossterm::event::{MouseEvent, MouseEventKind::*};
+
+        let mut decoder = Decoder::default();
+        for (report, kind) in [
+            (b"\x1b[<35;5;4M".as_slice(), Moved),
+            (b"\x1b[<3;5;4M", Up(crossterm::event::MouseButton::Left)),
+            (b"\x1b[<3;5;4m", Up(crossterm::event::MouseButton::Left)),
+        ] {
+            assert_eq!(
+                decoder.feed(report),
+                [Input::Event(Event::Mouse(MouseEvent {
+                    kind,
+                    column: 4,
+                    row: 3,
+                    modifiers: KeyModifiers::NONE,
+                }))]
+            );
+        }
     }
 
     #[test]
