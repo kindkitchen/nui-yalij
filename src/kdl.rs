@@ -95,6 +95,14 @@ fn session(session: &Session) -> KdlNode {
                     named("pane", &pane.name)
                         .prop("terminal", pane.terminal as i128)
                         .option("uid", (pane.uid != 0).then_some(pane.uid as i128))
+                        .option(
+                            "pi-session",
+                            pane.pi_session.as_ref().map(|p| p.id.as_str()),
+                        )
+                        .option(
+                            "pi-command",
+                            pane.pi_session.as_ref().map(|p| p.command.as_str()),
+                        )
                         .0,
                 );
             }
@@ -463,15 +471,25 @@ impl<'a> Decoder<'a> {
     }
 
     fn pane(&self, node: &KdlNode) -> Result<Pane, String> {
-        let entries = self.read(node, &["terminal", "uid"])?;
+        let entries = self.read(node, &["terminal", "uid", "pi-session", "pi-command"])?;
         self.children(node, &[])?;
         let terminal = entries
             .number("terminal")?
             .ok_or_else(|| self.error(node, "terminal=<id> is missing"))?;
+        let command = entries.string("pi-command")?;
+        let pi_session = match entries.string("pi-session")? {
+            Some(id) => Some(crate::agent::PiSession {
+                id,
+                command: command.unwrap_or_else(|| "pi".into()),
+            }),
+            None if command.is_some() => return Err(entries.error("pi-command needs pi-session")),
+            None => None,
+        };
         Ok(Pane {
             uid: entries.number("uid")?.unwrap_or(0),
             name: entries.optional_string_arg()?,
             terminal,
+            pi_session,
         })
     }
 

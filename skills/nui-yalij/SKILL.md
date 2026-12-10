@@ -250,9 +250,9 @@ pane in their session; local tabs go to the pane that owns them.
 
 ## Prototype activities, panels and Pi
 
-The catalog contains `activities` and `containers`. Each `on` lists its ordered
-`run` entries. Welcome runs on pane creation. Script activity paths resolve from
-the catalog. Treat catalogs with scripts as trusted code, not just data. Missing
+An activity is a built-in action or script in the catalog. Each `on` event
+lists its ordered `run` entries. Welcome runs on pane creation. Script paths
+resolve from the catalog. Treat catalogs with scripts as trusted code, not just data. Missing
 scripts warn without removing their definitions. Do not install scripts for a user.
 
 Navigation overlays the terminal. Home/End, Ctrl+A/E, or Ctrl+Alt+Left/Right
@@ -302,6 +302,16 @@ Normal `pi` and `noopi` launches inside panes load the bundled notice adapter.
 notice for eight seconds. Everyone attached to that catalog can see the user
 and answer excerpts. No global Pi settings are changed. `--no-extensions`
 opts out.
+
+`pi-last-session-by-pane` saves the last resumable Pi session identifier in
+each pane, even after restart. Click the bottom-right label to copy it, then
+use `pi --session <copied-id>`. This does not use or change the directory's
+most recent session. Add `command noopi` to the `PiLastSession` activity in
+the live catalog to track it as well; keep `on pi-session { run PiLastSession }`.
+Use `noopi --session <copied-id>` for that label. Other command names can
+load the adapter explicitly with `NUI_YALIJ_AGENT` set to the name and
+`-e` pointing to `NUI_YALIJ_PI_EXTENSION`. Unknown launchers or bad reports
+warn without breaking the pane.
 
 ## Safety
 

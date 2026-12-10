@@ -474,9 +474,9 @@ mod tests {
         w.name = Some("mark-window".into());
         w.panes[0].name = Some("m.a.r.k pane".into());
         w.panes.push(crate::state::Pane {
-            uid: 0,
             name: Some("second".into()),
             terminal: w.panes[0].terminal,
+            ..Default::default()
         });
         w.active = 1;
         nui.normalize().unwrap();

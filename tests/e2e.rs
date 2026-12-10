@@ -2856,6 +2856,140 @@ printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
 }
 
 #[test]
+fn last_pi_session_stays_with_its_pane_and_copies_only_to_the_viewer() {
+    let home = Home::new("pi-by-pane");
+    for name in ["pi", "noopi"] {
+        let path = home.dir.join("agents").join(name);
+        home.write(
+            &path,
+            r#"#!/bin/sh
+if [ "$1" = "plain" ]; then
+    printf 'unwrapped-%d\n' 42
+    exit 0
+fi
+[ "$1" = "-e" ] && [ "$2" = "$NUI_YALIJ_PI_EXTENSION" ] || exit 1
+grep -q getSessionId "$2" || exit 1
+shift 2
+for id do
+    printf '\033]777;nui-agent;%s;{"event":"pi-session","id":"%s"}\007' "$NUI_YALIJ_AGENT" "$id"
+done
+printf '\033]777;nui-agent;%s;{"event":"end"}\007' "$NUI_YALIJ_AGENT"
+"#,
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let agents_path = "PATH=\"$PATH:$HOME/agents\"; export PATH";
+    tui.send(&format!(
+        "{agents_path}; noopi not-tracked; printf 'plain-%d\\n' 42\r"
+    ));
+    tui.text_is("plain-42");
+    assert!(!home.read(1).contains("pi-session="));
+    tui.send("pi left-pane-111111\r");
+    tui.text_is("[pi:…111111]");
+
+    let global = fs::read_to_string(home.global()).unwrap();
+    assert!(global.contains("command pi\n"), "{global}");
+    let audit = home.dir.join("audit.sh");
+    home.write(
+        &audit,
+        r#"#!/bin/sh
+printf '%s %s\n' "$NUI_YALIJ_PI_COMMAND" "$NUI_YALIJ_PI_SESSION_ID" >> "$NUI_YALIJ_STATE.audit"
+exit 7
+"#,
+    );
+    fs::set_permissions(audit, fs::Permissions::from_mode(0o700)).unwrap();
+    home.write(
+        &home.global(),
+        &global
+            .replace(
+                "command pi\n",
+                "command pi\n        command noopi\n        command echo\n",
+            )
+            .replace(
+                "on pi-session {",
+                "activity Audit script=audit.sh\n    on pi-session {\n        run Audit",
+            ),
+    );
+    let log = || fs::read_to_string(home.dir.join("global.kdl.server.log")).unwrap_or_default();
+    home.wait(
+        "unsupported command warns without blocking the edit",
+        || log().contains("echo has no automatic Pi adapter"),
+    );
+    tui.send(&format!("{SPLIT_KEY}v"));
+    home.wait("second terminal in the same folder", || {
+        home.pid(1, 2).is_some()
+    });
+    tui.send(&format!(
+        "{agents_path}; noopi old-000000 right-pane-222222 ../invalid; echo \"ordinary-$$\"\r"
+    ));
+    tui.text_is("[noopi:…222222]");
+    tui.text_is("[pi:…111111]");
+    tui.wait("an unrelated command still runs normally", |t| {
+        t.rows().iter().any(|r| {
+            r.split_once('│').is_some_and(|(_, right)| {
+                right
+                    .trim_end()
+                    .strip_prefix("ordinary-")
+                    .is_some_and(|pid| pid.parse::<u32>().is_ok())
+            })
+        })
+    });
+    home.wait("bad runtime value warns", || {
+        log().contains("invalid Pi session identifier")
+    });
+    home.wait(
+        "a failing script gets the report without blocking the next activity",
+        || {
+            log().contains("audit.sh: exit status: 7")
+                && fs::read_to_string(home.dir.join("global.kdl.audit"))
+                    .is_ok_and(|s| s.lines().any(|line| line == "noopi right-pane-222222"))
+        },
+    );
+    let state = home.read(1);
+    assert!(state.contains("pi-session=left-pane-111111"), "{state}");
+    assert!(state.contains("pi-session=right-pane-222222"), "{state}");
+    assert!(
+        !state.contains("invalid") && !state.contains("old-000000"),
+        "{state}"
+    );
+
+    let mut other = Tui::start(&home, &[]);
+    other.text_is("[noopi:…222222]");
+    let click = |col| format!("\x1b[<0;{col};{ROWS}M\x1b[<0;{col};{ROWS}m");
+    tui.send(&click(54));
+    tui.wait("click copies the whole left session identifier", |t| {
+        t.copied().as_deref() == Some("left-pane-111111")
+    });
+    assert!(other.copied().is_none());
+    tui.send("printf 'right-still-focused-%d\\n' 42\r");
+    tui.wait("copy doesn't change focus", |t| {
+        t.rows()
+            .iter()
+            .any(|r| r.trim_end().ends_with("│right-still-focused-42"))
+    });
+
+    home.stop();
+    tui.exited();
+    other.exited();
+    let mut reattached = Tui::start(&home, &[]);
+    reattached.text_is("[pi:…111111]");
+    reattached.text_is("[noopi:…222222]");
+    reattached.send(&click(COLS));
+    reattached.wait("the right session still copies after restart", |t| {
+        t.copied().as_deref() == Some("right-pane-222222")
+    });
+
+    let adapter = home.session(1).with_file_name("bin").join(".pi-notify.ts");
+    fs::remove_file(adapter).unwrap();
+    reattached.send(&format!("{agents_path}; noopi plain\r"));
+    reattached.text_is("Pi adapter is not readable");
+    reattached.text_is("unwrapped-42");
+    reattached.text_is("[noopi:…222222]");
+}
+
+#[test]
 fn normal_mode_help_is_searchable_and_never_steals_insert_text() {
     let home = Home::new("shortcut-help");
     let mut tui = Tui::start(&home, &[]);

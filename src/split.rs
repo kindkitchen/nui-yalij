@@ -256,8 +256,8 @@ impl Nui {
             at.pane,
             Pane {
                 uid,
-                name: None,
                 terminal: id,
+                ..Pane::default()
             },
             axis,
         );

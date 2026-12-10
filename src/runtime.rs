@@ -242,11 +242,17 @@ impl Runtime {
             command.env_remove("NUI_YALIJ_CONFIG");
         }
         if let Some(bin) = &self.bin {
+            command.env(
+                "NUI_YALIJ_PI_EXTENSION",
+                bin.join(crate::agent::EXTENSION_FILE),
+            );
             let path = std::env::var_os("PATH").unwrap_or_default();
             let paths = std::iter::once(bin.clone()).chain(std::env::split_paths(&path));
             if let Ok(path) = std::env::join_paths(paths) {
                 command.env("PATH", path);
             }
+        } else {
+            command.env_remove("NUI_YALIJ_PI_EXTENSION");
         }
         let mut child = pair.slave.spawn_command(command).map_err(|error| {
             let error = error.to_string();
@@ -1153,11 +1159,10 @@ impl vt100::Callbacks for Replies {
                     }
                 }
             }
-            [b"777", b"nui-agent", provider, data] => {
-                if let Some(signal) = crate::agent::read(provider, data) {
-                    self.effects.push(Effect::Agent(signal));
-                }
-            }
+            [b"777", b"nui-agent", provider, data] => match crate::agent::read(provider, data) {
+                Ok(signal) => self.effects.push(Effect::Agent(signal)),
+                Err(error) => eprintln!("warning: nui-yalij Pi adapter: {error}"),
+            },
             [b"9", b"4", rest @ ..] => {
                 let number = |i: usize| {
                     rest.get(i)

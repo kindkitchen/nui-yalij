@@ -165,6 +165,7 @@ impl Shelf {
                     let uid = nui.sessions[at.session].next_placement()?;
                     ids.insert(pane.uid, uid);
                     pane.uid = uid;
+                    pane.pi_session = None;
                     let key = (p.session, pane.terminal);
                     if let Some(id) = terminals.get(&key) {
                         pane.terminal = *id;

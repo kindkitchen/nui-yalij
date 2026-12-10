@@ -124,6 +124,42 @@ pub fn view(
     tops
 }
 
+/// A small label; its hit area copies the full identifier, not the abbreviation.
+pub fn pi_session_badge(
+    frame: &mut Frame,
+    pane: Rect,
+    report: &crate::agent::PiSession,
+    theme: &Theme,
+    visible: impl FnOnce(Rect) -> bool,
+) -> Option<Rect> {
+    let n = report.id.len().saturating_sub(6);
+    let command = if report.command.len() <= 12 {
+        &report.command
+    } else {
+        "Pi"
+    };
+    let ellipsis = if n > 0 { "…" } else { "" };
+    let text = format!("[{command}:{ellipsis}{}]", &report.id[n..]);
+    let width = text.width() as u16;
+    if pane.width < width || pane.height < 2 {
+        return None;
+    }
+    let area = Rect::new(pane.right() - width, pane.bottom() - 1, width, 1);
+    if !visible(area) {
+        return None;
+    }
+    frame.render_widget(Clear, area);
+    frame.buffer_mut().set_string(
+        area.x,
+        area.y,
+        text,
+        Style::new()
+            .fg(theme.accent)
+            .add_modifier(Modifier::REVERSED),
+    );
+    Some(area)
+}
+
 /// Paint the drawer and lay out the global, content and local rows.
 pub fn container(
     frame: &mut Frame,
@@ -2268,9 +2304,9 @@ mod tests {
         let panes = &mut nui.sessions[0].workspaces[0].windows[0].panes;
         panes[0].name = Some("mark-one".into());
         panes.push(crate::state::Pane {
-            uid: 0,
             name: Some("mark-two".into()),
             terminal: panes[0].terminal,
+            ..Default::default()
         });
         nui.normalize().unwrap();
         let origin = Place::at(&nui, Level::Pane, Location::default()).unwrap();

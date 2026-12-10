@@ -452,7 +452,7 @@ session main id=4 active=1 {
     terminal 4 command="/bin/zsh" cwd="/home/me"
     workspace dev {
         window {
-            pane terminal=1 uid=3
+            pane terminal=1 uid=3 pi-session="session-1" pi-command=pi
             pane monitor terminal=2 uid=7
             split vertical share=600 {
                 leaf 3
@@ -498,6 +498,10 @@ activities {
     activity Welcome builtin=welcome
     activity Vimcp builtin=vimcp
     activity Notification builtin=notification
+    activity PiLastSession builtin=pi-last-session-by-pane {
+        command pi
+    }
+    on pi-session { run PiLastSession }
     on pane-created { run Welcome }
     on vimcp { run Vimcp }
     on vimcp-block { run Vimcp }
@@ -523,7 +527,9 @@ containers {
   stay on disk. Scripts receive `NUI_YALIJ_STATE`, `NUI_YALIJ_EVENT`, and the
   selected `NUI_YALIJ_CONFIG`. When the event has a source, `NUI_YALIJ_SESSION`,
   `NUI_YALIJ_PANE`, and `NUI_YALIJ_TERMINAL` identify that source.
-  Do not open an untrusted catalog.
+  A `pi-session` event also sets `NUI_YALIJ_PI_COMMAND` and
+  `NUI_YALIJ_PI_SESSION_ID`. A script that fails at runtime warns in the
+  server log without stopping later activities. Do not open an untrusted catalog.
 - **Placement is separate from content.** Give each container a unique name
   and an edge. Set `height` for top/bottom or `width` for left/right, from
   1 to 100 percent. Show `navigation`, `visits`, `notifications`, or `empty` (the default
@@ -614,7 +620,8 @@ If several arrive at once, they queue. A click dismisses the notice and focuses
 the source pane, even in another session. The last user text is blue; the final
 answer is green. **Every connected instance in the same catalog can see those
 excerpts.** They are not saved to the catalog or forwarded to the desktop.
-Only the active capability (`agent=pi` or `agent=noopi`) is session state.
+The active capability (`agent=pi` or `agent=noopi`) is separate from the
+saved session label below.
 The right container's middle row keeps the last 50 notices received by this
 viewer, even after the toast closes. Use `j`/`k` or arrows to browse and Enter
 to focus the source pane. The list is cleared when you disconnect.
@@ -626,6 +633,54 @@ it. No transcript or terminal screen is scraped. Use `--no-extensions` to opt
 out. If an alias or absolute path bypasses the launcher, pass
 `-e /absolute/path/to/plugins/pi-notify.ts` yourself.
 `nui-yalij pi-extension` prints the bundled source.
+
+### Last Pi session by pane
+
+The `pi-last-session-by-pane` activity remembers the last **saved** Pi session
+reported in each pane. Look for a small label like `[pi:…a1b2c3]` at the
+bottom right. Click it to copy the full session identifier to your clipboard
+without focusing that pane. Resume with `pi --session <copied-id>` (or
+`noopi --session <copied-id>` for a Noopi session). This uses the session you
+left in that pane, not the last session in its directory. The outer terminal
+must allow clipboard writes, and `mouse outer` disables clicks in the plain view.
+
+The label follows Pi when it starts, resumes, or forks a saved session. A
+new session with no saved messages or a `--no-session` run leaves the last
+label alone. Shell commands, disconnects, moves, and server restarts do not
+clear it. Pane copies start without a label. If several panes show the same
+terminal, they receive the same report. Drawer tabs do not count as panes.
+Only the command name and identifier are saved, as `pi-command` and
+`pi-session` on the pane. No session text or path is saved by this activity.
+
+New catalogs and untouched old default activity blocks track only `pi`.
+For Noopi, add a second `command` to the activity in the live catalog:
+
+```kdl
+activity PiLastSession builtin=pi-last-session-by-pane {
+    command pi
+    command noopi
+}
+on pi-session { run PiLastSession }
+```
+
+Add these nodes inside `activities`; keep the other definitions and routes.
+To turn the feature off, remove the `on pi-session` route or its
+`run PiLastSession` entry. This hides the label without deleting the saved value.
+
+The bundled launchers only wrap `pi` and `noopi`. Other names are literal,
+not shell commands. For a custom Pi launcher, set `NUI_YALIJ_AGENT` to its
+configured name and pass `-e` with `$env.NUI_YALIJ_PI_EXTENSION` to the real
+Pi executable. For example, in a Nushell wrapper for `work-pi`:
+
+```nu
+with-env { NUI_YALIJ_AGENT: work-pi } {
+    /path/to/real/pi -e $env.NUI_YALIJ_PI_EXTENSION
+}
+```
+
+A name without an automatic adapter produces a warning in the server log.
+Yalij does not try to run or probe that command. Bad adapter reports also
+warn and leave the last good label alone.
 
 ### Old state files
 

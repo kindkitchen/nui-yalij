@@ -1,11 +1,13 @@
 //! Catalog-owned definitions. The event, not the activity, owns the ordered list.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     process::{Command, Stdio},
 };
 
 use crate::{
+    agent::PiSession,
+    decoration::valid_command,
     global::{check, children},
     kdl::node,
 };
@@ -15,6 +17,26 @@ use ::kdl::KdlNode;
 pub enum Body {
     Builtin(String),
     Script(String),
+    PiLastSession(BTreeSet<String>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Payload<'a> {
+    None,
+    Notice(&'a crate::notification::Alert),
+    PiSession {
+        terminal: u64,
+        report: &'a PiSession,
+    },
+}
+
+impl Payload<'_> {
+    pub fn pi_session(&self) -> Option<&PiSession> {
+        match self {
+            Self::PiSession { report, .. } => Some(report),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,16 +46,28 @@ pub struct Activities {
 }
 
 const BUILTINS: &[&str] = &["welcome", "vimcp", "notification"];
+const PI_BUILTIN: &str = "pi-last-session-by-pane";
+const PI_ACTIVITY: &str = "PiLastSession";
+pub const PI_EVENT: &str = "pi-session";
 const EVENTS: &[&str] = &[
     "pane-created",
     "vimcp",
     "vimcp-block",
     "vimcp-terminal",
     "notice",
+    PI_EVENT,
 ];
 
 impl Default for Activities {
     fn default() -> Self {
+        let mut activities = Self::previous_default();
+        activities.add_pi_default();
+        activities
+    }
+}
+
+impl Activities {
+    fn previous_default() -> Self {
         let definitions = [
             ("Welcome", "welcome"),
             ("Vimcp", "vimcp"),
@@ -55,6 +89,44 @@ impl Default for Activities {
         Self {
             definitions,
             routes,
+        }
+    }
+
+    fn add_pi_default(&mut self) {
+        self.definitions.insert(
+            PI_ACTIVITY.into(),
+            Body::PiLastSession(BTreeSet::from(["pi".into()])),
+        );
+        self.routes
+            .insert(PI_EVENT.into(), vec![PI_ACTIVITY.into()]);
+    }
+
+    fn pi_commands(&self) -> impl Iterator<Item = &str> {
+        self.handlers(PI_EVENT).flat_map(|(_, body)| {
+            match body {
+                Body::PiLastSession(commands) => Some(commands),
+                _ => None,
+            }
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+        })
+    }
+
+    pub fn tracks_pi(&self, command: &str) -> bool {
+        self.pi_commands().any(|name| name == command)
+    }
+
+    /// Do not wrap or probe an arbitrary program. A custom wrapper can load
+    /// the adapter itself, with its own NUI_YALIJ_AGENT value.
+    pub fn warn_manual_pi_commands(&self) {
+        for command in self.pi_commands().collect::<BTreeSet<_>>() {
+            if !crate::agent::NAMES.contains(&command) {
+                eprintln!(
+                    "warning: activity {PI_BUILTIN}: {command} has no automatic Pi adapter; \
+                     leaving the command unchanged"
+                );
+            }
         }
     }
 }
@@ -83,16 +155,17 @@ impl Activities {
     pub fn encode(&self) -> KdlNode {
         let mut block = node("activities");
         for (name, body) in &self.definitions {
-            let (field, value) = match body {
-                Body::Builtin(s) => ("builtin", s),
-                Body::Script(s) => ("script", s),
+            let definition = node("activity").arg(name.as_str());
+            let definition = match body {
+                Body::Builtin(s) => definition.prop("builtin", s.as_str()),
+                Body::Script(s) => definition.prop("script", s.as_str()),
+                Body::PiLastSession(commands) => commands
+                    .iter()
+                    .fold(definition.prop("builtin", PI_BUILTIN), |n, command| {
+                        n.child(node("command").arg(command.as_str()).0)
+                    }),
             };
-            block = block.child(
-                node("activity")
-                    .arg(name.as_str())
-                    .prop(field, value.as_str())
-                    .0,
-            );
+            block = block.child(definition.0);
         }
         for (event, list) in &self.routes {
             let mut on = node("on").arg(event.as_str());
@@ -110,13 +183,38 @@ impl Activities {
         for child in children(n) {
             let name = arg(child)?.to_string();
             if child.name().value() == "activity" {
-                check(child, "activity", &["builtin", "script"], &[], 1)?;
-                let body = match (child.get("builtin"), child.get("script")) {
-                    (Some(v), None) if v.as_string().is_some_and(|s| BUILTINS.contains(&s)) => {
-                        Body::Builtin(v.as_string().unwrap().into())
+                let builtin = child.get("builtin").and_then(|v| v.as_string());
+                let script = child.get("script").and_then(|v| v.as_string());
+                let commands: &[_] = if builtin == Some(PI_BUILTIN) {
+                    &["command"]
+                } else {
+                    &[]
+                };
+                check(child, "activity", &["builtin", "script"], commands, 1)?;
+                let body = match (builtin, script) {
+                    (Some(PI_BUILTIN), None) if child.get("script").is_none() => {
+                        let mut commands = BTreeSet::new();
+                        for command in children(child) {
+                            check(command, "command", &[], &[], 1)?;
+                            let command = arg(command)?;
+                            if !valid_command(command) || !commands.insert(command.to_string()) {
+                                return Err(format!(
+                                    "activity {name}: invalid or duplicate command name"
+                                ));
+                            }
+                        }
+                        if commands.is_empty() {
+                            commands.insert("pi".into());
+                        }
+                        Body::PiLastSession(commands)
                     }
-                    (None, Some(v)) if v.as_string().is_some_and(|s| !s.is_empty()) => {
-                        Body::Script(v.as_string().unwrap().into())
+                    (Some(kind), None)
+                        if BUILTINS.contains(&kind) && child.get("script").is_none() =>
+                    {
+                        Body::Builtin(kind.into())
+                    }
+                    (None, Some(path)) if !path.is_empty() && child.get("builtin").is_none() => {
+                        Body::Script(path.into())
                     }
                     _ => {
                         return Err(format!(
@@ -147,10 +245,19 @@ impl Activities {
                 return Err(format!("undefined activity {name}"));
             }
         }
-        Ok(Self {
+        let mut activities = Self {
             definitions,
             routes,
-        })
+        };
+        // Add the new default to untouched catalogs. Leave custom and empty blocks alone.
+        let mut previous = Self::previous_default();
+        if activities == previous || {
+            previous.routes.remove("vimcp-terminal");
+            activities == previous
+        } {
+            activities.add_pi_default();
+        }
+        Ok(activities)
     }
 }
 
@@ -163,6 +270,7 @@ pub fn launch(
     event: &str,
     place: crate::state::Place,
     terminal: Option<u64>,
+    pi_session: Option<&PiSession>,
 ) -> Result<(), String> {
     let base = catalog.parent().unwrap_or(Path::new("."));
     let file = if let Some(rest) = path.strip_prefix("~/") {
@@ -188,13 +296,22 @@ pub fn launch(
             cmd.env_remove(name);
         }
     }
+    if let Some(report) = pi_session {
+        cmd.env("NUI_YALIJ_PI_COMMAND", &report.command)
+            .env("NUI_YALIJ_PI_SESSION_ID", &report.id);
+    } else {
+        cmd.env_remove("NUI_YALIJ_PI_COMMAND")
+            .env_remove("NUI_YALIJ_PI_SESSION_ID");
+    }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .spawn()
         .map_err(|e| format!("activity {}: {e}", file.display()))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
+    std::thread::spawn(move || match child.wait() {
+        Ok(status) if status.success() => {}
+        Ok(status) => eprintln!("warning: activity {}: {status}", file.display()),
+        Err(error) => eprintln!("warning: activity {}: {error}", file.display()),
     });
     Ok(())
 }
@@ -214,5 +331,35 @@ mod tests {
             ["B", "A"]
         );
         assert_eq!(Activities::decode(&a.encode()).unwrap(), a);
+        assert!(!a.tracks_pi("pi"));
+    }
+
+    #[test]
+    fn only_untouched_defaults_gain_the_pi_route() {
+        let mut old = Activities::previous_default();
+        for had_terminal_route in [true, false] {
+            if !had_terminal_route {
+                old.routes.remove("vimcp-terminal");
+            }
+            let upgraded = Activities::decode(&old.encode()).unwrap();
+            assert!(upgraded.tracks_pi("pi"));
+            assert!(!upgraded.tracks_pi("noopi"));
+            assert_eq!(Activities::decode(&upgraded.encode()).unwrap(), upgraded);
+        }
+        let empty = Activities::decode(&node("activities").0).unwrap();
+        assert!(!empty.tracks_pi("pi"));
+    }
+
+    #[test]
+    fn pi_commands_are_literal_and_belong_to_the_activity() {
+        let text = "activities { activity Track builtin=pi-last-session-by-pane { command pi; command noopi }; on pi-session { run Track } }";
+        let decode = |text: &str| Activities::decode(&text.parse().unwrap());
+        let a = decode(text).unwrap();
+        assert!(a.tracks_pi("noopi"));
+        assert!(!a.tracks_pi("other"));
+        assert_eq!(Activities::decode(&a.encode()).unwrap(), a);
+        for bad in ["../path", "-h", "pi -e", "$HOME"] {
+            assert!(decode(&text.replace("command noopi", &format!("command \"{bad}\""))).is_err());
+        }
     }
 }

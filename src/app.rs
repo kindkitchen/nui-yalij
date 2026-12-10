@@ -24,6 +24,7 @@ use ratatui::{
 };
 
 use crate::{
+    activity::{self, Body, Payload},
     config::{self, Edit, Mode, Stamp},
     container::{Row, Tabs},
     decoration::{Decoration, Layer, Library, Prepared},
@@ -105,6 +106,7 @@ struct Outer {
     split_prefix: bool,
     merge_source: Option<Place>,
     panes: Vec<(Rect, Place)>,
+    pi_badges: Vec<(Rect, String)>,
     // The top rows of the last drawing, not pending wheel events.
     pane_tops: HashMap<Place, Mark>,
     tab_tops: HashMap<(u64, u64), Mark>,
@@ -285,6 +287,7 @@ impl App {
             eprintln!("config kept its last working version: {warning}");
         }
         let config_stamp = Library::history_stamp(&library.root)?;
+        catalog.activities.warn_manual_pi_commands();
         // Presence belongs to live transports, never to a previous daemon run.
         catalog.clients.clear();
         let mut owners = HashMap::new();
@@ -553,7 +556,29 @@ impl App {
     }
 
     fn agent_signal(&mut self, session: u64, terminal: u64, signal: crate::agent::Signal) {
-        use crate::agent::Event;
+        use crate::agent::{Event, Signal};
+        let (provider, event) = match signal {
+            Signal::PiSession(report) => {
+                if let Some(place) = self.terminal_pane(session, terminal) {
+                    self.fire(
+                        activity::PI_EVENT,
+                        place,
+                        &[],
+                        Payload::PiSession {
+                            terminal,
+                            report: &report,
+                        },
+                    );
+                }
+                return;
+            }
+            Signal::Agent { provider, event } => (provider, event),
+        };
+        if !crate::agent::NAMES.contains(&provider.as_str())
+            && !self.catalog.activities.tracks_pi(&provider)
+        {
+            return;
+        }
         let Some(owner) = self.owners.get_mut(&session) else {
             return;
         };
@@ -564,7 +589,7 @@ impl App {
         {
             return;
         }
-        let agent = (!matches!(signal.event, Event::End)).then(|| signal.provider.to_string());
+        let agent = (!matches!(event, Event::End)).then(|| provider.clone());
         if let Err(e) = owner.agent(terminal, agent, &self.library) {
             self.broadcast(e);
             return;
@@ -573,7 +598,7 @@ impl App {
             error,
             user,
             answer,
-        } = signal.event
+        } = event
         {
             let clients = self
                 .catalog
@@ -582,17 +607,30 @@ impl App {
                 .map(|c| c.id)
                 .collect::<Vec<_>>();
             let alert = crate::notification::Alert {
-                title: format!(
-                    "{} · {}",
-                    signal.provider,
-                    if error { "Error" } else { "Info" }
-                ),
+                title: format!("{} · {}", provider, if error { "Error" } else { "Info" }),
                 error,
                 user: Some(user),
                 text: answer,
             };
             self.terminal_alert(session, terminal, alert, &clients);
         }
+    }
+
+    fn terminal_pane(&self, session: u64, terminal: u64) -> Option<Place> {
+        let state = &self.owners.get(&session)?.state;
+        let pane = state
+            .active_pane()
+            .filter(|p| p.terminal == terminal)
+            .or_else(|| {
+                state
+                    .windows()
+                    .flat_map(|w| &w.panes)
+                    .find(|p| p.terminal == terminal)
+            })?;
+        Some(Place {
+            session,
+            uid: pane.uid,
+        })
     }
 
     fn terminal_alert(
@@ -602,20 +640,8 @@ impl App {
         alert: crate::notification::Alert,
         clients: &[u64],
     ) {
-        let nui = self.projection(None);
-        let Some(s) = nui.sessions.iter().position(|s| s.id == session) else {
-            return;
-        };
-        let shows = |at: &Location| {
-            at.session == s && nui.pane(*at).is_some_and(|p| p.terminal == terminal)
-        };
-        if let Some(place) = nui
-            .active_location(s)
-            .filter(shows)
-            .or_else(|| nui.locations().into_iter().find(shows))
-            .and_then(|at| Place::at(&nui, Level::Pane, at))
-        {
-            self.fire("notice", place, clients, Some(&alert));
+        if let Some(place) = self.terminal_pane(session, terminal) {
+            self.fire("notice", place, clients, Payload::Notice(&alert));
         }
     }
 
@@ -670,7 +696,7 @@ impl App {
             let id = client.id;
             let alert = crate::notification::Alert::warning(&message);
             client.message = Some(message);
-            self.fire("notice", Place::default(), &[id], Some(&alert));
+            self.fire("notice", Place::default(), &[id], Payload::Notice(&alert));
         }
     }
 
@@ -791,13 +817,7 @@ impl App {
             .collect()
     }
 
-    fn fire(
-        &mut self,
-        event: &str,
-        place: Place,
-        clients: &[u64],
-        alert: Option<&crate::notification::Alert>,
-    ) {
+    fn fire(&mut self, event: &str, place: Place, clients: &[u64], payload: Payload<'_>) {
         let calls: Vec<_> = self
             .catalog
             .activities
@@ -806,7 +826,7 @@ impl App {
             .collect();
         for (name, body) in calls {
             match body {
-                crate::activity::Body::Script(path) => {
+                Body::Script(path) => {
                     let terminal = self
                         .owners
                         .get(&place.session)
@@ -818,13 +838,14 @@ impl App {
                                 .find(|p| p.uid == place.uid)
                         })
                         .map(|p| p.terminal);
-                    if let Err(error) = crate::activity::launch(
+                    if let Err(error) = activity::launch(
                         &path,
                         self.store.path(),
                         &self.library.root,
                         event,
                         place,
                         terminal,
+                        payload.pi_session(),
                     ) {
                         eprintln!("{error}");
                         for client in clients {
@@ -836,18 +857,28 @@ impl App {
                         }
                     }
                 }
-                crate::activity::Body::Builtin(kind) => match kind.as_str() {
+                Body::PiLastSession(commands) => {
+                    if let Payload::PiSession { terminal, report } = payload
+                        && commands.contains(&report.command)
+                        && let Some(owner) = self.owners.get_mut(&place.session)
+                        && let Err(error) =
+                            owner.fact(Fact::PiSession(terminal, report.clone()), &self.library)
+                    {
+                        eprintln!("warning: activity {name}: {error}");
+                    }
+                }
+                Body::Builtin(kind) => match kind.as_str() {
                     "notification" => {
                         for client in clients {
-                            let alert =
-                                alert
-                                    .cloned()
-                                    .unwrap_or_else(|| crate::notification::Alert {
-                                        title: name.clone(),
-                                        error: false,
-                                        user: None,
-                                        text: event.into(),
-                                    });
+                            let alert = match payload {
+                                Payload::Notice(alert) => alert.clone(),
+                                _ => crate::notification::Alert {
+                                    title: name.clone(),
+                                    error: false,
+                                    user: None,
+                                    text: event.into(),
+                                },
+                            };
                             self.outer
                                 .entry(*client)
                                 .or_default()
@@ -904,7 +935,7 @@ impl App {
         self.known_panes = current;
         let clients: Vec<_> = self.catalog.clients.iter().map(|c| c.id).collect();
         for place in added {
-            self.fire("pane-created", place, &clients, None);
+            self.fire("pane-created", place, &clients, Payload::None);
         }
     }
 
@@ -1481,6 +1512,18 @@ impl App {
                     self.dirty = true;
                     return Ok(());
                 }
+                if !was
+                    && let Some(outer) = self.outer.get_mut(&id)
+                    && let Some((_, session_id)) = outer
+                        .pi_badges
+                        .iter()
+                        .rev()
+                        .find(|(area, _)| area.contains(p))
+                {
+                    outer.bytes.extend(crate::visual::clipboard(session_id));
+                    self.dirty = true;
+                    return Ok(());
+                }
                 self.begin_drag(id, p, was);
             }
             Drag(Left) | Up(Left) if self.outer.get(&id).is_some_and(|o| o.resize.is_some()) => {
@@ -1978,7 +2021,7 @@ impl App {
                 .location()
                 .and_then(|a| Place::at(&next, Level::Pane, a))
             {
-                self.fire(event, place, &[client], None);
+                self.fire(event, place, &[client], Payload::None);
             }
             return Ok(());
         }
@@ -2451,6 +2494,9 @@ impl App {
         self.next_session = self
             .next_session
             .max(catalog.sessions.iter().copied().max().unwrap_or(0) + 1);
+        if self.catalog.activities != catalog.activities {
+            catalog.activities.warn_manual_pi_commands();
+        }
         self.catalog = catalog;
         let searches: Vec<_> = self
             .catalog
@@ -2789,6 +2835,7 @@ impl App {
                         Place::at(&nui, Level::Pane, shown.at).map(|p| (shown.area, p))
                     })
                     .collect();
+                outer.pi_badges.clear();
                 render.draw(|frame| {
                     let searching = c.pane_search.is_some() || outer.help.is_some();
                     if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {
@@ -2842,6 +2889,27 @@ impl App {
                         }
                         if panels.is_empty() && !searching && (outer.normal || outer.split_prefix) {
                             ui::mode(frame, &base, outer.split_prefix);
+                        }
+                        if !searching {
+                            let toast = outer.notices.current().map(|t| t.area(frame.area()));
+                            for shown in &scene.panes {
+                                if let Some(report) =
+                                    nui.pane(shown.at).and_then(|pane| pane.pi_session.as_ref())
+                                    && self.catalog.activities.tracks_pi(&report.command)
+                                    && let Some(hit) = ui::pi_session_badge(
+                                        frame,
+                                        shown.area,
+                                        report,
+                                        &base.theme,
+                                        |rect| {
+                                            !panels.iter().any(|(_, area)| area.intersects(rect))
+                                                && !toast.is_some_and(|area| area.intersects(rect))
+                                        },
+                                    )
+                                {
+                                    outer.pi_badges.push((hit, report.id.clone()));
+                                }
+                            }
                         }
                         outer.tab_tops.clear();
                         for (panel, area) in panels {

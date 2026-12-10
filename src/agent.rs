@@ -1,11 +1,36 @@
 //! A program adapter translates messages from its own terminal into typed facts/events.
 //! No adapter can choose a destination pane, run a command, or inject terminal escapes.
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PiSession {
+    pub command: String,
+    pub id: String,
+}
+
+impl PiSession {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !crate::decoration::valid_command(&self.command) {
+            return Err("invalid Pi command name");
+        }
+        let id = self.id.as_bytes();
+        if id.len() > 255
+            || !id.first().is_some_and(u8::is_ascii_alphanumeric)
+            || !id.last().is_some_and(u8::is_ascii_alphanumeric)
+            || !id
+                .iter()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
+        {
+            return Err("invalid Pi session identifier");
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Signal {
-    pub provider: &'static str,
-    pub event: Event,
+pub enum Signal {
+    Agent { provider: String, event: Event },
+    PiSession(PiSession),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -27,6 +52,10 @@ pub const EXTENSION_FILE: &str = ".pi-notify.ts";
 enum Message {
     Start,
     End,
+    #[serde(rename = "pi-session")]
+    PiSession {
+        id: String,
+    },
     Settled {
         error: bool,
         user: String,
@@ -47,7 +76,7 @@ while :; do
     dir=${{remaining%%:*}}
     dir=${{dir:-.}}
     real="$dir/$agent"
-    if [ ! -f "$dir/.pi-notify.ts" ] && [ -f "$real" ] && [ -x "$real" ]; then
+    if [ ! -f "$dir/.pi-notify.ts" ] && [ -f "$real" ] && [ -x "$real" ] && [ ! "$real" -ef "$0" ]; then
         break
     fi
     case "$remaining" in
@@ -68,6 +97,10 @@ for arg do
         --) break ;;
     esac
 done
+if [ ! -r "$extension" ]; then
+    printf '%s: warning: Pi adapter is not readable; running without it\n' "$agent" >&2
+    exec "$real" "$@"
+fi
 NUI_YALIJ_AGENT="$agent" exec "$real" -e "$extension" "$@"
 "#
     )
@@ -88,12 +121,23 @@ pub fn recognize(program: &str) -> Option<&'static str> {
     NAMES.into_iter().find(|known| *known == name)
 }
 
-pub fn read(provider: &[u8], data: &[u8]) -> Option<Signal> {
+pub fn read(provider: &[u8], data: &[u8]) -> Result<Signal, &'static str> {
     if data.len() > 4096 {
-        return None;
+        return Err("Pi adapter report is too large");
     }
-    let provider = NAMES.into_iter().find(|name| name.as_bytes() == provider)?;
-    let event = match serde_json::from_slice(data).ok()? {
+    let provider = std::str::from_utf8(provider)
+        .ok()
+        .filter(|name| crate::decoration::valid_command(name))
+        .ok_or("invalid Pi command name")?;
+    let event = match serde_json::from_slice(data).map_err(|_| "invalid Pi adapter report")? {
+        Message::PiSession { id } => {
+            let report = PiSession {
+                command: provider.into(),
+                id,
+            };
+            report.validate()?;
+            return Ok(Signal::PiSession(report));
+        }
         Message::Start => Event::Start,
         Message::End => Event::End,
         Message::Settled {
@@ -106,5 +150,42 @@ pub fn read(provider: &[u8], data: &[u8]) -> Option<Signal> {
             answer: excerpt(&answer),
         },
     };
-    Some(Signal { provider, event })
+    Ok(Signal::Agent {
+        provider: provider.into(),
+        event,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_reports_accept_an_identifier_not_a_path_or_terminal_string() {
+        let report = |provider: &[u8], id: &str| {
+            let message = serde_json::json!({ "event": "pi-session", "id": id });
+            read(provider, &serde_json::to_vec(&message).unwrap())
+        };
+        assert_eq!(
+            report(b"custom-pi", "test.01_abc-2"),
+            Ok(Signal::PiSession(PiSession {
+                command: "custom-pi".into(),
+                id: "test.01_abc-2".into(),
+            }))
+        );
+        for bad in [
+            "",
+            "-leading",
+            "leading-",
+            "space space",
+            "../path",
+            "control\x1b",
+            "🦀",
+        ] {
+            assert_eq!(report(b"pi", bad), Err("invalid Pi session identifier"));
+        }
+        assert!(report(b"pi", &"a".repeat(256)).is_err());
+        assert_eq!(report(b"pi;other", "abc"), Err("invalid Pi command name"));
+        assert!(read(b"pi", br#"{"event":"pi-session","id":9}"#).is_err());
+    }
 }

@@ -11,7 +11,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::container::Container;
+use crate::{agent::PiSession, container::Container};
 
 /// The layout strategy of a container unless set: its children one at a time.
 pub const DEFAULT_LAYOUT: &str = "tabs";
@@ -91,6 +91,9 @@ pub struct Pane {
     pub name: Option<String>,
     /// The id of a terminal of the session.
     pub terminal: u64,
+    /// The last resumable Pi session reported in this placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pi_session: Option<PiSession>,
 }
 
 /// Durable reference to one placement (window or pane), not its current indices or terminal.
@@ -276,6 +279,7 @@ pub enum Fact {
     /// The process runs with this pid, or doesn't run.
     Pid(u64, Option<u32>),
     Agent(u64, Option<String>),
+    PiSession(u64, PiSession),
     /// The process ended on its own with this code.
     Exited(u64, i32),
     /// The process could not start.
@@ -714,9 +718,8 @@ impl Nui {
         let id = self.next_terminal_id();
         let window = Window {
             panes: vec![Pane {
-                uid: 0,
-                name: None,
                 terminal: id,
+                ..Pane::default()
             }],
             ..Window::default()
         };
@@ -747,9 +750,9 @@ impl Nui {
         let id = self.next_terminal_id();
         let first = |level| Some(automatic(level, &[]));
         let pane = Pane {
-            uid: 0,
             name: first(Level::Pane),
             terminal: id,
+            ..Pane::default()
         };
         let window = Window {
             name: first(Level::Window),
@@ -968,6 +971,19 @@ impl Nui {
                     t.agent = agent;
                 }
             }
+            Fact::PiSession(id, report) => {
+                if let Some(session) = self.sessions.iter_mut().find(|s| s.terminal(id).is_some()) {
+                    for pane in session
+                        .workspaces
+                        .iter_mut()
+                        .flat_map(|w| &mut w.windows)
+                        .flat_map(|w| &mut w.panes)
+                        .filter(|p| p.terminal == id)
+                    {
+                        pane.pi_session = Some(report.clone());
+                    }
+                }
+            }
             Fact::Pid(id, pid) => {
                 if let Some(terminal) = self.terminal_mut(id) {
                     terminal.pid = pid;
@@ -1080,6 +1096,11 @@ impl Nui {
                     }
                     clamp(&mut window.active, window.panes.len());
                     window.settle_splits()?;
+                    for report in window.panes.iter().filter_map(|p| p.pi_session.as_ref()) {
+                        report
+                            .validate()
+                            .map_err(|error| format!("session {name}: {error}"))?;
+                    }
                     if let Some(pane) = window
                         .panes
                         .iter()
@@ -1197,9 +1218,8 @@ pub(crate) mod tests {
             .terminals
             .extend([Terminal::new(2, "top", None), Terminal::new(3, "vim", None)]);
         let pane = |terminal| Pane {
-            uid: 0,
-            name: None,
             terminal,
+            ..Pane::default()
         };
         session.workspaces[0].windows[0].panes.push(pane(1));
         session.workspaces[0].windows.push(Window {
