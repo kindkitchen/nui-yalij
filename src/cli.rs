@@ -41,7 +41,10 @@ commands:
   kill [--apply]     observe, or stop this catalog's servers and all its clients
   server             host the session servers in the foreground
   install [<version>] [--apply] install the latest/requested crate with Cargo
-  update [<version>] [--apply]  replace the managed binary; preserve data, stop old servers
+  update [<version>] [--apply] [--relaunch]
+                     replace the managed binary; stop old servers after install
+                     --relaunch: run inside a pane, restart only this catalog
+                     and reopen the initiating viewer; pane programs stop
   uninstall [--apply] wipe the managed binary and app data; remove is an alias
   help               show this help
   --version          show the executable version
@@ -83,6 +86,7 @@ pub struct Options {
     pub words: Vec<String>,
     pub repl: bool,
     pub apply: bool,
+    pub relaunch: bool,
 }
 
 fn home() -> PathBuf {
@@ -158,6 +162,7 @@ impl Options {
             words: Vec::new(),
             repl: false,
             apply: false,
+            relaunch: false,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -180,6 +185,7 @@ impl Options {
                 }
                 "--repl" if inline.is_none() => options.repl = true,
                 "--apply" if inline.is_none() => options.apply = true,
+                "--relaunch" if inline.is_none() => options.relaunch = true,
                 "-V" | "--version" => {
                     options.words = vec!["version".into()];
                     return Ok(options);
@@ -214,7 +220,11 @@ impl Options {
     }
 
     fn validate(&self) -> Result<(), String> {
-        let Some(command) = self.words.first().map(String::as_str) else {
+        let command = self.words.first().map(String::as_str);
+        if self.relaunch && command != Some("update") && !(self.repl && command.is_none()) {
+            return Err("--relaunch is only for update".into());
+        }
+        let Some(command) = command else {
             return Ok(());
         };
         if !COMMANDS.contains(&command) {
@@ -283,7 +293,7 @@ pub fn sessions(options: &Options) -> Result<Vec<Session>, String> {
 }
 
 /// The session and terminal of the pane this runs in, when inside this catalog.
-fn inside(options: &Options) -> Result<Option<(u64, u64)>, String> {
+pub(crate) fn inside(options: &Options) -> Result<Option<(u64, u64)>, String> {
     let inside = env::var_os("NUI_YALIJ_STATE").and_then(|path| absolute(Path::new(&path)).ok())
         == Some(options.state.clone());
     if !inside {
@@ -442,7 +452,7 @@ fn complete(options: &mut Options) -> Result<bool, String> {
     }
     options.validate()?;
     println!(
-        "nui-yalij --state {:?} --config {:?}{} {}{}",
+        "nui-yalij --state {:?} --config {:?}{} {}{}{}",
         options.state,
         options.config,
         options
@@ -463,9 +473,12 @@ fn complete(options: &mut Options) -> Result<bool, String> {
             " --apply"
         } else {
             ""
-        }
+        },
+        if options.relaunch { " --relaunch" } else { "" }
     );
-    if options.words[0] == "kill" {
+    if options.relaunch {
+        println!("Restarts this catalog after install; its running pane programs stop.");
+    } else if options.words[0] == "kill" {
         println!("Stops every session server and connected instance in this catalog.");
     } else if matches!(options.words[0].as_str(), "uninstall" | "remove") {
         println!("Permanently wipes the managed executable, configuration, sessions and app data.");
@@ -554,6 +567,10 @@ mod tests {
         assert!(parse(&["skill"]).is_ok());
         assert!(parse(&["skill", "extra"]).is_err());
         assert!(parse(&["--profile", "../escape"]).is_err());
+        assert!(parse(&["--relaunch"]).is_err());
+        assert!(parse(&["install", "--relaunch"]).is_err());
+        let update = parse(&["update", "0.13.2", "--apply", "--relaunch"]).unwrap();
+        assert!(update.relaunch && update.apply);
         let options = parse(&["kill", "--repl", "--apply", "--profile=work"]).unwrap();
         assert!(options.repl && options.apply);
         assert_eq!(options.profile.as_deref(), Some("work"));

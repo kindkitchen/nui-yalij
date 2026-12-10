@@ -156,6 +156,12 @@ fn lifecycle_observes_without_installing_stopping_or_deleting() {
     for command in ["update", "uninstall", "remove"] {
         assert!(home.ok(&[command]).contains("Observed only"));
     }
+    assert!(home.ok(&["update", "--relaunch"]).contains("Observed only"));
+    let outside = home
+        .command(&["update", "--apply", "--relaunch"])
+        .output()
+        .unwrap();
+    assert!(home.failed(outside).contains("inside a connected pane"));
     assert!(home.dir.join("cargo/bin/nui-yalij").exists());
     assert!(home.dir.join("config/nui-yalij/decoration.kdl").exists());
     assert!(!home.dir.join("cargo-calls").exists());

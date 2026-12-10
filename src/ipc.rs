@@ -82,6 +82,19 @@ pub enum Request {
     Kill {
         apply: bool,
     },
+    PrepareRelaunch {
+        from_session: u64,
+        terminal: u64,
+    },
+    /// Valid only on the control connection that prepared the relaunch.
+    Relaunch,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Relaunch {
+    pub binary: PathBuf,
+    pub session: String,
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,6 +110,9 @@ pub enum Response {
     /// alternate or main, before the drawing on it.
     Screen(bool),
     Result(Result<String, String>),
+    RelaunchReady(PathBuf),
+    /// Last message to the viewer, after the old server has saved and unlocked state.
+    Relaunch(Relaunch),
     Closed,
 }
 
@@ -381,7 +397,10 @@ impl Peer {
         });
         let writer_thread = thread::spawn(move || {
             for response in replies {
-                let closing = matches!(response, Response::Result(_) | Response::Closed);
+                let closing = matches!(
+                    response,
+                    Response::Result(_) | Response::Relaunch(_) | Response::Closed
+                );
                 if send(&mut writer, &response).is_err() || closing {
                     break;
                 }
@@ -401,8 +420,8 @@ impl Peer {
         self.outgoing.try_send(response).is_ok()
     }
 
-    pub fn finish(&mut self) {
-        if !self.send(Response::Closed) {
+    pub fn finish(&mut self, response: Response) {
+        if !self.send(response) {
             let _ = self.socket.shutdown(Shutdown::Both);
         }
         if let Some(writer) = self.writer.take() {

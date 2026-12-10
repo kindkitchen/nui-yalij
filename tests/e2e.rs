@@ -43,15 +43,20 @@ const HISTORY: usize = 1000;
 struct Home {
     dir: PathBuf,
     shell: String,
+    env_overrides: Vec<(&'static str, String)>,
 }
 impl Home {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("nui-e2e-{name}-{}", std::process::id()));
+        Self::under(&std::env::temp_dir(), name)
+    }
+    fn under(parent: &Path, name: &str) -> Self {
+        let dir = parent.join(format!("nui-e2e-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         Home {
             dir: dir.canonicalize().unwrap(),
             shell: "/bin/sh".into(),
+            env_overrides: Vec::new(),
         }
     }
     fn global(&self) -> PathBuf {
@@ -74,7 +79,7 @@ impl Home {
         fs::write(path, text).unwrap();
     }
     fn env(&self) -> Vec<(&'static str, String)> {
-        vec![
+        let mut env = vec![
             ("SHELL", self.shell.clone()),
             // Never pick up commands belonging to the developer's parent session.
             ("PATH", "/usr/bin:/bin:/usr/sbin:/sbin".into()),
@@ -92,7 +97,9 @@ impl Home {
                 "XDG_STATE_HOME",
                 self.dir.join("xdg-state").display().to_string(),
             ),
-        ]
+        ];
+        env.extend_from_slice(&self.env_overrides);
+        env
     }
     fn command(&self, args: &[&str]) -> Output {
         Command::new(BIN)
@@ -381,6 +388,145 @@ impl Drop for Tui {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn update_from_a_pane_verifies_install_then_relaunches_its_viewer() {
+    // The global update path scans runtime directories. Isolate both locations,
+    // and share them with another catalog to prove this update leaves it alone.
+    let mut home = Home::under(Path::new("/tmp"), "pane-update");
+    let runtime = home.dir.join("run").display().to_string();
+    let mut unrelated = Home::new("update-unrelated");
+    unrelated.env_overrides = vec![
+        ("XDG_RUNTIME_DIR", runtime.clone()),
+        ("TMPDIR", runtime.clone()),
+    ];
+    let install = home.dir.join("install");
+    home.env_overrides = vec![
+        ("XDG_RUNTIME_DIR", runtime.clone()),
+        ("TMPDIR", runtime),
+        ("CARGO_INSTALL_ROOT", install.display().to_string()),
+        (
+            "PATH",
+            format!(
+                "{}:{}:/usr/bin:/bin:/usr/sbin:/sbin",
+                home.dir.join("tools").display(),
+                install.join("bin").display()
+            ),
+        ),
+    ];
+    let installed = install.join("bin/nui-yalij");
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::copy(BIN, &installed).unwrap();
+    fs::copy(BIN, home.dir.join("engine")).unwrap();
+    let updated = home.dir.join("updated");
+    home.write(
+        &updated,
+        r#"#!/bin/sh
+[ "$1" = --version ] || printf '%s\n' "$*" >> "$HOME/relaunch-calls"
+exec "$HOME/engine" "$@"
+"#,
+    );
+    let bad_update = home.dir.join("bad-update");
+    home.write(&bad_update, "#!/bin/sh\nprintf 'nui-yalij 0.0.0\\n'\n");
+    let cargo = home.dir.join("tools/cargo");
+    home.write(
+        &cargo,
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/install-calls"
+[ "$1" = install ] || exit 8
+case "$FAIL_UPDATE" in
+    install) exit 7 ;;
+    verify) replacement=bad-update ;;
+    *)
+        until [ -e "$HOME/finish-install" ]; do sleep 0.05; done
+        replacement=updated
+        ;;
+esac
+cp "$HOME/$replacement" "$CARGO_INSTALL_ROOT/bin/replacement" || exit 9
+mv "$CARGO_INSTALL_ROOT/bin/replacement" "$CARGO_INSTALL_ROOT/bin/nui-yalij"
+"#,
+    );
+    for path in [updated, bad_update, cargo] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    home.write(
+        &home.config().join("profiles/work.kdl"),
+        "theme accent=green\n",
+    );
+    let mut other_catalog = Tui::start(&unrelated, &[]);
+    other_catalog.prompt();
+    let other_pid = unrelated.pid(1, 1).unwrap();
+    let mut other_viewer = Tui::start(&home, &[]);
+    other_viewer.prompt();
+    let mut viewer = Tui::start(&home, &["--profile", "work", "attach", "selected"]);
+    viewer.prompt();
+    let old_pid = home.pid(2, 1).unwrap();
+    other_viewer.send("nui-yalij attach selected\r");
+    home.wait("second viewer attached to selected", || {
+        home.ok(&["list"])
+            .lines()
+            .any(|line| line.starts_with("selected ") && line.ends_with("clients: 2"))
+    });
+
+    viewer.send("FAIL_UPDATE=install nui-yalij update --apply --relaunch\r");
+    viewer.text_is("cargo install failed");
+    assert_eq!(home.pid(2, 1), Some(old_pid));
+    let version = env!("CARGO_PKG_VERSION");
+    viewer.send(&format!(
+        "FAIL_UPDATE=verify nui-yalij update {version} --apply --relaunch\r"
+    ));
+    viewer.text_is("installer did not produce");
+    assert_eq!(home.pid(2, 1), Some(old_pid));
+    assert!(!home.dir.join("relaunch-calls").exists());
+
+    // Invoke the old runnable copy after the deliberately bad install.
+    viewer.send(&format!(
+        "\"$HOME/engine\" update {version} --apply --relaunch\r"
+    ));
+    home.wait("successful installation is underway", || {
+        fs::read_to_string(home.dir.join("install-calls"))
+            .is_ok_and(|text| text.lines().count() == 3)
+    });
+    // Someone else can type into the same terminal while Cargo runs.
+    other_viewer.send("\r");
+    home.write(&home.dir.join("finish-install"), "ready");
+    other_viewer.exited();
+    home.wait(
+        "the initiating viewer has a new pane in the same profile and session",
+        || {
+            home.pid(2, 1).is_some_and(|pid| pid != old_pid)
+                && fs::read_to_string(home.global())
+                    .is_ok_and(|text| text.contains("session=2 profile=work"))
+        },
+    );
+    viewer.send("printf 'after-relaunch-%d\\n' 42\r");
+    viewer.text_is("after-relaunch-42");
+    let calls = fs::read_to_string(home.dir.join("relaunch-calls")).unwrap();
+    assert!(calls.contains("--profile work attach selected"), "{calls}");
+    let new_pid = home.pid(2, 1).unwrap();
+    viewer.send("nui-yalij update --apply --relaunch\r");
+    home.wait("latest update also restarts and reattaches", || {
+        home.pid(2, 1).is_some_and(|pid| pid != new_pid)
+            && fs::read_to_string(home.global())
+                .is_ok_and(|text| text.contains("session=2 profile=work"))
+    });
+    viewer.send("printf 'after-latest-%d\\n' 42\r");
+    viewer.text_is("after-latest-42");
+    let installs = fs::read_to_string(home.dir.join("install-calls")).unwrap();
+    let pinned = installs.lines().nth(2).unwrap();
+    assert!(
+        pinned.contains(&format!(" --version {version} ")),
+        "{pinned}"
+    );
+    let latest = installs.lines().last().unwrap();
+    assert!(
+        latest.contains(" --force ") && !latest.contains(" --version "),
+        "{latest}"
+    );
+    assert_eq!(unrelated.pid(1, 1), Some(other_pid));
+    other_catalog.send("printf 'still-running-%d\\n' 42\r");
+    other_catalog.text_is("still-running-42");
 }
 
 #[test]

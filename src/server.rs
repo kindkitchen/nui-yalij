@@ -55,7 +55,7 @@ pub fn serve(state: PathBuf, config: PathBuf, legacy: Option<PathBuf>) -> Result
     ipc::prepare_socket(&socket)?;
     let listener =
         UnixListener::bind(&socket).map_err(|error| format!("{}: {error}", socket.display()))?;
-    let _socket = SocketFile(socket.clone());
+    let socket_file = SocketFile(socket.clone());
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
         .map_err(|error| error.to_string())?;
     listener
@@ -113,7 +113,15 @@ pub fn serve(state: PathBuf, config: PathBuf, legacy: Option<PathBuf>) -> Result
         }
         Ok(())
     })();
+    let relaunch = app.take_relaunch();
     app.shutdown();
+    drop(listener);
+    // Unlink our socket before releasing the lock (which permits a new bind).
+    drop(socket_file);
+    drop(app);
+    if let Some((mut viewer, relaunch)) = relaunch {
+        viewer.finish(ipc::Response::Relaunch(relaunch));
+    }
     result
 }
 

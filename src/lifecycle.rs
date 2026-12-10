@@ -44,6 +44,10 @@ fn root(home: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+pub fn managed_binary() -> Result<PathBuf, String> {
+    Ok(root(&home()?)?.join("bin").join(NAME))
+}
+
 fn runtime_dirs() -> Result<Vec<PathBuf>, String> {
     // The current XDG location and the fallback used without XDG_RUNTIME_DIR.
     let suffix = format!("{NAME}-{}", unsafe { libc::geteuid() });
@@ -242,7 +246,11 @@ pub fn run(command: &str, options: &cli::Options) -> Result<(), String> {
             version.map_or("latest", String::as_str),
             root.display()
         );
-        if command == "update" {
+        if options.relaunch {
+            println!(
+                "Restart this catalog and reopen the initiating viewer after install; running pane programs stop."
+            );
+        } else if command == "update" {
             println!(
                 "Stop old servers after successful replacement; preserve all configuration and state."
             );
@@ -252,9 +260,21 @@ pub fn run(command: &str, options: &cli::Options) -> Result<(), String> {
         println!("Observed only; add --apply to make these changes.");
         return Ok(());
     }
-    if env::var_os("NUI_YALIJ_STATE").is_some() {
-        return Err("run lifecycle operations outside nui-yalij panes".into());
-    }
+    let relaunch = if options.relaunch {
+        let (session, terminal) = cli::inside(options)?
+            .ok_or("update --relaunch must run inside a connected pane of this catalog")?;
+        Some(client::prepare_relaunch(
+            &options.state,
+            &binary,
+            session,
+            terminal,
+        )?)
+    } else {
+        if env::var_os("NUI_YALIJ_STATE").is_some() {
+            return Err("run lifecycle operations outside nui-yalij panes (or use update --apply --relaunch)".into());
+        }
+        None
+    };
     if uninstall {
         stop(&dirs)?;
         if registered(&root) {
@@ -288,10 +308,16 @@ pub fn run(command: &str, options: &cli::Options) -> Result<(), String> {
         {
             return Err("installer did not produce the requested runnable nui-yalij binary".into());
         }
-        if command == "update" {
-            stop(&dirs)?;
+        if let Some(stream) = relaunch {
+            println!("{} installed; relaunching this catalog.", actual.trim());
+            client::control(stream, ipc::Request::Relaunch)
+                .map_err(|error| format!("binary installed, but relaunch failed: {error}"))?;
+        } else {
+            if command == "update" {
+                stop(&dirs)?;
+            }
+            println!("{} installed at {}", actual.trim(), binary.display());
         }
-        println!("{} installed at {}", actual.trim(), binary.display());
     }
     Ok(())
 }

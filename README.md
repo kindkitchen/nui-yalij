@@ -42,10 +42,24 @@ nui-yalij uninstall               # List everything that will be wiped
 nui-yalij uninstall --apply       # Stop servers, remove the binary and wipe data
 ```
 
-Run these **outside nui-yalij panes**. Update uses `cargo install --locked --force`;
-it verifies the replacement before stopping old servers. Failed installation
-leaves the old servers running. Configuration and persisted session structure
-stay; running programs stop, and the next attachment starts the new server.
+Run these **outside nui-yalij panes**, unless using `update --relaunch` below.
+Update uses `cargo install --locked --force` and checks the replacement before
+stopping servers. A failed install or verification leaves them running.
+Configuration and saved session layout stay; running programs stop.
+
+To update **from a pane** and reopen the same viewer in place:
+
+```nu
+nui-yalij update --apply --relaunch          # Install the latest release
+nui-yalij update 0.13.2 --apply --relaunch   # Install a specific release
+```
+
+This restarts only the current catalog. It stops its running pane programs
+and disconnects its other viewers. The initiating viewer reopens in the same
+outer terminal with its session and profile. Other catalogs keep running.
+The pane and server must use the same Cargo install root. Leave off `--apply`
+to preview. If your running release predates `--relaunch`, update from outside once.
+
 Client and server must use the same release. If you rebuild or install by
 hand, stop the old coordinator with `nui-yalij kill --apply` before attaching
 with the new binary. Use the same `--state` if you set one. This stops running

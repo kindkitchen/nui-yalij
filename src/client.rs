@@ -148,14 +148,37 @@ pub fn start(options: &Options) -> Result<UnixStream, String> {
     }
 }
 
+fn exchange(stream: &mut UnixStream, request: Request) -> io::Result<Response> {
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    ipc::send(stream, &request)?;
+    ipc::receive(stream)
+}
+
 pub fn control(mut stream: UnixStream, request: Request) -> Result<String, String> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|error| error.to_string())?;
-    ipc::send(&mut stream, &request).map_err(|error| error.to_string())?;
-    match ipc::receive(&mut stream).map_err(|error| error.to_string())? {
+    match exchange(&mut stream, request).map_err(|error| error.to_string())? {
         Response::Result(result) => result,
         _ => Err("unexpected server response".into()),
+    }
+}
+
+/// Keep this connection open while Cargo runs, so the final request reaches
+/// the same coordinator and cannot be redirected to a different viewer.
+pub fn prepare_relaunch(
+    state: &Path,
+    binary: &Path,
+    from_session: u64,
+    terminal: u64,
+) -> Result<UnixStream, String> {
+    let mut stream =
+        connect(state).map_err(|error| format!("cannot reach this catalog: {error}"))?;
+    match exchange(&mut stream, Request::PrepareRelaunch { from_session, terminal }) {
+        Ok(Response::RelaunchReady(path)) if path == binary => Ok(stream),
+        Ok(Response::RelaunchReady(path)) => Err(format!(
+            "the server uses {} but this pane would install {}; use the same Cargo install root",
+            path.display(), binary.display(),
+        )),
+        Ok(Response::Result(Err(error))) => Err(error),
+        _ => Err("the running server could not prepare a relaunch; if it is older, update from outside first".into()),
     }
 }
 
@@ -379,7 +402,7 @@ pub fn attach(
             ipc::RELEASE
         ));
     }
-    let _guard = TerminalGuard::enter(rows)?;
+    let guard = TerminalGuard::enter(rows)?;
     crate::server::signals();
     let resized = resizes()?;
     let input = stream.try_clone().map_err(|error| error.to_string())?;
@@ -412,9 +435,30 @@ pub fn attach(
                     });
                 }
             }
+            Ok(Response::Relaunch(relaunch)) => {
+                drop(guard);
+                return restart(options, relaunch);
+            }
             Ok(Response::Closed) | Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Ok(Response::Result(Err(error))) => return Err(error),
             _ => {}
         }
     }
+}
+
+fn restart(options: &Options, relaunch: ipc::Relaunch) -> Result<(), String> {
+    let mut command = Command::new(&relaunch.binary);
+    command
+        .arg("--state")
+        .arg(&options.state)
+        .arg("--config")
+        .arg(&options.config);
+    if let Some(profile) = relaunch.profile {
+        command.args(["--profile", &profile]);
+    }
+    let error = command.args(["attach", &relaunch.session]).exec();
+    Err(format!(
+        "cannot relaunch {}: {error}",
+        relaunch.binary.display()
+    ))
 }

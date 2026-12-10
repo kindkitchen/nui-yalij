@@ -318,5 +318,9 @@ functions and absolute paths can bypass them.
 
 Do not install/update/uninstall, publish, stop servers, or rewrite session state
 unless explicitly requested. Lifecycle commands observe without `--apply`, but
-`uninstall --apply` is destructive. `reload` changes every connected viewer's
+`uninstall --apply` is destructive. `update [version] --apply --relaunch` can
+run inside a connected pane. It installs and verifies the new binary first.
+It then restarts only that catalog and reopens the initiating viewer in place.
+Running programs in that catalog stop, and its other viewers disconnect.
+`reload` changes every connected viewer's
 static config snapshot; confirm that effect before running it.

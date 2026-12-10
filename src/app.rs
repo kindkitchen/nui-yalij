@@ -66,6 +66,8 @@ pub struct App {
     peers: HashMap<u64, Peer>,
     views: HashMap<(u64, u64), Plugins>,
     last_input: HashMap<(u64, u64), u64>,
+    pending_relaunch: Option<PendingRelaunch>,
+    relaunch: Option<(u64, ipc::Relaunch)>,
     /// The terminals around connected clients, as far as programs reach them.
     outer: HashMap<u64, Outer>,
     /// Private settings editors use runtime owner 0, outside of all sessions.
@@ -83,6 +85,13 @@ pub struct App {
     next_session: u64,
     dirty: bool,
     pub quit: bool,
+}
+
+/// Tie the update to the original viewer and to one live control connection.
+struct PendingRelaunch {
+    requester: u64,
+    viewer: u64,
+    binary: PathBuf,
 }
 
 /// The terminal around a client, as far as programs reach it.
@@ -324,6 +333,8 @@ impl App {
             peers: HashMap::new(),
             views: HashMap::new(),
             last_input: HashMap::new(),
+            pending_relaunch: None,
+            relaunch: None,
             outer: HashMap::new(),
             shells,
             next_shell: 1,
@@ -437,6 +448,13 @@ impl App {
     }
 
     pub fn disconnect(&mut self, id: u64) {
+        if self
+            .pending_relaunch
+            .as_ref()
+            .is_some_and(|update| update.requester == id)
+        {
+            self.pending_relaunch = None;
+        }
         self.peers.remove(&id);
         self.catalog.clients.retain(|client| client.id != id);
         self.views.retain(|(client, _), _| *client != id);
@@ -1286,6 +1304,63 @@ impl App {
                 self.apply_configuration(pending, true)?;
                 self.reply(id, Response::Result(Ok("decoration reloaded".into())));
                 self.dirty = true;
+            }
+            Request::PrepareRelaunch {
+                from_session,
+                terminal,
+            } => {
+                if self.catalog.client(id).is_some() {
+                    return Err("relaunch must be requested from a pane".into());
+                }
+                if self.pending_relaunch.is_some() {
+                    return Err("another update is in progress in this catalog".into());
+                }
+                let viewer = self.typist(from_session, terminal).ok_or(
+                    "no connected instance typed into this terminal; run the update from a connected pane",
+                )?;
+                let binary = crate::lifecycle::managed_binary()?;
+                self.pending_relaunch = Some(PendingRelaunch {
+                    requester: id,
+                    viewer,
+                    binary: binary.clone(),
+                });
+                self.reply(id, Response::RelaunchReady(binary));
+            }
+            Request::Relaunch => {
+                let plan = self
+                    .pending_relaunch
+                    .as_ref()
+                    .filter(|plan| plan.requester == id)
+                    .ok_or("relaunch was not prepared on this connection")?;
+                let client = self
+                    .catalog
+                    .client(plan.viewer)
+                    .ok_or("the initiating viewer disconnected")?;
+                let session = self
+                    .owners
+                    .get(&client.session)
+                    .ok_or("session is gone")?
+                    .state
+                    .name
+                    .clone();
+                if session.starts_with('-') {
+                    return Err(
+                        "cannot reattach to a session whose name looks like an option".into(),
+                    );
+                }
+                if !plan.binary.is_file() {
+                    return Err("could not find the installed binary for relaunch".into());
+                }
+                self.relaunch = Some((
+                    plan.viewer,
+                    ipc::Relaunch {
+                        binary: plan.binary.clone(),
+                        session,
+                        profile: client.profile.clone(),
+                    },
+                ));
+                self.reply(id, Response::Result(Ok(String::new())));
+                self.quit = true;
             }
             Request::Kill { apply } => {
                 let text = if apply {
@@ -3213,6 +3288,11 @@ impl App {
         describe(&self.projection(None).sessions, &self.catalog.clients)
     }
 
+    pub fn take_relaunch(&mut self) -> Option<(Peer, ipc::Relaunch)> {
+        let (viewer, relaunch) = self.relaunch.take()?;
+        Some((self.peers.remove(&viewer)?, relaunch))
+    }
+
     pub fn shutdown(&mut self) {
         self.shells.shutdown();
         for owner in self.owners.values_mut() {
@@ -3221,7 +3301,7 @@ impl App {
         self.catalog.clients.clear();
         self.persist();
         for peer in self.peers.values_mut() {
-            peer.finish();
+            peer.finish(Response::Closed);
         }
     }
 }
