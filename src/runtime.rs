@@ -50,6 +50,39 @@ const SYNC: Duration = Duration::from_millis(200);
 const HOLD: usize = 4 << 20;
 const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 const SYNC_END: &[u8] = b"\x1b[?2026l";
+
+// Nushell startup can prepend user directories. Run this after its config,
+// before the first prompt, without sourcing or replacing any user files.
+const NUSHELL_PATH: &str = r#"
+if ($env.NUI_YALIJ_PI_EXTENSION? | is-not-empty) {
+    let bin = ($env.NUI_YALIJ_PI_EXTENSION | path dirname)
+    let path = ($env.PATH? | default [])
+    let entries = if ($path | describe) == 'string' { $path | split row ':' } else { $path }
+    $env.PATH = ($entries | where {|entry| $entry != $bin } | prepend $bin)
+}
+"#;
+
+fn interactive_nushell(terminal: &Terminal) -> bool {
+    if Path::new(&terminal.command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        != Some("nu")
+    {
+        return false;
+    }
+    let mut args = terminal.args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-i" | "--interactive" | "-l" | "--login" | "-n" | "--no-config-file"
+            | "--no-history" | "--no-std-lib" => {}
+            "--config" | "--env-config" | "--config-home" if args.next().is_some() => {}
+            // Do not turn scripts or command invocations into interactive shells.
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// How long progress shows without news of it, as terminals forget it.
 pub const PROGRESS: Duration = Duration::from_secs(15);
 /// The longest text passed on: a notification, a copy to the clipboard.
@@ -242,6 +275,9 @@ impl Runtime {
             command.env_remove("NUI_YALIJ_CONFIG");
         }
         if let Some(bin) = &self.bin {
+            if interactive_nushell(terminal) {
+                command.args(["--execute", NUSHELL_PATH]);
+            }
             command.env(
                 "NUI_YALIJ_PI_EXTENSION",
                 bin.join(crate::agent::EXTENSION_FILE),

@@ -301,6 +301,7 @@ impl App {
                     events.clone(),
                     &shell,
                     &library,
+                    &catalog.activities,
                 )?,
             );
         }
@@ -421,6 +422,7 @@ impl App {
             self.events.clone(),
             &self.shell,
             &self.library,
+            &self.catalog.activities,
         )?;
         let id = owner.state.id;
         self.catalog.sessions.push(id);
@@ -756,6 +758,7 @@ impl App {
                         self.events.clone(),
                         &self.shell,
                         &self.library,
+                        &self.catalog.activities,
                     )?;
                     self.owners.insert(session.id, owner);
                 }
@@ -859,7 +862,7 @@ impl App {
                 }
                 Body::PiLastSession(commands) => {
                     if let Payload::PiSession { terminal, report } = payload
-                        && commands.contains(&report.command)
+                        && commands.contains_key(&report.command)
                         && let Some(owner) = self.owners.get_mut(&place.session)
                         && let Err(error) =
                             owner.fact(Fact::PiSession(terminal, report.clone()), &self.library)
@@ -1337,7 +1340,7 @@ impl App {
         self.library = library;
         self.views.clear();
         for owner in self.owners.values_mut() {
-            owner.write_commands(&self.library);
+            owner.write_commands(&self.library, &self.catalog.activities);
         }
         for warning in warnings {
             self.broadcast(warning);
@@ -1362,7 +1365,7 @@ impl App {
             match owner.poll_decoration(&self.library, &self.shell) {
                 Ok(true) => {
                     self.views.retain(|(_, session), _| session != id);
-                    owner.write_commands(&self.library);
+                    owner.write_commands(&self.library, &self.catalog.activities);
                     self.dirty = true;
                 }
                 Ok(false) => {}
@@ -2447,6 +2450,7 @@ impl App {
                         self.events.clone(),
                         &self.shell,
                         &self.library,
+                        &catalog.activities,
                     )?,
                 );
             }
@@ -2496,6 +2500,11 @@ impl App {
             .max(catalog.sessions.iter().copied().max().unwrap_or(0) + 1);
         if self.catalog.activities != catalog.activities {
             catalog.activities.warn_manual_pi_commands();
+            if self.catalog.activities.pi_launchers() != catalog.activities.pi_launchers() {
+                for owner in self.owners.values_mut() {
+                    owner.write_commands(&self.library, &catalog.activities);
+                }
+            }
         }
         self.catalog = catalog;
         let searches: Vec<_> = self

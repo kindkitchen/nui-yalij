@@ -17,7 +17,8 @@ use ::kdl::KdlNode;
 pub enum Body {
     Builtin(String),
     Script(String),
-    PiLastSession(BTreeSet<String>),
+    // The value opts a command into the bundled Pi adapter.
+    PiLastSession(BTreeMap<String, bool>),
 }
 
 #[derive(Clone, Copy)]
@@ -95,13 +96,13 @@ impl Activities {
     fn add_pi_default(&mut self) {
         self.definitions.insert(
             PI_ACTIVITY.into(),
-            Body::PiLastSession(BTreeSet::from(["pi".into()])),
+            Body::PiLastSession(BTreeMap::from([("pi".into(), false)])),
         );
         self.routes
             .insert(PI_EVENT.into(), vec![PI_ACTIVITY.into()]);
     }
 
-    fn pi_commands(&self) -> impl Iterator<Item = &str> {
+    fn pi_commands(&self) -> impl Iterator<Item = (&str, bool)> {
         self.handlers(PI_EVENT).flat_map(|(_, body)| {
             match body {
                 Body::PiLastSession(commands) => Some(commands),
@@ -109,19 +110,33 @@ impl Activities {
             }
             .into_iter()
             .flatten()
-            .map(String::as_str)
+            .map(|(name, &wrap)| (name.as_str(), wrap))
         })
     }
 
     pub fn tracks_pi(&self, command: &str) -> bool {
-        self.pi_commands().any(|name| name == command)
+        self.pi_commands().any(|(name, _)| name == command)
     }
 
-    /// Do not wrap or probe an arbitrary program. A custom wrapper can load
-    /// the adapter itself, with its own NUI_YALIJ_AGENT value.
+    pub fn pi_launchers(&self) -> BTreeSet<&str> {
+        crate::agent::NAMES
+            .into_iter()
+            .chain(
+                self.pi_commands()
+                    .filter_map(|(name, wrap)| wrap.then_some(name)),
+            )
+            .collect()
+    }
+
+    /// A command that doesn't opt in can still report with its own adapter.
     pub fn warn_manual_pi_commands(&self) {
-        for command in self.pi_commands().collect::<BTreeSet<_>>() {
-            if !crate::agent::NAMES.contains(&command) {
+        let launchers = self.pi_launchers();
+        for command in self
+            .pi_commands()
+            .map(|(name, _)| name)
+            .collect::<BTreeSet<_>>()
+        {
+            if !launchers.contains(command) {
                 eprintln!(
                     "warning: activity {PI_BUILTIN}: {command} has no automatic Pi adapter; \
                      leaving the command unchanged"
@@ -159,11 +174,20 @@ impl Activities {
             let definition = match body {
                 Body::Builtin(s) => definition.prop("builtin", s.as_str()),
                 Body::Script(s) => definition.prop("script", s.as_str()),
-                Body::PiLastSession(commands) => commands
-                    .iter()
-                    .fold(definition.prop("builtin", PI_BUILTIN), |n, command| {
-                        n.child(node("command").arg(command.as_str()).0)
-                    }),
+                Body::PiLastSession(commands) => commands.iter().fold(
+                    definition.prop("builtin", PI_BUILTIN),
+                    |n, (name, &wrap)| {
+                        let command = node("command").arg(name.as_str());
+                        n.child(
+                            if wrap {
+                                command.prop("adapter", "pi")
+                            } else {
+                                command
+                            }
+                            .0,
+                        )
+                    },
+                ),
             };
             block = block.child(definition.0);
         }
@@ -193,18 +217,27 @@ impl Activities {
                 check(child, "activity", &["builtin", "script"], commands, 1)?;
                 let body = match (builtin, script) {
                     (Some(PI_BUILTIN), None) if child.get("script").is_none() => {
-                        let mut commands = BTreeSet::new();
+                        let mut commands = BTreeMap::new();
                         for command in children(child) {
-                            check(command, "command", &[], &[], 1)?;
-                            let command = arg(command)?;
-                            if !valid_command(command) || !commands.insert(command.to_string()) {
+                            check(command, "command", &["adapter"], &[], 1)?;
+                            let executable = arg(command)?;
+                            let wrap = match command.get("adapter") {
+                                None => false,
+                                Some(value) if value.as_string() == Some("pi") => true,
+                                Some(_) => {
+                                    return Err(format!("activity {name}: adapter must be pi"));
+                                }
+                            };
+                            if !valid_command(executable)
+                                || commands.insert(executable.to_string(), wrap).is_some()
+                            {
                                 return Err(format!(
                                     "activity {name}: invalid or duplicate command name"
                                 ));
                             }
                         }
                         if commands.is_empty() {
-                            commands.insert("pi".into());
+                            commands.insert("pi".into(), false);
                         }
                         Body::PiLastSession(commands)
                     }
@@ -352,14 +385,24 @@ mod tests {
 
     #[test]
     fn pi_commands_are_literal_and_belong_to_the_activity() {
-        let text = "activities { activity Track builtin=pi-last-session-by-pane { command pi; command noopi }; on pi-session { run Track } }";
+        let text = "activities { activity Track builtin=pi-last-session-by-pane { command pi; command manual; command work-pi adapter=pi }; on pi-session { run Track } }";
         let decode = |text: &str| Activities::decode(&text.parse().unwrap());
         let a = decode(text).unwrap();
-        assert!(a.tracks_pi("noopi"));
+        assert!(a.tracks_pi("manual"));
+        assert!(a.tracks_pi("work-pi"));
         assert!(!a.tracks_pi("other"));
+        assert!(!a.pi_launchers().contains("manual"));
+        assert!(a.pi_launchers().contains("work-pi"));
+        let inactive = decode(&text.replace("; on pi-session { run Track }", "")).unwrap();
+        assert!(!inactive.pi_launchers().contains("work-pi"));
         assert_eq!(Activities::decode(&a.encode()).unwrap(), a);
         for bad in ["../path", "-h", "pi -e", "$HOME"] {
-            assert!(decode(&text.replace("command noopi", &format!("command \"{bad}\""))).is_err());
+            assert!(
+                decode(&text.replace("command manual", &format!("command \"{bad}\""))).is_err()
+            );
+        }
+        for bad in ["unknown", "#true"] {
+            assert!(decode(&text.replace("adapter=pi", &format!("adapter={bad}"))).is_err());
         }
     }
 }

@@ -2990,6 +2990,76 @@ exit 7
 }
 
 #[test]
+fn declared_pi_launcher_works_after_nushell_startup_reorders_path() {
+    let Ok(nu) = Command::new("nu")
+        .args(["--no-config-file", "-c", "$nu.current-exe"])
+        .output()
+    else {
+        eprintln!("Nushell not installed; skipping Nushell launcher test");
+        return;
+    };
+    assert!(
+        nu.status.success(),
+        "{}",
+        String::from_utf8_lossy(&nu.stderr)
+    );
+    let mut home = Home::new("declared-pi");
+    home.shell = String::from_utf8(nu.stdout).unwrap().trim().into();
+    home.write(
+        &home.dir.join("xdg-config/nushell/config.nu"),
+        r#"$env.PATH = ($env.PATH | prepend ($env.HOME | path join agents))
+$env.config.show_banner = false
+$env.PROMPT_COMMAND = {|| 'nu-fixture> ' }
+"#,
+    );
+    let path = home.dir.join("agents/work-pi");
+    home.write(
+        &path,
+        r#"#!/bin/sh
+if [ "$1" != "-e" ]; then
+    printf 'without-adapter\n'
+    exit 0
+fi
+[ "$2" = "$NUI_YALIJ_PI_EXTENSION" ] && [ -r "$2" ] && [ "$NUI_YALIJ_AGENT" = work-pi ] || exit 1
+printf '\033]777;nui-agent;work-pi;{"event":"pi-session","id":"fixture-123456"}\007'
+"#,
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut tui = Tui::start(&home, &[]);
+    tui.text_is("nu-fixture>");
+    tui.send("work-pi\r");
+    tui.text_is("without-adapter");
+    assert!(!home.read(1).contains("pi-session="));
+
+    let global = fs::read_to_string(home.global()).unwrap();
+    assert!(global.contains("command pi\n"), "{global}");
+    home.write(
+        &home.global(),
+        &global.replace(
+            "command pi\n",
+            "command pi\n        command work-pi adapter=pi\n",
+        ),
+    );
+    let launcher = home.session(1).with_file_name("bin").join("work-pi");
+    home.wait(
+        "catalog edit generates a launcher in the running session",
+        || launcher.is_file(),
+    );
+    tui.send("work-pi\r");
+    tui.text_is("[work-pi:…123456]");
+    assert!(home.read(1).contains("pi-command=work-pi"));
+
+    home.write(&home.global(), &global);
+    home.wait("removing the declaration removes the launcher", || {
+        !launcher.exists()
+    });
+    tui.wait("removing the declaration hides the label", |t| {
+        !t.text().contains("[work-pi:…123456]")
+    });
+    assert!(home.read(1).contains("pi-session=fixture-123456"));
+}
+
+#[test]
 fn normal_mode_help_is_searchable_and_never_steals_insert_text() {
     let home = Home::new("shortcut-help");
     let mut tui = Tui::start(&home, &[]);

@@ -308,10 +308,11 @@ each pane, even after restart. Click the bottom-right label to copy it, then
 use `pi --session <copied-id>`. This does not use or change the directory's
 most recent session. Add `command noopi` to the `PiLastSession` activity in
 the live catalog to track it as well; keep `on pi-session { run PiLastSession }`.
-Use `noopi --session <copied-id>` for that label. Other command names can
-load the adapter explicitly with `NUI_YALIJ_AGENT` set to the name and
-`-e` pointing to `NUI_YALIJ_PI_EXTENSION`. Unknown launchers or bad reports
-warn without breaking the pane.
+Use `noopi --session <copied-id>` for that label. For another Pi-compatible
+executable, add `command work-pi adapter=pi` and run `work-pi` by name in a
+pane. It must accept Pi's `-e` option. In Nushell panes, Yalij keeps its launchers
+first on `PATH` after shell startup, without editing shell config. Aliases,
+functions and absolute paths can bypass them.
 
 ## Safety
 

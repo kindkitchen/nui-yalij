@@ -6,6 +6,7 @@ use std::{
 };
 
 use crate::{
+    activity::Activities,
     agent,
     app::Event,
     config::{File, Mode, Plan, Stamp},
@@ -48,6 +49,7 @@ impl SessionServer {
         events: Sender<Event>,
         shell: &str,
         library: &Library,
+        activities: &Activities,
     ) -> Result<Self, String> {
         let mut store = Store::new(global::session_path(global, id));
         if !store.lock()? {
@@ -81,16 +83,19 @@ impl SessionServer {
             hooks: Plugins::new(shell.into()),
             agents: Default::default(),
         };
-        server.write_commands(library);
+        server.write_commands(library, activities);
         server.commit(state, library)?;
         Ok(server)
     }
 
-    /// Write the commands of decoration where the terminals of the session
-    /// find them first, on their PATH: each a script calling this program.
-    pub fn write_commands(&mut self, library: &Library) {
+    /// Put decoration commands and Pi launchers on the session's PATH.
+    pub fn write_commands(&mut self, library: &Library, activities: &Activities) {
         let dir = self.store.dir().join("bin");
-        if let Err(error) = commands(&dir, &library.commands(&self.layer)) {
+        if let Err(error) = commands(
+            &dir,
+            &library.commands(&self.layer),
+            &activities.pi_launchers(),
+        ) {
             self.notice = Some(format!("commands: {error}"));
         }
     }
@@ -261,7 +266,11 @@ impl SessionServer {
 }
 
 /// The managed pane commands and agent launchers, only on the pane's path.
-fn commands(dir: &Path, names: &BTreeSet<String>) -> Result<(), String> {
+fn commands(
+    dir: &Path,
+    names: &BTreeSet<String>,
+    launchers: &BTreeSet<&str>,
+) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|error| error.to_string())?;
     let quoted = |path: &Path| {
         path.to_str()
@@ -277,14 +286,18 @@ fn commands(dir: &Path, names: &BTreeSet<String>) -> Result<(), String> {
         let path = entry.map_err(|error| failed(dir, error))?.path();
         let known = path.file_name().and_then(|name| name.to_str());
         if !known.is_some_and(|name| {
-            names.contains(name) || agent::NAMES.contains(&name) || name == agent::EXTENSION_FILE
+            names.contains(name) || launchers.contains(name) || name == agent::EXTENSION_FILE
         }) {
             fs::remove_file(&path).map_err(|error| failed(&path, error))?;
         }
     }
     write_command(&extension, agent::EXTENSION, 0o600)?;
-    for provider in agent::NAMES {
-        if !names.contains(provider) {
+    for &provider in launchers {
+        if names.contains(provider) {
+            eprintln!(
+                "warning: decoration command {provider} takes precedence over its Pi launcher"
+            );
+        } else {
             write_command(&dir.join(provider), &agent::launcher(provider, &ext), 0o700)?;
         }
     }

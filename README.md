@@ -667,20 +667,28 @@ Add these nodes inside `activities`; keep the other definitions and routes.
 To turn the feature off, remove the `on pi-session` route or its
 `run PiLastSession` entry. This hides the label without deleting the saved value.
 
-The bundled launchers only wrap `pi` and `noopi`. Other names are literal,
-not shell commands. For a custom Pi launcher, set `NUI_YALIJ_AGENT` to its
-configured name and pass `-e` with `$env.NUI_YALIJ_PI_EXTENSION` to the real
-Pi executable. For example, in a Nushell wrapper for `work-pi`:
+For another Pi-compatible executable, add `adapter=pi` on its `command` line:
 
-```nu
-with-env { NUI_YALIJ_AGENT: work-pi } {
-    /path/to/real/pi -e $env.NUI_YALIJ_PI_EXTENSION
+```kdl
+activity PiLastSession builtin=pi-last-session-by-pane {
+    command pi
+    command work-pi adapter=pi
 }
+on pi-session { run PiLastSession }
 ```
 
-A name without an automatic adapter produces a warning in the server log.
-Yalij does not try to run or probe that command. Bad adapter reports also
-warn and leave the last good label alone.
+Then run `work-pi` by name in a pane. It must be an executable on `PATH`
+that accepts Pi's `-e` option. Yalij adds or removes its launcher when the
+catalog changes. For Nushell panes started by Yalij, the launchers stay first
+on `PATH` after startup config loads. No shell config is changed. Shell aliases,
+functions, absolute paths and later changes to `PATH` can bypass the launcher.
+A decoration command with the same name takes precedence and logs a warning.
+
+`pi` and `noopi` already have bundled launchers. For another name, omitting
+`adapter=pi` tracks reports only: a wrapper must load the extension itself
+with `NUI_YALIJ_AGENT` set to the configured name. Yalij warns about such
+commands without running or probing them. Bad reports leave the last good
+label alone.
 
 ### Old state files
 
