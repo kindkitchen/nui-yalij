@@ -139,6 +139,23 @@ impl<'a> PiBadges<'a> {
         self.hits.retain(|(rect, _)| !area.intersects(*rect));
     }
 
+    /// Keep a visible action even when the terminal ignores pointer-shape requests.
+    /// Draw last, using exactly the same exposed cells that accept a click.
+    pub fn hover(&self, buffer: &mut Buffer, pointer: Option<Position>, theme: &Theme) {
+        let Some(p) = pointer else { return };
+        let Some((hit, _)) = self.hits.iter().rev().find(|(area, _)| area.contains(p)) else {
+            return;
+        };
+        let style = Style::new().fg(theme.active).bold().reversed().underlined();
+        let width = usize::from(hit.width);
+        let hint = if width >= 13 { "Click to copy" } else { "Copy" };
+        if width < hint.len() {
+            buffer.set_style(*hit, style);
+        } else {
+            buffer.set_string(hit.x, hit.y, format!("{hint:^width$}"), style);
+        }
+    }
+
     pub fn bottom_in(&self, area: Rect) -> Option<u16> {
         self.hits
             .iter()

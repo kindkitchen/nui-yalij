@@ -665,8 +665,9 @@ out. If an alias or absolute path bypasses the launcher, pass
 The `pi-last-session-by-pane` activity remembers the last **saved** Pi session
 reported in each pane. Look for a small badge like `[pi:…a1b2c3]` at the
 top right of a pane or its preview. Hovering requests a hand pointer on
-terminals that support it. Click the badge to copy the full identifier, not
-just the visible suffix. This does not focus the pane. Ctrl+Alt+P then `y`
+terminals that support it. In Rex, the badge itself also shows a copy hint
+on hover. Click the badge to copy the full identifier, not just the visible
+suffix. This does not focus the pane. Ctrl+Alt+P then `y`
 copies the focused pane's identifier without the mouse. Both also show the
 full value briefly, so you can select it in the outer terminal if it blocks
 clipboard writes.

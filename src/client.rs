@@ -363,6 +363,18 @@ fn listen(mut stream: UnixStream, resized: RawFd, mut size: (u16, u16)) {
     }
 }
 
+// A shared server can have both Rex and non-Rex viewers. Only this process
+// knows which terminal will receive its mouse-mode requests.
+fn rex_viewer() -> bool {
+    match std::env::var("TERM_PROGRAM") {
+        Ok(name) if !name.is_empty() => name.eq_ignore_ascii_case("rex"),
+        _ => {
+            std::env::var("TERM").as_deref() == Ok("xterm-rex")
+                || std::env::var_os("REX_BLOCK").is_some_and(|id| !id.is_empty())
+        }
+    }
+}
+
 pub fn attach(
     mut stream: UnixStream,
     options: &Options,
@@ -380,6 +392,7 @@ pub fn attach(
             .map(|path| path.display().to_string()),
         size: (rows, cols),
         tty: tty(),
+        rex: rex_viewer(),
     };
     ipc::send(&mut stream, &request).map_err(|error| error.to_string())?;
     let mismatch = match ipc::receive(&mut stream).map_err(|error| error.to_string())? {

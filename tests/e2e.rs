@@ -3012,6 +3012,68 @@ printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
 }
 
 #[test]
+fn rex_pi_badge_keeps_clicks_and_hover_across_focus_changes_per_viewer() {
+    let mut home = Home::new("rex-pi");
+    home.write(&home.config().join("profiles/outer.kdl"), "mouse outer\n");
+    let id = "12345000-1234-4321-8765-321fed686ac0";
+    home.write(
+        &home.global(),
+        &format!(
+            r#"
+        session main id=1 {{
+            terminal 1 command="/bin/sh"
+            workspace {{ window {{ pane saved terminal=1 pi-command=pi pi-session="{id}" }} }}
+        }}
+    "#
+        ),
+    );
+    // The server starts in Ghostty. Only the Rex viewer should opt in, even
+    // when the first viewer inherited a parent block variable.
+    home.env_overrides = vec![
+        ("TERM_PROGRAM", "ghostty".into()),
+        ("REX_BLOCK", "block:inherited".into()),
+    ];
+    let ghostty = Tui::start(&home, &[]);
+    let label = "[pi:…686ac0]";
+    ghostty.text_is(label);
+    home.env_overrides = vec![("TERM_PROGRAM", "rex".into())];
+    let mut rex = Tui::start(&home, &[]);
+    rex.text_is(label);
+    let modes = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+    assert!(rex.raw().contains(modes));
+    assert!(!ghostty.raw().contains(modes));
+
+    // Some viewers deliver pointer events before the matching focus-in.
+    let before = rex.raw().len();
+    rex.send("\x1b[O");
+    rex.send(&format!("\x1b[<35;{COLS};1M"));
+    rex.wait("visible hover without a native hand pointer", |t| {
+        t.rows()[0].trim_end().ends_with("Copy")
+    });
+    let raw = rex.raw();
+    assert!(!raw[before..].contains("\x1b[?1003l"));
+    assert!(raw[before..].contains("\x1b]22;pointer\x07"));
+    assert!(rex.copied().is_none());
+    rex.send(&format!("\x1b[<0;{COLS};1M\x1b[<0;{COLS};1m"));
+    rex.wait(
+        "full saved identifier, not the abbreviated label or hint",
+        |t| t.copied().as_deref() == Some(id) && t.text().contains(id),
+    );
+    assert!(ghostty.copied().is_none());
+    assert!(ghostty.rows()[0].ends_with(label));
+    rex.send("\x1b[<35;1;2M\x1b[I");
+    rex.wait(
+        "badge restored and reports rearmed after focus returns",
+        |t| t.rows()[0].ends_with(label) && t.raw()[before..].contains(modes),
+    );
+
+    let outer = Tui::start(&home, &["--profile", "outer"]);
+    outer.text_is(label);
+    assert!(!outer.raw().contains(modes));
+    assert!(outer.raw().contains("\x1b[?1006l"));
+}
+
+#[test]
 fn last_pi_session_stays_with_its_pane_and_copies_only_to_the_viewer() {
     let home = Home::new("pi-by-pane");
     for name in ["pi", "noopi"] {

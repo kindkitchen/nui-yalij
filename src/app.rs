@@ -108,6 +108,7 @@ struct Outer {
     pointer: Option<Position>,
     cursor: Option<MouseCursor>,
     mouse: Option<MouseReports>,
+    rex: bool,
     grips: Vec<layout::Grip>,
     zoom: Option<Place>,
     normal: bool,
@@ -155,6 +156,7 @@ enum MouseReports {
     Wheel,
     Drag,
     Motion,
+    RexBadge,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -187,12 +189,22 @@ struct Resize {
 
 impl Outer {
     fn mouse_reports(&mut self, mode: MouseReports, switched: bool) {
+        // Rex exposes press, drag and motion as separate flags. Preserve all
+        // three for a visible badge, even across a lost or late focus report.
+        let mode = if self.rex && mode == MouseReports::Motion && !self.pi_badges.is_empty() {
+            MouseReports::RexBadge
+        } else {
+            mode
+        };
         if self.mouse != Some(mode) || switched {
             self.bytes.extend_from_slice(match mode {
                 MouseReports::Off => b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l",
                 MouseReports::Wheel => b"\x1b[?1002l\x1b[?1003l\x1b[?1016l\x1b[?1000h\x1b[?1006h",
                 MouseReports::Drag => b"\x1b[?1000l\x1b[?1003l\x1b[?1016l\x1b[?1002h\x1b[?1006h",
                 MouseReports::Motion => b"\x1b[?1000l\x1b[?1002l\x1b[?1016l\x1b[?1003h\x1b[?1006h",
+                MouseReports::RexBadge => {
+                    b"\x1b[?1016l\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
+                }
             });
             self.mouse = Some(mode);
         }
@@ -210,12 +222,11 @@ impl Outer {
         }
     }
 
-    fn badge_at(&self, p: Position) -> Option<&str> {
+    fn badge_at(&self, p: Position) -> Option<&(Rect, String)> {
         self.pi_badges
             .iter()
             .rev()
             .find(|(area, _)| area.contains(p))
-            .map(|(_, id)| id.as_str())
     }
 
     fn frame_at(&self, p: Position) -> Option<Place> {
@@ -1210,6 +1221,7 @@ impl App {
                 cwd,
                 size,
                 tty,
+                rex,
             } => {
                 if self.catalog.client(id).is_some() {
                     return Err("already attached".into());
@@ -1246,6 +1258,7 @@ impl App {
                     .and_then(|tty| self.seen.remove(tty))
                     .unwrap_or_default();
                 outer.tty = tty;
+                outer.rex = rex;
                 self.visit_active(id);
                 self.reveal_unavailable_pane(id, session);
                 self.reply(
@@ -1282,6 +1295,9 @@ impl App {
                         outer.nav_key.reset();
                         outer.pointer = None;
                         self.cancel_pointer(id);
+                    } else if outer.mouse == Some(MouseReports::RexBadge) {
+                        // A returning Rex viewer may have restored a terminal snapshot.
+                        outer.mouse = None;
                     }
                     self.dirty = true;
                 }
@@ -1582,13 +1598,12 @@ impl App {
         );
         if m.kind == Moved {
             let outer = &self.outer[&id];
-            let link = |p: Position| {
-                outer.badge_at(p).is_some()
-                    || (!searching
-                        && outer.frame_at(p).is_some()
-                        && self.panel_at(id, area, p).is_none())
+            let frame = |p: Position| {
+                !searching && outer.frame_at(p).is_some() && self.panel_at(id, area, p).is_none()
             };
-            self.dirty |= old.is_some_and(link) != (area.contains(p) && link(p))
+            self.dirty |= old.and_then(|p| outer.badge_at(p))
+                != outer.pointer.and_then(|p| outer.badge_at(p))
+                || old.is_some_and(frame) != outer.pointer.is_some_and(frame)
                 || old.and_then(|old| self.grip(id, area, old))
                     != area.contains(p).then(|| self.grip(id, area, p)).flatten();
             return Ok(());
@@ -1603,7 +1618,8 @@ impl App {
         }
         if m.kind == Down(Left) && !visual {
             // Act on the saved value before the click can become a text selection.
-            if let Some(session) = self.outer[&id].badge_at(p).map(str::to_owned) {
+            if let Some((_, session)) = self.outer[&id].badge_at(p) {
+                let session = session.clone();
                 self.cancel_pointer(id);
                 self.copy_pi_session(id, session);
                 return Ok(());
@@ -3257,12 +3273,15 @@ impl App {
                         badges.cover(area);
                         outer.pi_tip_area = Some(area);
                     }
+                    if reports && outer.rex {
+                        badges.hover(frame.buffer_mut(), outer.pointer, &base.theme);
+                    }
                 });
                 outer.pi_badges = badges.hits;
                 let has_frames = outer.panes.iter().any(|(frame, _)| frame.title.is_some());
                 let motion = (main_hover
                     && (!panels.is_empty() || !scene.grips.is_empty() || (reports && has_frames)))
-                    || (hovering && reports && !outer.pi_badges.is_empty());
+                    || ((hovering || outer.rex) && reports && !outer.pi_badges.is_empty());
                 let link = motion
                     && outer.pointer.is_some_and(|p| {
                         outer.badge_at(p).is_some()
@@ -3370,6 +3389,10 @@ impl App {
                             badges.cover(area);
                             tip = Some(area);
                         }
+                        let outer = &self.outer[&client];
+                        if outer.rex {
+                            badges.hover(frame.buffer_mut(), outer.pointer, &decoration.theme);
+                        }
                     }
                 })
                 .map_err(|error| error.to_string())?;
@@ -3378,7 +3401,7 @@ impl App {
             outer.pi_tip_area = tip;
             outer.toast_area = None;
             outer.panes.clear();
-            let motion = !outer.unfocused && !outer.pi_badges.is_empty();
+            let motion = (!outer.unfocused || outer.rex) && !outer.pi_badges.is_empty();
             let link = motion && outer.pointer.is_some_and(|p| outer.badge_at(p).is_some());
             outer.mouse_cursor(link.then_some(MouseCursor::Link), switched);
             outer.mouse_reports(
@@ -3572,6 +3595,7 @@ mod tests {
                 cwd: None,
                 size: (8, 40),
                 tty: None,
+                rex: false,
             },
         )
         .unwrap();

@@ -58,6 +58,9 @@ pub enum Request {
         /// the history passed on before.
         #[serde(default)]
         tty: Option<String>,
+        /// The attaching terminal, never inferred from the server's environment.
+        #[serde(default)]
+        rex: bool,
     },
     Input(crossterm::event::Event),
     /// Keyboard flags negotiated by the client; flag 2 enables precise holds.
