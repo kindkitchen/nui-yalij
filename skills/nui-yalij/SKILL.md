@@ -260,8 +260,12 @@ jump to the workspace or active pane. Space marks panes or windows; d/y
 cut/copy them; p/P paste after/before, or append/prepend
 at the parent. Escape clears marks. Cut preserves a process inside its session;
 copy starts fresh terminals. Ctrl+Alt+P then `s` makes a top/bottom split;
-`v` makes a left/right split. Drag the divider to set its saved size; click a
-pane to focus it. Ctrl+Alt+Enter toggles viewer-only fullscreen. Ctrl+Alt+M
+`v` makes a left/right split. Drag the divider to set its saved size.
+A frame names each visible split pane and highlights focus. A single visible
+pane has no frame title. Click a pane or its frame to focus it. After
+Ctrl+Alt+P, `hjkl` or arrows move focus, `r` renames, and `x` closes.
+Enter confirms a rename or close; Esc cancels. These edits go through saved
+session state. Ctrl+Alt+Enter toggles viewer-only fullscreen. Ctrl+Alt+M
 detaches the focused pane after its group. Native navigation shows split
 markers. Use `m` on a pane and Enter on another pane in the same session to
 merge; Escape cancels. Both moves preserve the running terminal.
@@ -304,9 +308,12 @@ and answer excerpts. No global Pi settings are changed. `--no-extensions`
 opts out.
 
 `pi-last-session-by-pane` saves the last resumable Pi session identifier in
-each pane, even after restart. Click the bottom-right label to copy it, then
-use `pi --session <copied-id>`. This does not use or change the directory's
-most recent session. Add `command noopi` to the `PiLastSession` activity in
+each pane, even after its terminal or the server restarts. The top-right
+badge also appears in pane previews. Click it, or press Ctrl+Alt+P then `y`
+for the focused pane, to copy and briefly show the full identifier. The
+outer terminal must allow clipboard writes. Use `pi --session <copied-id>`.
+This does not use or change the directory's most recent session.
+Add `command noopi` to the `PiLastSession` activity in
 the live catalog to track it as well; keep `on pi-session { run PiLastSession }`.
 Use `noopi --session <copied-id>` for that label. For another Pi-compatible
 executable, add `command work-pi adapter=pi` and run `work-pi` by name in a

@@ -71,15 +71,25 @@ impl Popup {
                     .map(|k| display_key(k))
                     .collect::<Vec<_>>()
                     .join(" / ");
-                if action == "split" {
-                    keys.push_str(" then s / v");
-                }
                 if action == "split-merge" {
                     keys.push_str(" then Enter");
                 }
                 (keys, description(action))
             })
             .collect();
+        let prefix = d.hint("split");
+        if prefix != "unbound" {
+            let prefix = display_key(prefix);
+            for (key, action) in [
+                ("s / v", "Split top/bottom or left/right"),
+                ("h / j / k / l", "Focus the pane left / down / up / right"),
+                ("r / x", "Rename / close the focused pane"),
+                ("y", "Copy and show this pane's saved Pi session"),
+            ] {
+                rows.push((format!("{prefix} then {key}"), action.into()));
+            }
+        }
+        rows.push(("Click a pane frame".into(), "Focus its pane".into()));
         rows.push((
             display_key(keys::PASSTHROUGH_KEY),
             "Toggle keyboard pass-through".into(),
@@ -172,7 +182,7 @@ fn description(action: &str) -> String {
         "normal" => "Leave Insert mode in a terminal",
         "send-escape" => "Send Escape to the program in the main pane",
         "insert" => "Enter Insert mode in a terminal",
-        "split" => "Split pane horizontally (s) or vertically (v)",
+        "split" => "Open pane commands",
         "split-fullscreen" => "Toggle fullscreen for the focused split pane",
         "split-detach" => "Detach the pane from its split group",
         "split-merge" => "Merge a pane into a split in native navigation",

@@ -96,6 +96,76 @@ pub struct Shown {
     pub area: Rect,
 }
 
+/// Viewer-local chrome. A single visible pane has no title row or extra cells.
+#[derive(Clone, Copy)]
+pub struct PaneFrame {
+    pub title: Option<Rect>,
+    pub body: Rect,
+}
+
+impl PaneFrame {
+    fn bounds(self) -> Rect {
+        self.title.map_or(self.body, |title| title.union(self.body))
+    }
+}
+
+impl Scene {
+    pub fn frame(&self, shown: &Shown) -> PaneFrame {
+        let mut body = shown.area;
+        let title = (self.panes.len() > 1 && body.height >= 2).then(|| {
+            let title = Rect { height: 1, ..body };
+            body.y += 1;
+            body.height -= 1;
+            title
+        });
+        PaneFrame { title, body }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Direction {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+impl Direction {
+    fn distance(self, from: Rect, to: Rect) -> Option<(u16, u32)> {
+        let gap = match self {
+            Self::Left => from.left().checked_sub(to.right())?,
+            Self::Right => to.left().checked_sub(from.right())?,
+            Self::Up => from.top().checked_sub(to.bottom())?,
+            Self::Down => to.top().checked_sub(from.bottom())?,
+        };
+        let across = |rect: Rect| match self {
+            Self::Left | Self::Right => rect.top()..rect.bottom(),
+            Self::Up | Self::Down => rect.left()..rect.right(),
+        };
+        let (a, b) = (across(from), across(to));
+        // Choose a pane across an edge, not a diagonal one. Break ties in a
+        // nested split by how well the centers line up across that edge.
+        if a.end <= b.start || b.end <= a.start {
+            return None;
+        }
+        let center = |r: std::ops::Range<u16>| u32::from(r.start) + u32::from(r.end);
+        Some((gap, center(a).abs_diff(center(b))))
+    }
+}
+
+pub fn neighbor(
+    panes: &[(PaneFrame, Place)],
+    current: Place,
+    direction: Direction,
+) -> Option<Place> {
+    let (from, _) = panes.iter().find(|(_, at)| *at == current)?;
+    panes
+        .iter()
+        .filter_map(|(to, at)| Some((direction.distance(from.bounds(), to.bounds())?, *at)))
+        .min_by_key(|&(distance, _)| distance)
+        .map(|(_, at)| at)
+}
+
 /// The scene of the node at `level` of `at` in `area`; `place` runs the layout
 /// strategy of each container by name.
 pub fn scene(
@@ -357,6 +427,9 @@ mod tests {
             &mut |_, container| tabs(container),
         );
         assert_eq!(scene.panes.len(), 1);
+        let frame = scene.frame(&scene.panes[0]);
+        assert!(frame.title.is_none());
+        assert_eq!(frame.body, area);
         assert_eq!(
             (scene.panes[0].at, scene.panes[0].area),
             (Location::default(), area)
@@ -403,6 +476,9 @@ mod tests {
             ]
         );
         assert_eq!(full.grips.len(), 2);
+        let frame = full.frame(&full.panes[2]);
+        assert_eq!(frame.title, Some(Rect::new(41, 13, 40, 1)));
+        assert_eq!(frame.body, Rect::new(41, 14, 40, 11));
 
         let grip = full.grips[1];
         let share = grip.share_at(Position::new(42, 18));

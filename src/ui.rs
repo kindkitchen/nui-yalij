@@ -19,11 +19,13 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::activity::Activities;
+use crate::agent::PiSession;
 use crate::container::{Row, Tabs};
 use crate::decoration::{Decoration, Theme};
 use crate::folders::{self, Item, Tree, View};
 use crate::global_search::{COLUMNS, Popup, Results};
-use crate::layout::{Draw, Scene, Shown};
+use crate::layout::{Draw, Scene};
 use crate::line_input;
 use crate::panels::{Edge, visits::Order as VisitOrder};
 use crate::runtime::{Mark, Screens, Viewport, lock};
@@ -77,18 +79,19 @@ pub fn view(
     let here = nui.location();
     let mut tops = HashMap::new();
     for shown in &scene.panes {
+        let area = scene.frame(shown).body;
         let focused = cursor_visible && Some(shown.at) == here;
         let buffer = frame.buffer_mut();
         let place = Place::at(nui, Level::Pane, shown.at);
         let scroll = place.and_then(|at| scrolls.get(&at).copied());
-        let view = pane(buffer, nui, runtime, shown, scroll);
+        let view = pane(buffer, nui, runtime, shown.at, area, scroll);
         if let (Some(place), Some(view)) = (place, view) {
             tops.insert(place, view.top);
         }
         if let Some(cursor) = view.and_then(|v| v.cursor).filter(|_| focused) {
             frame.set_cursor_position(cursor);
         } else if focused
-            && !shown.area.is_empty()
+            && !area.is_empty()
             && let Some(terminal) = nui.shown(shown.at).filter(|t| t.status != Status::Running)
             && runtime.screen_at(shown.at.session, terminal.id).is_none()
         {
@@ -97,13 +100,7 @@ pub fn view(
             if key != "unbound" {
                 text.push_str(&format!(" · {key}: restart"));
             }
-            buffer.set_stringn(
-                shown.area.x,
-                shown.area.y,
-                text,
-                shown.area.width as usize,
-                Style::new().fg(color),
-            );
+            buffer.set_stringn(area.x, area.y, text, usize::from(area.width), color);
         }
     }
     let buffer = frame.buffer_mut();
@@ -124,38 +121,108 @@ pub fn view(
     tops
 }
 
-/// A small label; its hit area copies the full identifier, not the abbreviation.
-pub fn pi_session_badge(
-    frame: &mut Frame,
-    pane: Rect,
-    report: &crate::agent::PiSession,
-    theme: &Theme,
-    visible: impl FnOnce(Rect) -> bool,
-) -> Option<Rect> {
-    let n = report.id.len().saturating_sub(6);
-    let command = if report.command.len() <= 12 {
-        &report.command
-    } else {
-        "Pi"
-    };
-    let ellipsis = if n > 0 { "…" } else { "" };
-    let text = format!("[{command}:{ellipsis}{}]", &report.id[n..]);
-    let width = text.width() as u16;
-    if pane.width < width || pane.height < 2 {
-        return None;
+/// Visible badges in the current drawing, with the original identifiers for hit testing.
+pub struct PiBadges<'a> {
+    activities: &'a Activities,
+    pub hits: Vec<(Rect, String)>,
+}
+
+impl<'a> PiBadges<'a> {
+    pub fn new(activities: &'a Activities) -> Self {
+        Self {
+            activities,
+            hits: Vec::new(),
+        }
     }
-    let area = Rect::new(pane.right() - width, pane.bottom() - 1, width, 1);
-    if !visible(area) {
-        return None;
+
+    pub fn cover(&mut self, area: Rect) {
+        self.hits.retain(|(rect, _)| !area.intersects(*rect));
     }
-    frame.render_widget(Clear, area);
-    frame.buffer_mut().set_string(
+
+    pub fn bottom_in(&self, area: Rect) -> Option<u16> {
+        self.hits
+            .iter()
+            .filter(|(rect, _)| area.intersects(*rect))
+            .map(|(rect, _)| rect.bottom())
+            .max()
+    }
+
+    /// Draw on the top right of a pane or preview. Return the reserved width.
+    pub fn draw(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
+        report: Option<&PiSession>,
+        theme: &Theme,
+        blocked: &[Rect],
+    ) -> u16 {
+        let Some(report) = report.filter(|r| self.activities.tracks_pi(&r.command)) else {
+            return 0;
+        };
+        if area.is_empty() {
+            return 0;
+        }
+        let n = report.id.len().saturating_sub(6);
+        let suffix = &report.id[n..];
+        let ellipsis = if n > 0 { "…" } else { "" };
+        let command = if report.command.len() <= 12 {
+            &report.command
+        } else {
+            "Pi"
+        };
+        let mut text = format!("[{command}:{ellipsis}{suffix}]");
+        if text.width() > usize::from(area.width) {
+            text = format!("[{ellipsis}{suffix}]");
+        }
+        if text.width() > usize::from(area.width) {
+            text = if area.width >= 3 { "[…]" } else { "…" }.into();
+        }
+        let width = text.width() as u16;
+        let hit = Rect::new(area.right() - width, area.y, width, 1);
+        if blocked.iter().any(|rect| rect.intersects(hit)) {
+            return 0;
+        }
+        Clear.render(hit, buffer);
+        buffer.set_string(hit.x, hit.y, text, Style::new().fg(theme.accent).reversed());
+        self.hits.push((hit, report.id.clone()));
+        width
+    }
+}
+
+pub fn pane_title(buffer: &mut Buffer, area: Rect, name: &str, active: bool, theme: &Theme) {
+    if area.is_empty() {
+        return;
+    }
+    Clear.render(area, buffer);
+    let look = rule(buffer, area, active.then_some(theme.active), theme);
+    let mark = if active { "▸" } else { "·" };
+    buffer.set_stringn(
         area.x,
         area.y,
-        text,
-        Style::new()
-            .fg(theme.accent)
-            .add_modifier(Modifier::REVERSED),
+        format!("{mark} {name} "),
+        usize::from(area.width),
+        look.title,
+    );
+}
+
+/// The exact value stays visible briefly if the surrounding terminal ignores clipboard writes.
+pub fn pi_session_tip(frame: &mut Frame, id: &str, theme: &Theme) -> Option<Rect> {
+    let screen = frame.area();
+    if screen.width < 3 || screen.height < 4 {
+        return None;
+    }
+    let w = screen.width.min((id.len() as u16 + 2).max(23));
+    let h = (id.len().div_ceil(usize::from(w - 2)) as u16 + 2).min(screen.height - 1);
+    let area = Rect::new(screen.right() - w, screen.y + 1, w, h);
+    let lines: Vec<_> = id
+        .as_bytes()
+        .chunks(usize::from(w - 2))
+        .map(|part| Line::raw(std::str::from_utf8(part).expect("session identifiers are ASCII")))
+        .collect();
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(lines).block(popup_block(" Last Pi session ", theme)),
+        area,
     );
     Some(area)
 }
@@ -434,13 +501,14 @@ pub fn container_terminal(
     view.map(|v| v.top)
 }
 
-pub fn mode(frame: &mut Frame, d: &Decoration, split: bool) {
+pub fn mode(frame: &mut Frame, d: &Decoration, pane_prefix: bool) {
     let screen = frame.area();
-    if screen.is_empty() {
+    if screen.width == 0 || screen.height < 2 {
         return;
     }
-    let text = if split {
-        " Split: s horizontal · v vertical · Esc cancels ".to_owned()
+    let text = if pane_prefix {
+        " Pane: s/v split · hjkl move · r rename · x close · y copy session · Esc cancels "
+            .to_owned()
     } else {
         format!(
             " NORMAL · {}: insert · {}: help ",
@@ -449,7 +517,7 @@ pub fn mode(frame: &mut Frame, d: &Decoration, split: bool) {
         )
     };
     let width = (Line::raw(&text).width() as u16).min(screen.width);
-    let at = Rect::new(screen.right() - width, screen.y, width, 1);
+    let at = Rect::new(screen.right() - width, screen.bottom() - 1, width, 1);
     frame.render_widget(Clear, at);
     frame.buffer_mut().set_stringn(
         at.x,
@@ -530,6 +598,48 @@ pub fn container_prompt(
     }
 }
 
+pub fn pane_prompt(
+    frame: &mut Frame,
+    name: &str,
+    input: Option<(&str, Option<usize>)>,
+    theme: &Theme,
+) {
+    let screen = frame.area();
+    if screen.width < 4 || screen.height < 3 {
+        return;
+    }
+    let w = screen.width.min(56);
+    let h = if input.is_some() {
+        3
+    } else {
+        4.min(screen.height)
+    };
+    let area = Rect::new(
+        screen.x + (screen.width - w) / 2,
+        screen.y + (screen.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, area);
+    if let Some((text, caret)) = input {
+        let (shown, cell) = line_input::view(text, caret, w - 2);
+        frame.render_widget(
+            Paragraph::new(shown).block(popup_block(" Rename pane ", theme)),
+            area,
+        );
+        frame.set_cursor_position((area.x + 1 + cell, area.y + 1));
+    } else {
+        let lines = vec![
+            Line::raw(format!("Close {name}?")),
+            Line::styled("Enter: confirm · Esc: cancel", theme.muted),
+        ];
+        frame.render_widget(
+            Paragraph::new(lines).block(popup_block(" Close pane ", theme)),
+            area,
+        );
+    }
+}
+
 pub fn panel_terminal(
     frame: &mut Frame,
     area: Rect,
@@ -555,6 +665,7 @@ pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decor
         ("Workspace", "groups windows"),
         ("Window", "lays out panes"),
         ("Pane", "shows a terminal"),
+        ("Frame", "names and focuses a visible split pane"),
         ("Terminal", "runs a program"),
         ("Container", "holds content and terminal tabs"),
     ];
@@ -742,7 +853,7 @@ fn navigation(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, decoration: 
         frame,
         nui,
         runtime,
-        decoration,
+        (decoration, &mut PiBadges::new(&Activities::default())),
         Rect::new(a.x, a.y, a.width, a.height.div_ceil(2)),
         (&Default::default(), (0, 1)),
         true,
@@ -752,7 +863,7 @@ pub fn navigation_in(
     frame: &mut Frame,
     nui: &Nui,
     runtime: &impl Screens,
-    decoration: &Decoration,
+    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
     top: Rect,
     (shelf, nav_tabs): (&crate::editing::Shelf, (usize, usize)),
     active: bool,
@@ -777,7 +888,7 @@ pub fn navigation_in(
             runtime,
             (search, navigation.caret),
             top,
-            decoration,
+            (decoration, badges),
             active,
         );
         return;
@@ -794,9 +905,22 @@ pub fn navigation_in(
     tabs(buffer, bar, nui.representation, active, theme);
     match nui.representation {
         StateRepresentation::Native => native(
-            buffer, nui, runtime, navigation, &columns, decoration, shelf,
+            buffer,
+            nui,
+            runtime,
+            navigation,
+            &columns,
+            (decoration, badges),
+            shelf,
         ),
-        StateRepresentation::Fs => fs(buffer, nui, runtime, navigation, sections, decoration),
+        StateRepresentation::Fs => fs(
+            buffer,
+            nui,
+            runtime,
+            navigation,
+            sections,
+            (decoration, badges),
+        ),
     }
     // the first line of a message: the rest, such as a traceback, stays in the state
     let (text, color) = match nui
@@ -815,6 +939,9 @@ pub fn navigation_in(
             status.width.saturating_sub(1) as usize,
             color,
         );
+    }
+    if navigation.operation.is_some() {
+        badges.cover(top);
     }
     let column = columns[navigation.focus as usize];
     let cursor = match &navigation.operation {
@@ -858,7 +985,7 @@ fn search_panel(
     runtime: &impl Screens,
     (search, caret): (&Search, Option<usize>),
     area: Rect,
-    decoration: &Decoration,
+    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
     active: bool,
 ) {
     let theme = &decoration.theme;
@@ -918,7 +1045,7 @@ fn search_panel(
         .get(selected)
         .and_then(|hit| hit.resolve(nui))
     {
-        screen(buffer, nui, runtime, at, columns[1], decoration);
+        screen(buffer, nui, runtime, at, columns[1], (decoration, badges));
     }
     rules(buffer, &columns, theme);
     let hints = if search.editing {
@@ -985,7 +1112,7 @@ pub fn pane_search(
     runtime: &impl Screens,
     popup: &Popup,
     results: &Results,
-    d: &Decoration,
+    (d, badges): (&Decoration, &mut PiBadges<'_>),
 ) {
     let area = frame.area();
     if area.is_empty() {
@@ -1099,11 +1226,16 @@ pub fn pane_search(
         } else {
             format!(" Preview · {} › {} ", hit.context, hit.name)
         };
+        let report = hit
+            .target
+            .pane(nui)
+            .and_then(|at| nui.pane(at)?.pi_session.as_ref());
+        let badge = badges.draw(buffer, preview, report, theme, &[]);
         buffer.set_stringn(
             preview.x,
             preview.y,
             &title,
-            preview.width as usize,
+            usize::from(preview.width - badge),
             theme.accent,
         );
         let mut view = below(preview);
@@ -1337,7 +1469,7 @@ fn native(
     runtime: &impl Screens,
     navigation: &Navigation,
     columns: &[Rect; 5],
-    decoration: &Decoration,
+    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
     shelf: &crate::editing::Shelf,
 ) {
     let theme = &decoration.theme;
@@ -1361,7 +1493,7 @@ fn native(
         folded(buffer, columns[4], &nui.label(Level::Pane, at), theme);
         path_line(buffer, below(columns[4]), &pane_path(nui, Some(at), theme));
     } else {
-        screen(buffer, nui, runtime, at, columns[4], decoration);
+        screen(buffer, nui, runtime, at, columns[4], (decoration, badges));
     }
     rules(buffer, columns, theme);
 }
@@ -1382,22 +1514,22 @@ fn screen(
     runtime: &impl Screens,
     at: Location,
     area: Rect,
-    decoration: &Decoration,
+    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
 ) {
     if area.is_empty() {
         return;
     }
-    let title = tail(&whereabouts(nui, at), area.width.saturating_sub(1));
-    let title = Span::raw(format!(" {title}")).fg(decoration.theme.muted);
-    buffer.set_span(area.x, area.y, &title, area.width);
+    let theme = &decoration.theme;
+    let report = nui.pane(at).and_then(|p| p.pi_session.as_ref());
+    let width = area.width - badges.draw(buffer, area, report, theme, &[]);
+    let title = tail(&whereabouts(nui, at), width.saturating_sub(1));
+    let title = Span::raw(format!(" {title}")).fg(theme.muted);
+    buffer.set_span(area.x, area.y, &title, width);
     let area = below(area);
-    path_line(buffer, area, &pane_path(nui, Some(at), &decoration.theme));
+    path_line(buffer, area, &pane_path(nui, Some(at), theme));
     let area = below(area);
-    if let Some(terminal) = nui.pane(at).map(|pane| pane.terminal)
-        && !area.is_empty()
-    {
-        let shown = Shown { at, terminal, area };
-        pane(buffer, nui, runtime, &shown, None);
+    if !area.is_empty() {
+        pane(buffer, nui, runtime, at, area, None);
     }
 }
 
@@ -1411,7 +1543,7 @@ pub fn visits(
     nui: &Nui,
     runtime: &impl Screens,
     visits: &crate::panels::Visits,
-    decoration: &Decoration,
+    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
     active: bool,
 ) {
     if area.is_empty() {
@@ -1470,7 +1602,7 @@ pub fn visits(
         );
     }
     if let Some(at) = places.get(selected).copied().flatten() {
-        screen(buffer, nui, runtime, at, columns[1], decoration);
+        screen(buffer, nui, runtime, at, columns[1], (decoration, badges));
     }
     rules(buffer, &columns, theme);
     if !bar.is_empty() {
@@ -1541,7 +1673,7 @@ fn fs(
     runtime: &impl Screens,
     navigation: &Navigation,
     area: Rect,
-    decoration: &Decoration,
+    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
 ) {
     let theme = &decoration.theme;
     let (narrow, wide) = (Constraint::Fill(1), Constraint::Fill(2));
@@ -1588,7 +1720,7 @@ fn fs(
                 line(list[index])
             });
         }
-        Item::Terminal(at) => screen(buffer, nui, runtime, *at, columns[2], decoration),
+        Item::Terminal(at) => screen(buffer, nui, runtime, *at, columns[2], (decoration, badges)),
     }
 }
 
@@ -2027,14 +2159,15 @@ fn pane(
     buffer: &mut Buffer,
     nui: &Nui,
     runtime: &impl Screens,
-    shown: &Shown,
+    at: Location,
+    area: Rect,
     scroll: Option<Mark>,
 ) -> Option<TerminalView> {
-    let terminal = nui.shown(shown.at)?;
+    let terminal = nui.shown(at)?;
     terminal_view(
         buffer,
-        shown.area,
-        runtime.screen_at(shown.at.session, terminal.id)?,
+        area,
+        runtime.screen_at(at.session, terminal.id)?,
         scroll,
         terminal.status == Status::Running,
     )
@@ -2303,6 +2436,10 @@ mod tests {
         let mut nui = sample();
         let panes = &mut nui.sessions[0].workspaces[0].windows[0].panes;
         panes[0].name = Some("mark-one".into());
+        panes[0].pi_session = Some(PiSession {
+            command: "pi".into(),
+            id: "mark-111111".into(),
+        });
         panes.push(crate::state::Pane {
             name: Some("mark-two".into()),
             terminal: panes[0].terminal,
@@ -2316,10 +2453,18 @@ mod tests {
         popup.query = "mark".into();
         let results = crate::global_search::matches(&nui, &panels, &runtime, &popup.query);
         let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
+        let activities = Activities::default();
+        let mut badges = PiBadges::new(&activities);
         terminal
-            .draw(|frame| pane_search(frame, &nui, &runtime, &popup, &results, &d))
+            .draw(|frame| pane_search(frame, &nui, &runtime, &popup, &results, (&d, &mut badges)))
             .unwrap();
         let buffer = terminal.backend().buffer();
+        let [(badge, id)] = badges.hits.as_slice() else {
+            panic!("expected one preview badge");
+        };
+        assert_eq!(id, "mark-111111");
+        let text: String = badge.positions().map(|pos| buffer[pos].symbol()).collect();
+        assert_eq!(text, "[pi:…111111]");
         for (i, label) in ["mark-one", "mark-two"].into_iter().enumerate() {
             let (x, y) = buffer
                 .area
@@ -2368,7 +2513,14 @@ mod tests {
                             }
                         }
                     }
-                    pane_search(frame, &nui, &runtime, &popup, &results, &d);
+                    pane_search(
+                        frame,
+                        &nui,
+                        &runtime,
+                        &popup,
+                        &results,
+                        (&d, &mut PiBadges::new(&Activities::default())),
+                    );
                 })
                 .unwrap();
         }
@@ -2588,7 +2740,12 @@ mod tests {
             .find(|t| t.id == id)
             .unwrap()
             .cwd = Some("/tmp/pane-location".into());
-        nui.sessions[0].workspaces[0].windows[0].panes[0].name = Some("named".into());
+        let pane = &mut nui.sessions[0].workspaces[0].windows[0].panes[0];
+        pane.name = Some("named".into());
+        pane.pi_session = Some(PiSession {
+            command: "pi".into(),
+            id: "named-654321".into(),
+        });
         crate::nav::open(&mut nui);
         for view in [StateRepresentation::Native, StateRepresentation::Fs] {
             nui.representation = view;
@@ -2596,11 +2753,14 @@ mod tests {
             let name = rows.iter().position(|row| row.contains("named")).unwrap();
             assert!(rows[name + 1].contains("pane-location"), "{rows:?}");
             assert!(marked(&buffer, &rows, name + 1, "pane-location").contains(Modifier::DIM));
+            assert!(rows[1].ends_with("[pi:…654321]"), "{rows:?}");
         }
         crate::search::start(&mut nui);
         let rows = draw(&nui, &Decoration::default(), 180, 30).1;
         assert!(
-            rows[2].contains("named") && rows[3].contains("/tmp/pane-location"),
+            rows[1].ends_with("[pi:…654321]")
+                && rows[2].contains("named")
+                && rows[3].contains("/tmp/pane-location"),
             "{rows:?}"
         );
     }
@@ -2724,7 +2884,15 @@ mod tests {
                 .draw(|frame| {
                     let area = frame.area();
                     let d = Decoration::default();
-                    super::visits(frame, area, &nui, &runtime, visits, &d, true)
+                    super::visits(
+                        frame,
+                        area,
+                        &nui,
+                        &runtime,
+                        visits,
+                        (&d, &mut PiBadges::new(&Activities::default())),
+                        true,
+                    )
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer().clone();

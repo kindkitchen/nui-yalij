@@ -179,9 +179,8 @@ impl Toast {
             .min(if self.alert.user.is_some() { 4 } else { 3 });
         Rect::new(screen.right() - w, screen.y, w, h)
     }
-    pub fn draw(&self, frame: &mut Frame) {
+    pub fn draw(&self, frame: &mut Frame, area: Rect) {
         let a = &self.alert;
-        let area = self.area(frame.area());
         let mut block = Block::bordered()
             .title(format!(" {} ", a.title))
             .border_style(if a.error { Color::Red } else { Color::Cyan });

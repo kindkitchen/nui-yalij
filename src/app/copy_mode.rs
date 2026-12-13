@@ -82,9 +82,12 @@ impl App {
                     .tab_region(client, &panel, at)
                     .filter(|r| r.area.contains(p));
             }
-            let &(area, place) = visible.iter().rev().find(|(area, _)| area.contains(p))?;
+            let &(frame, place) = visible
+                .iter()
+                .rev()
+                .find(|(frame, _)| frame.body.contains(p))?;
             return Some(Region {
-                area,
+                area: frame.body,
                 source: Source::Pane(place),
             });
         }
@@ -94,11 +97,11 @@ impl App {
             return self.tab_region(client, panel, panel.area(area));
         }
         let uid = self.owners.get(&c.session)?.state.active_pane()?.uid;
-        let &(area, place) = visible
+        let &(frame, place) = visible
             .iter()
             .find(|(_, p)| p.session == c.session && p.uid == uid)?;
         Some(Region {
-            area,
+            area: frame.body,
             source: Source::Pane(place),
         })
     }

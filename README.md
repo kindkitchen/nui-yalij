@@ -241,8 +241,11 @@ Default keys (overridable by decoration):
 | main pane  | Alt+Esc | Send Escape to the running program; keep the current mode |
 | outside Insert | ? | Open shortcut help; press `/` to filter, Esc to close |
 | main pane  | Ctrl+Alt+P then s / v | Split into top/bottom or left/right panes |
+| main pane  | Ctrl+Alt+P then h / j / k / l or arrows | Focus the pane left / down / up / right |
+| main pane  | Ctrl+Alt+P then r / x | Rename / close the focused pane; Enter confirms, Esc cancels |
+| main pane  | Ctrl+Alt+P then y | Copy and show the full saved Pi session identifier |
 | split pane | Ctrl+Alt+Enter / Ctrl+Alt+M | Toggle fullscreen / detach from the split |
-| split panes | click pane / drag its divider | Focus a pane / resize the split |
+| split panes | click pane or frame / drag divider | Focus a pane / resize the split |
 | container  | Tab / Shift+Tab | Focus the next / previous row |
 | terminal tab, normal | [ / ] | Select the previous / next tab in this row |
 | terminal tab, normal | Ctrl+Alt+I / Esc | Enter Insert mode / close the container |
@@ -299,9 +302,18 @@ this client and does not change how the mouse works.
 
 Splitting starts a shell in the focused pane's directory. Each split group
 uses one slot in its window's layout; each pane still has its own row in
-navigation. Rows marked `╎1` belong to the same group in that window. Click
-a split pane to focus it, or drag across text to copy without changing focus.
-Borders resize live and save on release. Fullscreen hides the rest of the
+navigation. Rows marked `╎1` belong to the same group in that window. When
+several panes are visible, their frames show each pane's name and highlight
+the active one. A frame is part of the view, not a separate saved object. It
+adds no title bar when only one pane is visible. Click a frame or pane to
+focus it, or drag across terminal text to copy without changing focus.
+
+The pane prefix, Ctrl+Alt+P, works in Insert and Normal mode. After it,
+use `hjkl` or the arrows to move focus, `r` to rename, or `x` to close.
+Focus, name, and removal are saved in the session and shared by its viewers.
+Closing the last pane can remove its window or session, as in navigation.
+
+Dividers resize live and save on release. Fullscreen hides the rest of the
 layout for this viewer only; it does not change the saved sizes. Detach
 places the focused pane after its old group. In native navigation, press
 `m` on a pane, move to another pane in the same session, and press Enter to
@@ -651,17 +663,20 @@ out. If an alias or absolute path bypasses the launcher, pass
 ### Last Pi session by pane
 
 The `pi-last-session-by-pane` activity remembers the last **saved** Pi session
-reported in each pane. Look for a small label like `[pi:…a1b2c3]` at the
-bottom right. Click it to copy the full session identifier to your clipboard
-without focusing that pane. Resume with `pi --session <copied-id>` (or
-`noopi --session <copied-id>` for a Noopi session). This uses the session you
-left in that pane, not the last session in its directory. The outer terminal
-must allow clipboard writes, and `mouse outer` disables clicks in the plain view.
+reported in each pane. Look for a small badge like `[pi:…a1b2c3]` at the
+top right of a pane or its preview. Hovering requests a hand pointer on
+terminals that support it. Click the badge to copy the full identifier, not
+just the visible suffix. This does not focus the pane. Ctrl+Alt+P then `y`
+copies the focused pane's identifier without the mouse. Both also show the
+full value briefly, so you can select it in the outer terminal if it blocks
+clipboard writes.
 
-The label follows Pi when it starts, resumes, or forks a saved session. A
-new session with no saved messages or a `--no-session` run leaves the last
-label alone. Shell commands, disconnects, moves, and server restarts do not
-clear it. Pane copies start without a label. If several panes show the same
+Resume with `pi --session <copied-id>` (or `noopi --session <copied-id>` for
+a Noopi session). This uses the session you left in that pane, not the last
+session in its directory. The badge follows Pi when it starts, resumes, or
+forks a saved session. A new session with no saved messages or a
+`--no-session` run leaves the last badge alone. Shell commands, terminal
+reruns, disconnects, moves, and server restarts do not clear it. Pane copies start without a label. If several panes show the same
 terminal, they receive the same report. Drawer tabs do not count as panes.
 Only the command name and identifier are saved, as `pi-command` and
 `pi-session` on the pane. No session text or path is saved by this activity.

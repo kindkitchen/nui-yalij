@@ -15,7 +15,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{atomic::Ordering, mpsc::Sender},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use ratatui::{
@@ -106,16 +106,21 @@ struct Outer {
     drag: Option<Drag>,
     resize: Option<Resize>,
     pointer: Option<Position>,
-    cursor: Option<Axis>,
+    cursor: Option<MouseCursor>,
     mouse: Option<MouseReports>,
     grips: Vec<layout::Grip>,
     zoom: Option<Place>,
     normal: bool,
     help: Option<crate::help::Popup>,
-    split_prefix: bool,
+    pane_prefix: bool,
+    pane_command_key: Option<KeyCode>,
+    pane_prompt: Option<pane_input::PanePrompt>,
     merge_source: Option<Place>,
-    panes: Vec<(Rect, Place)>,
+    panes: Vec<(layout::PaneFrame, Place)>,
     pi_badges: Vec<(Rect, String)>,
+    pi_tip: Option<(String, Instant)>,
+    pi_tip_area: Option<Rect>,
+    toast_area: Option<Rect>,
     // The top rows of the last drawing, not pending wheel events.
     pane_tops: HashMap<Place, Mark>,
     tab_tops: HashMap<(u64, u64), Mark>,
@@ -150,6 +155,12 @@ enum MouseReports {
     Wheel,
     Drag,
     Motion,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MouseCursor {
+    Link,
+    Resize(Axis),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,15 +198,39 @@ impl Outer {
         }
     }
 
-    fn resize_cursor(&mut self, axis: Option<Axis>, switched: bool) {
-        if self.cursor != axis || (switched && axis.is_some()) {
-            self.bytes.extend_from_slice(match axis {
-                Some(Axis::Horizontal) => b"\x1b]22;ns-resize\x07",
-                Some(Axis::Vertical) => b"\x1b]22;ew-resize\x07",
+    fn mouse_cursor(&mut self, cursor: Option<MouseCursor>, switched: bool) {
+        if self.cursor != cursor || (switched && cursor.is_some()) {
+            self.bytes.extend_from_slice(match cursor {
+                Some(MouseCursor::Link) => b"\x1b]22;pointer\x07",
+                Some(MouseCursor::Resize(Axis::Horizontal)) => b"\x1b]22;ns-resize\x07",
+                Some(MouseCursor::Resize(Axis::Vertical)) => b"\x1b]22;ew-resize\x07",
                 None => b"\x1b]22;default\x07",
             });
-            self.cursor = axis;
+            self.cursor = cursor;
         }
+    }
+
+    fn badge_at(&self, p: Position) -> Option<&str> {
+        self.pi_badges
+            .iter()
+            .rev()
+            .find(|(area, _)| area.contains(p))
+            .map(|(_, id)| id.as_str())
+    }
+
+    fn frame_at(&self, p: Position) -> Option<Place> {
+        if [self.toast_area, self.pi_tip_area]
+            .into_iter()
+            .flatten()
+            .any(|area| area.contains(p))
+        {
+            return None;
+        }
+        self.panes
+            .iter()
+            .rev()
+            .find(|(frame, _)| frame.title.is_some_and(|area| area.contains(p)))
+            .map(|(_, at)| *at)
     }
 }
 
@@ -1025,6 +1060,14 @@ impl App {
         self.last_input.retain(|key, _| has_terminal(key));
         for outer in self.outer.values_mut() {
             outer.tab_scrolls.retain(|key, _| has_terminal(key));
+            if outer
+                .pane_prompt
+                .as_ref()
+                .is_some_and(|p| !places.contains(&p.place))
+            {
+                outer.pane_prompt = None;
+                self.dirty = true;
+            }
         }
         self.views.retain(|(client, session), _| {
             self.catalog.client(*client).is_some() && self.owners.contains_key(session)
@@ -1504,15 +1547,22 @@ impl App {
         }
     }
 
+    fn copy_pi_session(&mut self, client: u64, id: String) {
+        let outer = self.outer.entry(client).or_default();
+        outer.bytes.extend(crate::visual::clipboard(&id));
+        outer.pi_tip = Some((id, Instant::now() + Duration::from_secs(8)));
+        self.dirty = true;
+    }
+
     fn mouse(&mut self, id: u64, m: ratatui::crossterm::event::MouseEvent) -> Result<(), String> {
         use ratatui::crossterm::event::{MouseButton::Left, MouseEventKind::*};
-        if self.outer.get(&id).is_some_and(|o| o.help.is_some()) {
-            return Ok(());
-        }
+        let c = self.catalog.client(id).unwrap();
+        let searching = c.pane_search.is_some();
+        let visual = c.visual.is_some();
         if self
-            .catalog
-            .client(id)
-            .is_some_and(|c| c.pane_search.is_some())
+            .outer
+            .get(&id)
+            .is_some_and(|o| o.help.is_some() || o.pane_prompt.is_some())
         {
             return Ok(());
         }
@@ -1531,8 +1581,16 @@ impl App {
             area.contains(p).then_some(p),
         );
         if m.kind == Moved {
-            self.dirty |= old.and_then(|old| self.grip(id, area, old))
-                != area.contains(p).then(|| self.grip(id, area, p)).flatten();
+            let outer = &self.outer[&id];
+            let link = |p: Position| {
+                outer.badge_at(p).is_some()
+                    || (!searching
+                        && outer.frame_at(p).is_some()
+                        && self.panel_at(id, area, p).is_none())
+            };
+            self.dirty |= old.is_some_and(link) != (area.contains(p) && link(p))
+                || old.and_then(|old| self.grip(id, area, old))
+                    != area.contains(p).then(|| self.grip(id, area, p)).flatten();
             return Ok(());
         }
         if !area.contains(p) {
@@ -1542,6 +1600,22 @@ impl App {
             // A release reported past an edge still finishes the gesture.
             p.x = p.x.clamp(area.x, area.right() - 1);
             p.y = p.y.clamp(area.y, area.bottom() - 1);
+        }
+        if m.kind == Down(Left) && !visual {
+            // Act on the saved value before the click can become a text selection.
+            if let Some(session) = self.outer[&id].badge_at(p).map(str::to_owned) {
+                self.cancel_pointer(id);
+                self.copy_pi_session(id, session);
+                return Ok(());
+            }
+            let outer = self.outer.get_mut(&id).unwrap();
+            self.dirty |= outer.pi_tip.take().is_some();
+            if outer.pi_tip_area.take().is_some_and(|hit| hit.contains(p)) {
+                return Ok(());
+            }
+        }
+        if searching {
+            return Ok(());
         }
         if let Some(editor) = self.editor_terminal(id) {
             if matches!(m.kind, ScrollUp | ScrollDown) {
@@ -1570,8 +1644,9 @@ impl App {
                 let toast = self
                     .outer
                     .get(&id)
+                    .filter(|o| !was && o.toast_area.is_some_and(|hit| hit.contains(p)))
                     .and_then(|o| o.notices.current())
-                    .filter(|t| !was && t.expires > Instant::now() && t.area(area).contains(p));
+                    .filter(|t| t.expires > Instant::now());
                 if let Some(t) = toast {
                     let source = t.source;
                     self.outer.entry(id).or_default().notices.dismiss();
@@ -1591,16 +1666,10 @@ impl App {
                     return Ok(());
                 }
                 if !was
-                    && let Some(outer) = self.outer.get_mut(&id)
-                    && let Some((_, session_id)) = outer
-                        .pi_badges
-                        .iter()
-                        .rev()
-                        .find(|(area, _)| area.contains(p))
+                    && self.panel_at(id, area, p).is_none()
+                    && let Some(place) = self.outer[&id].frame_at(p)
                 {
-                    outer.bytes.extend(crate::visual::clipboard(session_id));
-                    self.dirty = true;
-                    return Ok(());
+                    return self.focus_pane(id, place);
                 }
                 self.begin_drag(id, p, was);
             }
@@ -1640,7 +1709,7 @@ impl App {
             }
             Drag(Left) | Up(Left) => {
                 if let Some(place) = self.drag_mouse(id, raw, matches!(m.kind, Up(_))) {
-                    self.focus_split_click(id, place)?;
+                    self.focus_pane(id, place)?;
                 }
             }
             _ => {}
@@ -1768,15 +1837,16 @@ impl App {
         {
             return;
         }
-        let Some((area, place)) = self
-            .outer
-            .get(&client)
-            .and_then(|outer| outer.panes.iter().rev().find(|(area, _)| area.contains(p)))
-            .copied()
-        else {
+        let Some(&(frame, place)) = self.outer.get(&client).and_then(|outer| {
+            outer
+                .panes
+                .iter()
+                .rev()
+                .find(|(frame, _)| frame.body.contains(p))
+        }) else {
             return;
         };
-        self.scroll_pane(client, place, area.height, wheel_at(area));
+        self.scroll_pane(client, place, frame.body.height, wheel_at(frame.body));
     }
 
     fn scroll_pane(&mut self, client: u64, place: Place, height: u16, input: Scroll) {
@@ -2010,7 +2080,9 @@ impl App {
             if key.kind == KeyEventKind::Press {
                 outer.passthrough = !outer.passthrough;
                 outer.nav_key.reset();
-                outer.split_prefix = false;
+                outer.pane_prefix = false;
+                outer.pane_prompt = None;
+                outer.pi_tip = None;
                 self.dirty = true;
             }
             return Ok(());
@@ -2023,10 +2095,22 @@ impl App {
             }
             return Ok(());
         }
+        if key.kind == KeyEventKind::Press {
+            outer.pane_command_key = None;
+        } else if outer.pane_command_key == Some(key.code) {
+            if key.kind == KeyEventKind::Release {
+                outer.pane_command_key = None;
+            }
+            return Ok(());
+        }
         if key.kind != KeyEventKind::Release {
+            self.dirty |= outer.pi_tip.take().is_some();
             self.finish_mouse_copy(client);
         }
-        if self.help_input(client, &key)? || self.search_input(client, &key)? {
+        if self.pane_prompt_key(client, &key)?
+            || self.help_input(client, &key)?
+            || self.search_input(client, &key)?
+        {
             return Ok(());
         }
         if let Some(id) = self.editor_terminal(client) {
@@ -2051,7 +2135,7 @@ impl App {
                 Ok(())
             };
         }
-        if self.split_input(client, &key)? {
+        if self.pane_prefix_input(client, &key)? {
             return Ok(());
         }
         let front = self.catalog.front(client).cloned();
@@ -2248,7 +2332,7 @@ impl App {
             && (decoration.binds("scroll-up", &notation)
                 || decoration.binds("scroll-down", &notation))
         {
-            if let Some((area, _)) = self.outer[&client]
+            if let Some((frame, _)) = self.outer[&client]
                 .panes
                 .iter()
                 .find(|(_, at)| at == &place)
@@ -2256,7 +2340,7 @@ impl App {
                 self.scroll_pane(
                     client,
                     place,
-                    area.height,
+                    frame.body.height,
                     Scroll::Page {
                         up: decoration.binds("scroll-up", &notation),
                     },
@@ -2427,6 +2511,16 @@ impl App {
             return Ok(());
         }
         self.finish_mouse_copy(client);
+        self.dirty |= self
+            .outer
+            .entry(client)
+            .or_default()
+            .pi_tip
+            .take()
+            .is_some();
+        if self.pane_prompt_paste(client, text) {
+            return Ok(());
+        }
         if let Some(help) = self.outer.entry(client).or_default().help.as_mut() {
             help.paste(text);
             self.dirty = true;
@@ -2476,7 +2570,7 @@ impl App {
             return Ok(());
         }
         if self.outer[&client].normal
-            || std::mem::take(&mut self.outer.get_mut(&client).unwrap().split_prefix)
+            || std::mem::take(&mut self.outer.get_mut(&client).unwrap().pane_prefix)
         {
             self.dirty = true;
             return Ok(());
@@ -2645,6 +2739,14 @@ impl App {
         let now = Instant::now();
         for (id, outer) in &mut self.outer {
             self.dirty |= outer.notices.expire(now);
+            if outer
+                .pi_tip
+                .as_ref()
+                .is_some_and(|(_, expires)| *expires <= now)
+            {
+                outer.pi_tip = None;
+                self.dirty = true;
+            }
             if outer.drag.is_some()
                 && let Some(visual) = self.catalog.client_mut(*id).and_then(|c| c.visual.as_mut())
             {
@@ -2829,10 +2931,11 @@ impl App {
                         .entry((session, shown.terminal))
                         .or_insert(client);
                     if *owner == client {
+                        let body = scene.frame(shown).body;
                         self.owners.get_mut(&session).unwrap().runtime.resize(
                             shown.terminal,
-                            shown.area.height,
-                            shown.area.width,
+                            body.height,
+                            body.width,
                         );
                     }
                 }
@@ -2885,43 +2988,32 @@ impl App {
                 } else if outer.glass.is_none() {
                     outer.glass = Some(render.cells().clone());
                 }
+                let searching = c.pane_search.is_some() || outer.help.is_some();
+                let prompting = outer.pane_prompt.is_some();
                 let reports = base.mouse
                     || outer.notices.current().is_some()
                     || c.visual.is_some()
                     || c.direct.is_some()
-                    || c.pane_search.is_some()
-                    || outer.help.is_some()
+                    || searching
+                    || prompting
                     || c.overlays.front().is_some();
-                let hovering = !outer.unfocused
-                    && c.visual.is_none()
-                    && c.direct.is_none()
-                    && c.pane_search.is_none()
-                    && outer.help.is_none();
-                let hover = hovering
+                let hovering =
+                    !outer.unfocused && c.visual.is_none() && outer.help.is_none() && !prompting;
+                let main_hover = hovering && c.direct.is_none() && !searching;
+                let hover = main_hover
                     .then(|| hover_grip(outer, &panels, &scene.grips))
                     .flatten();
-                outer.resize_cursor(hover.as_ref().map(Grip::axis), switched.is_some());
-                outer.mouse_reports(
-                    if hovering && (!panels.is_empty() || !scene.grips.is_empty()) {
-                        MouseReports::Motion
-                    } else if reports {
-                        MouseReports::Drag
-                    } else {
-                        MouseReports::Off
-                    },
-                    switched.is_some(),
-                );
                 outer.grips.clone_from(&scene.grips);
-                outer.panes = scene
-                    .panes
-                    .iter()
-                    .filter_map(|shown| {
-                        Place::at(&nui, Level::Pane, shown.at).map(|p| (shown.area, p))
-                    })
-                    .collect();
-                outer.pi_badges.clear();
-                render.draw(|frame| {
-                    let searching = c.pane_search.is_some() || outer.help.is_some();
+                outer.panes.clear();
+                if c.direct.is_none() {
+                    outer.panes.extend(scene.panes.iter().filter_map(|shown| {
+                        Place::at(&nui, Level::Pane, shown.at).map(|p| (scene.frame(shown), p))
+                    }));
+                }
+                outer.toast_area = None;
+                outer.pi_tip_area = None;
+                let mut badges = ui::PiBadges::new(&self.catalog.activities);
+                let drawn = render.draw(|frame| {
                     if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {
                         if let Some(copy) = &outer.terminal_copy {
                             frame.buffer_mut().clone_from(glass);
@@ -2936,13 +3028,19 @@ impl App {
                                 frame,
                                 &nui,
                                 &screens,
-                                &decoration,
+                                (&decoration, &mut badges),
                                 area,
                                 (&c.shelf, c.nav_tabs.summary()),
                                 !searching,
                             ),
                             Surface::Visits => ui::visits(
-                                frame, area, &nui, &screens, &c.visits, &base, !searching,
+                                frame,
+                                area,
+                                &nui,
+                                &screens,
+                                &c.visits,
+                                (&base, &mut badges),
+                                !searching,
                             ),
                             Surface::Notifications => {
                                 outer.notices.draw(frame, area, &base, !searching)
@@ -2955,7 +3053,11 @@ impl App {
                             &nui,
                             &screens,
                             &scene,
-                            panels.is_empty() && !searching && !outer.normal && !outer.split_prefix,
+                            panels.is_empty()
+                                && !searching
+                                && !prompting
+                                && !outer.normal
+                                && !outer.pane_prefix,
                             &base,
                             &outer.scrolls,
                         );
@@ -2964,39 +3066,46 @@ impl App {
                         {
                             ui::highlight_grip(frame.buffer_mut(), shown.line, &base.theme);
                         }
+                        let blocked: Vec<_> = panels.iter().map(|(_, area)| *area).collect();
                         for shown in &scene.panes {
-                            if let Some((name, event)) = Place::at(&nui, Level::Pane, shown.at)
-                                .and_then(|p| outer.welcome.get(&p))
-                            {
-                                ui::welcome(frame, shown.area, name, event, &base);
+                            let Some(place) = Place::at(&nui, Level::Pane, shown.at) else {
+                                continue;
+                            };
+                            let pane_frame = scene.frame(shown);
+                            if let Some((name, event)) = outer.welcome.get(&place) {
+                                ui::welcome(frame, pane_frame.body, name, event, &base);
+                            }
+                            let report = nui.pane(shown.at).and_then(|p| p.pi_session.as_ref());
+                            let reserved = badges.draw(
+                                frame.buffer_mut(),
+                                shown.area,
+                                report,
+                                &base.theme,
+                                &blocked,
+                            );
+                            if let Some(title) = pane_frame.title {
+                                ui::pane_title(
+                                    frame.buffer_mut(),
+                                    Rect {
+                                        width: title.width - reserved,
+                                        ..title
+                                    },
+                                    &nui.label(Level::Pane, shown.at),
+                                    Some(shown.at) == current,
+                                    &base.theme,
+                                );
                             }
                         }
-                        if panels.is_empty() && !searching && (outer.normal || outer.split_prefix) {
-                            ui::mode(frame, &base, outer.split_prefix);
-                        }
-                        if !searching {
-                            let toast = outer.notices.current().map(|t| t.area(frame.area()));
-                            for shown in &scene.panes {
-                                if let Some(report) =
-                                    nui.pane(shown.at).and_then(|pane| pane.pi_session.as_ref())
-                                    && self.catalog.activities.tracks_pi(&report.command)
-                                    && let Some(hit) = ui::pi_session_badge(
-                                        frame,
-                                        shown.area,
-                                        report,
-                                        &base.theme,
-                                        |rect| {
-                                            !panels.iter().any(|(_, area)| area.intersects(rect))
-                                                && !toast.is_some_and(|area| area.intersects(rect))
-                                        },
-                                    )
-                                {
-                                    outer.pi_badges.push((hit, report.id.clone()));
-                                }
-                            }
+                        if panels.is_empty()
+                            && !searching
+                            && !prompting
+                            && (outer.normal || outer.pane_prefix)
+                        {
+                            ui::mode(frame, &base, outer.pane_prefix);
                         }
                         outer.tab_tops.clear();
-                        for (panel, area) in panels {
+                        for &(panel, area) in &panels {
+                            badges.cover(area);
                             let active = c.overlays.front() == Some(panel.name.as_str());
                             let d = if panel.surface == Surface::Navigation {
                                 &decoration
@@ -3066,13 +3175,19 @@ impl App {
                                         frame,
                                         &nui,
                                         &screens,
-                                        &decoration,
+                                        (&decoration, &mut badges),
                                         content,
                                         (&c.shelf, c.nav_tabs.summary()),
                                         focused,
                                     ),
                                     Surface::Visits => ui::visits(
-                                        frame, content, &nui, &screens, &c.visits, d, focused,
+                                        frame,
+                                        content,
+                                        &nui,
+                                        &screens,
+                                        &c.visits,
+                                        (d, &mut badges),
+                                        focused,
                                     ),
                                     Surface::Notifications => {
                                         outer.notices.draw(frame, content, d, focused)
@@ -3102,15 +3217,78 @@ impl App {
                     if c.visual.is_none()
                         && let Some(toast) = outer.notices.current()
                     {
-                        toast.draw(frame);
+                        let screen = frame.area();
+                        let mut area = toast.area(screen);
+                        while let Some(y) = badges.bottom_in(area) {
+                            area = toast.area(Rect {
+                                y,
+                                height: screen.bottom() - y,
+                                ..screen
+                            });
+                        }
+                        if !area.is_empty() {
+                            outer.toast_area = Some(area);
+                            toast.draw(frame, area);
+                        }
                     }
                     if let Some(popup) = &c.pane_search {
-                        ui::pane_search(frame, &nui, &screens, popup, &outer.search_results, &base);
+                        badges.hits.clear();
+                        ui::pane_search(
+                            frame,
+                            &nui,
+                            &screens,
+                            popup,
+                            &outer.search_results,
+                            (&base, &mut badges),
+                        );
                     }
                     if let Some(help) = &outer.help {
+                        badges.hits.clear();
                         help.draw(frame, if nav_keys { &decoration } else { &base });
                     }
-                })
+                    if let Some(prompt) = &outer.pane_prompt {
+                        badges.hits.clear();
+                        prompt.draw(frame, &nui, &base.theme);
+                    }
+                    if c.visual.is_none()
+                        && let Some((id, _)) = &outer.pi_tip
+                        && let Some(area) = ui::pi_session_tip(frame, id, &base.theme)
+                    {
+                        badges.cover(area);
+                        outer.pi_tip_area = Some(area);
+                    }
+                });
+                outer.pi_badges = badges.hits;
+                let has_frames = outer.panes.iter().any(|(frame, _)| frame.title.is_some());
+                let motion = (main_hover
+                    && (!panels.is_empty() || !scene.grips.is_empty() || (reports && has_frames)))
+                    || (hovering && reports && !outer.pi_badges.is_empty());
+                let link = motion
+                    && outer.pointer.is_some_and(|p| {
+                        outer.badge_at(p).is_some()
+                            || (main_hover
+                                && outer.frame_at(p).is_some()
+                                && !panels.iter().any(|(_, area)| area.contains(p)))
+                    });
+                outer.mouse_cursor(
+                    if link {
+                        Some(MouseCursor::Link)
+                    } else {
+                        hover.as_ref().map(|g| MouseCursor::Resize(g.axis()))
+                    },
+                    switched.is_some(),
+                );
+                outer.mouse_reports(
+                    if motion {
+                        MouseReports::Motion
+                    } else if reports {
+                        MouseReports::Drag
+                    } else {
+                        MouseReports::Off
+                    },
+                    switched.is_some(),
+                );
+                drawn
             };
             let notice = plugin_error.or_else(|| plugins.take_notices().pop());
             if let Some(notice) = notice {
@@ -3166,6 +3344,8 @@ impl App {
                     )
                 });
             let mark = self.outer[&client].editor.as_ref().and_then(|e| e.scroll);
+            let mut badges = ui::PiBadges::new(&self.catalog.activities);
+            let mut tip = None;
             render
                 .draw(|frame| {
                     if let Some(screen) = self.shells.screen(id) {
@@ -3182,14 +3362,33 @@ impl App {
                             &screens,
                             popup,
                             &self.outer[&client].search_results,
-                            decoration,
+                            (decoration, &mut badges),
                         );
+                        if let Some((id, _)) = &self.outer[&client].pi_tip
+                            && let Some(area) = ui::pi_session_tip(frame, id, &decoration.theme)
+                        {
+                            badges.cover(area);
+                            tip = Some(area);
+                        }
                     }
                 })
                 .map_err(|error| error.to_string())?;
             let outer = self.outer.entry(client).or_default();
-            outer.resize_cursor(None, switched);
-            outer.mouse_reports(MouseReports::Wheel, switched);
+            outer.pi_badges = badges.hits;
+            outer.pi_tip_area = tip;
+            outer.toast_area = None;
+            outer.panes.clear();
+            let motion = !outer.unfocused && !outer.pi_badges.is_empty();
+            let link = motion && outer.pointer.is_some_and(|p| outer.badge_at(p).is_some());
+            outer.mouse_cursor(link.then_some(MouseCursor::Link), switched);
+            outer.mouse_reports(
+                if motion {
+                    MouseReports::Motion
+                } else {
+                    MouseReports::Wheel
+                },
+                switched,
+            );
             let mut bytes = std::mem::take(&mut outer.bytes);
             bytes.extend(render.take());
             if let Some(peer) = self.peers.get_mut(&client) {

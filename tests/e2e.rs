@@ -938,8 +938,9 @@ fn plugins_and_inside_attach_route_to_the_typing_instance() {
     );
     home.write(&home.global(), "session main { terminal 1 command=\"/bin/sh\"; terminal 2 command=\"/bin/sh\"; workspace { window layout=columns { pane terminal=1; pane terminal=2 } } }");
     let mut tui = Tui::start(&home, &[]);
-    tui.wait("two columns", |tui| {
-        tui.rows()[0].starts_with('$') && tui.rows()[0].contains("│$")
+    tui.wait("two framed columns", |tui| {
+        let rows = tui.rows();
+        rows[0].starts_with('▸') && rows[1].starts_with('$') && rows[1].contains("│$")
     });
     tui.send(PANEL_KEY);
     tui.text_is("panes");
@@ -947,7 +948,7 @@ fn plugins_and_inside_attach_route_to_the_typing_instance() {
     home.wait("third pane", || home.pane_terminals(1).len() == 3);
     tui.send("\r");
     tui.wait("three columns", |tui| {
-        tui.rows()[0].matches('$').count() == 3
+        tui.rows()[1].matches('$').count() == 3
     });
     tui.send("exit\r");
     home.wait("successful exit closes pane", || {
@@ -955,14 +956,14 @@ fn plugins_and_inside_attach_route_to_the_typing_instance() {
     });
 
     let mut watcher = Tui::start(&home, &["attach", "main"]);
-    watcher.wait("two columns", |tui| tui.rows()[0].contains("│$"));
+    watcher.wait("two columns", |tui| tui.rows()[1].contains("│$"));
     tui.send(&format!("{BIN} attach other\r"));
     home.wait("the other session", || {
         home.read(2).contains("session other")
     });
     tui.wait("switched to other", |tui| tui.rows()[0].trim_end() == "$");
     assert!(
-        watcher.rows()[0].contains("│$"),
+        watcher.rows()[1].contains("│$"),
         "inside attach must not drag other viewers along"
     );
     watcher.detach(PANEL_KEY);
@@ -2948,6 +2949,7 @@ fi
 [ "$1" = "-e" ] && [ -f "$2" ] && [ "$3" = "fixture" ] || exit 1
 grep -q agent_settled "$2" || exit 1
 [ "$NUI_YALIJ_AGENT" = "${0##*/}" ] || exit 1
+printf '\033]777;nui-agent;%s;{"event":"pi-session","id":"notify-123456"}\007' "$NUI_YALIJ_AGENT"
 printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
     '{"event":"settled","error":false,"user":"question-blue","answer":"answer-green"}'
 "#,
@@ -2965,6 +2967,14 @@ printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
     source.text_is("PLAIN_pi");
     assert!(!other.text().contains("pi · Info"));
     source.send("pi fixture; noopi fixture\r");
+    source.wait("the completion notice leaves room for the badge", |t| {
+        let rows = t.rows();
+        rows[0].ends_with("[pi:…123456]") && rows[1].contains("pi · Info")
+    });
+    source.send(&format!("\x1b[<0;{COLS};1M\x1b[<0;{COLS};1m"));
+    source.wait("near a notice, the badge still copies", |t| {
+        t.copied().as_deref() == Some("notify-123456")
+    });
     other.text_is("pi · Info");
     other.text_is("question-blue");
     other.text_is("answer-green");
@@ -3033,7 +3043,17 @@ printf '\033]777;nui-agent;%s;{"event":"end"}\007' "$NUI_YALIJ_AGENT"
     tui.text_is("plain-42");
     assert!(!home.read(1).contains("pi-session="));
     tui.send("pi left-pane-111111\r");
-    tui.text_is("[pi:…111111]");
+    tui.wait("single-pane badge is at the top right", |t| {
+        t.rows()[0].ends_with("[pi:…111111]")
+    });
+    tui.send(&format!("\x1b[<35;{COLS};1M"));
+    tui.wait("hover shows a hand even without a split", |t| {
+        t.raw().contains("\x1b]22;pointer\x07")
+    });
+    tui.send("\x1b[<35;2;3M");
+    tui.wait("moving off the badge resets the pointer", |t| {
+        t.raw().contains("\x1b]22;default\x07")
+    });
 
     let global = fs::read_to_string(home.global()).unwrap();
     assert!(global.contains("command pi\n"), "{global}");
@@ -3070,8 +3090,9 @@ exit 7
     tui.send(&format!(
         "{agents_path}; noopi old-000000 right-pane-222222 ../invalid; echo \"ordinary-$$\"\r"
     ));
-    tui.text_is("[noopi:…222222]");
-    tui.text_is("[pi:…111111]");
+    tui.wait("both badges are in their own frame titles", |t| {
+        t.rows()[0].ends_with("[noopi:…222222]") && t.rows()[0].contains("[pi:…111111]│")
+    });
     tui.wait("an unrelated command still runs normally", |t| {
         t.rows().iter().any(|r| {
             r.split_once('│').is_some_and(|(_, right)| {
@@ -3103,11 +3124,16 @@ exit 7
 
     let mut other = Tui::start(&home, &[]);
     other.text_is("[noopi:…222222]");
-    let click = |col| format!("\x1b[<0;{col};{ROWS}M\x1b[<0;{col};{ROWS}m");
-    tui.send(&click(54));
+    let click = |col, row| format!("\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m");
+    tui.send(&click(54, 1));
     tui.wait("click copies the whole left session identifier", |t| {
         t.copied().as_deref() == Some("left-pane-111111")
     });
+    tui.text_is("Last Pi session");
+    tui.wait(
+        "the full value can be read even without clipboard access",
+        |t| t.rows()[2].contains("│left-pane-111111"),
+    );
     assert!(other.copied().is_none());
     tui.send("printf 'right-still-focused-%d\\n' 42\r");
     tui.wait("copy doesn't change focus", |t| {
@@ -3116,14 +3142,50 @@ exit 7
             .any(|r| r.trim_end().ends_with("│right-still-focused-42"))
     });
 
+    tui.send(DIRECT_VISITS);
+    tui.text_is("last-visited");
+    tui.text_is("[noopi:…222222]");
+    let rows = tui.rows();
+    let (row, col) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(i, row)| {
+            row.find("[noopi:…222222]")
+                .map(|offset| (i + 1, row[..offset].width() + 1))
+        })
+        .unwrap();
+    assert!(
+        row > 1,
+        "the badge belongs to the preview, not the live frame"
+    );
+    tui.send(&click(col as u16, row as u16));
+    tui.wait("the preview badge copies the same full value", |t| {
+        t.copied().as_deref() == Some("right-pane-222222")
+    });
+    tui.send(DIRECT_VISITS);
+    tui.wait("returned to the live frame", |t| {
+        t.rows()[0].ends_with("[noopi:…222222]")
+    });
+    let prior = home.pid(1, 2).unwrap();
+    tui.send("exit\r");
+    home.wait("shell exits without clearing the report", || {
+        home.pid(1, 2).is_none()
+    });
+    assert!(home.read(1).contains("pi-session=right-pane-222222"));
+    tui.send("\r");
+    home.wait("shell restarts in the same pane", || {
+        home.pid(1, 2).is_some_and(|pid| pid != prior)
+    });
+    tui.text_is("[noopi:…222222]");
+
     home.stop();
     tui.exited();
     other.exited();
     let mut reattached = Tui::start(&home, &[]);
     reattached.text_is("[pi:…111111]");
     reattached.text_is("[noopi:…222222]");
-    reattached.send(&click(COLS));
-    reattached.wait("the right session still copies after restart", |t| {
+    reattached.send(&format!("{SPLIT_KEY}y"));
+    reattached.wait("the right session still copies by key after restart", |t| {
         t.copied().as_deref() == Some("right-pane-222222")
     });
 
@@ -3328,13 +3390,13 @@ fn split_drag_fullscreen_detach_and_merge_keep_the_live_panes() {
     tui.prompt();
     let root = home.pid(1, 1).unwrap();
     tui.send(SPLIT_KEY);
-    tui.text_is("Split: s horizontal");
+    tui.text_is("Pane: s/v split");
     tui.send("v");
     home.wait("split saved", || home.read(1).contains("split vertical"));
     home.wait("new terminal is running", || home.pid(1, 2).is_some());
     let split = home.pid(1, 2).unwrap();
     tui.wait("the pane on the right", |t| {
-        t.rows()[0].contains("│ $") || t.rows()[0].contains("│$")
+        t.rows()[1].contains("│ $") || t.rows()[1].contains("│$")
     });
     tui.send("printf 'right-%d\\n' 42\r");
     tui.text_is("right-42");
@@ -3384,6 +3446,82 @@ fn split_drag_fullscreen_detach_and_merge_keep_the_live_panes() {
     tui.view();
     tui.text_is("right-42");
     tui.text_is("root-43");
+}
+
+#[test]
+fn pane_frames_and_prefix_edit_shared_state_without_restarting_survivors() {
+    let home = Home::new("pane-frames");
+    home.write(
+        &home.global(),
+        r#"
+        session main id=1 {
+            terminal 1 command="/bin/sh"
+            workspace project { window work { pane root terminal=1 } }
+        }
+    "#,
+    );
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let root = home.pid(1, 1).unwrap();
+    let other = Tui::start(&home, &[]);
+    other.prompt();
+    tui.send(&format!("{SPLIT_KEY}v"));
+    home.wait("two panes in state", || home.pid(1, 2).is_some());
+    let east = home.pid(1, 2).unwrap();
+    tui.send(&format!("{SPLIT_KEY}r\x1b[114;1:2u\x1b[114;1:3u"));
+    tui.text_is("Rename pane");
+    tui.send("\x1b[200~east\x1b[201~\r");
+    let title = |t: &Tui, label| t.rows()[0].contains(label);
+    other.wait("renamed and focused frame is shared", |t| {
+        title(t, "▸ east")
+    });
+    assert!(home.read(1).contains("pane east"));
+
+    tui.send("\x1b[<0;2;1M\x1b[<0;2;1m");
+    other.wait("clicking the frame focuses its pane in state", |t| {
+        title(t, "▸ root")
+    });
+    for (key, name) in [("l", "▸ east"), ("h", "▸ root"), ("l", "▸ east")] {
+        tui.send(&format!("{SPLIT_KEY}{key}"));
+        other.wait("horizontal direction follows geometry", |t| title(t, name));
+    }
+
+    tui.send(&format!("{SPLIT_KEY}s"));
+    home.wait("a third pane starts below east", || {
+        home.pid(1, 3).is_some()
+    });
+    tui.send(&format!("{SPLIT_KEY}r"));
+    tui.text_is("Rename pane");
+    tui.send("lower\r");
+    other.text_is("▸ lower");
+    tui.send(&format!("{SPLIT_KEY}k"));
+    other.wait("up focuses east in the nested split", |t| {
+        title(t, "▸ east")
+    });
+    tui.send(&format!("{SPLIT_KEY}j"));
+    other.text_is("▸ lower");
+
+    tui.send(&format!("{SPLIT_KEY}x"));
+    tui.text_is("Close lower?");
+    tui.send("\x1b");
+    tui.wait("Esc cancels close", |t| !t.text().contains("Close lower?"));
+    assert_eq!(home.pane_terminals(1), [1, 2, 3]);
+    tui.send(&format!("{SPLIT_KEY}x\r"));
+    home.wait(
+        "confirmed close removes only one pane and its terminal",
+        || home.pane_terminals(1) == [1, 2] && home.pid(1, 3).is_none(),
+    );
+    other.wait("the surviving split sibling takes focus", |t| {
+        title(t, "▸ east")
+    });
+    assert_eq!(home.pid(1, 1), Some(root));
+    assert_eq!(home.pid(1, 2), Some(east));
+
+    tui.send(&format!("{SPLIT_KEY}x\r"));
+    home.wait("the last split collapses", || home.pane_terminals(1) == [1]);
+    other.prompt();
+    assert!(!other.rows()[0].contains("▸ root"));
+    assert_eq!(home.pid(1, 1), Some(root));
 }
 
 #[test]

@@ -36,7 +36,7 @@ impl App {
         let Some(c) = self.catalog.client(client) else {
             return false;
         };
-        if self.editor_terminal(client).is_some() || self.outer[&client].split_prefix {
+        if self.editor_terminal(client).is_some() || self.outer[&client].pane_prefix {
             return false;
         }
         if let Some(search) = &c.pane_search {
