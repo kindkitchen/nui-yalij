@@ -674,11 +674,18 @@ clipboard writes.
 
 Resume with `pi --session <copied-id>` (or `noopi --session <copied-id>` for
 a Noopi session). This uses the session you left in that pane, not the last
-session in its directory. The badge follows Pi when it starts, resumes, or
-forks a saved session. A new session with no saved messages or a
-`--no-session` run leaves the last badge alone. Shell commands, terminal
-reruns, disconnects, moves, and server restarts do not clear it. Pane copies start without a label. If several panes show the same
-terminal, they receive the same report. Drawer tabs do not count as panes.
+session in its directory. Use `--resume` alone for the picker. Pi normally
+treats the next word as a message. To avoid sending a copied identifier,
+Yalij's `pi` and `noopi` pane launchers translate a leading
+`--resume <full-uuid>` or `-r <full-uuid>` to `--session <full-uuid>`.
+Use `--session` for partial or custom identifiers and outside Yalij.
+
+The badge follows Pi when it starts, resumes, or forks a saved session.
+A new session with no saved messages or a `--no-session` run leaves the last
+badge alone. Shell commands, terminal reruns, disconnects, moves, and server
+restarts do not clear it. Pane copies start without a label. If several
+panes show the same terminal, they receive the same report. Drawer tabs do
+not count as panes.
 Only the command name and identifier are saved, as `pi-command` and
 `pi-session` on the pane. No session text or path is saved by this activity.
 

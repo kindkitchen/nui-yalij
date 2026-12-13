@@ -3012,6 +3012,39 @@ printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
 }
 
 #[test]
+fn pi_launchers_consume_a_resume_uuid_as_the_session_not_a_message() {
+    let home = Home::new("pi-resume");
+    for name in ["pi", "noopi"] {
+        let path = home.dir.join("agents").join(name);
+        home.write(
+            &path,
+            r#"#!/bin/sh
+[ "$1" = "-e" ] && [ "$2" = "$NUI_YALIJ_PI_EXTENSION" ] || exit 1
+shift 2
+printf '%s received %s: %s|%s|%s\n' "$NUI_YALIJ_AGENT" "$#" "$1" "$2" "$3"
+"#,
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    let id = "12345000-1234-4321-8765-321fed686ac0";
+    tui.send(&format!(
+        "PATH=\"$PATH:$HOME/agents\"; export PATH; id={id}\r"
+    ));
+    tui.send("noopi --resume $id; pi -r $id 'actual prompt'\r");
+    tui.text_is(&format!("noopi received 2: --session|{id}|"));
+    tui.text_is(&format!("pi received 3: --session|{id}|actual prompt"));
+
+    tui.send("noopi --resume; pi --resume 'tell me more'; noopi --resume -- $id\r");
+    tui.text_is("noopi received 1: --resume||");
+    tui.text_is("pi received 2: --resume|tell me more|");
+    tui.text_is(&format!("noopi received 3: --resume|--|{id}"));
+    tui.send("pi --resume 12345000-1234-4321-8765-nothex686ac0\r");
+    tui.text_is("pi received 2: --resume|12345000-1234-4321-8765-nothex686ac0|");
+}
+
+#[test]
 fn rex_pi_badge_keeps_clicks_and_hover_across_focus_changes_per_viewer() {
     let mut home = Home::new("rex-pi");
     home.write(&home.config().join("profiles/outer.kdl"), "mouse outer\n");

@@ -90,6 +90,15 @@ fi
 case "${{1:-}}" in
     auth|config|install|list|mcp|remove|uninstall|update|-h|--help|-v|--version)
         exec "$real" "$@" ;;
+    --resume|-r)
+        # Pi's picker treats the next word as a message. Only reinterpret
+        # a full generated session UUID, never a partial ID or ordinary prompt.
+        hex='[0123456789abcdefABCDEF]'
+        quad=$hex$hex$hex$hex
+        uuid=$quad$quad-$quad-$quad-$quad-$quad$quad$quad
+        case "$agent:${{2:-}}" in
+            pi:$uuid|noopi:$uuid) shift; set -- --session "$@" ;;
+        esac ;;
 esac
 for arg do
     case "$arg" in

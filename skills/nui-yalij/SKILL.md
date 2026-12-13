@@ -313,6 +313,9 @@ badge also appears in pane previews. Click it, or press Ctrl+Alt+P then `y`
 for the focused pane, to copy and briefly show the full identifier. The
 outer terminal must allow clipboard writes. Use `pi --session <copied-id>`.
 This does not use or change the directory's most recent session.
+Use `--resume` alone for the picker. Pi treats a following identifier as a
+message. Yalij's `pi` and `noopi` pane launchers guard against this mistake
+only for a leading `--resume <full-uuid>` or `-r <full-uuid>`.
 Add `command noopi` to the `PiLastSession` activity in
 the live catalog to track it as well; keep `on pi-session { run PiLastSession }`.
 Use `noopi --session <copied-id>` for that label. For another Pi-compatible
