@@ -29,6 +29,7 @@ pub struct Nui {
     pub navigation: Option<Navigation>,
     /// The representation navigation shows; it stays as left while closed.
     pub representation: StateRepresentation,
+    pub nav_list: crate::nav::ls_all::Settings,
     /// A notice for the person: an error, or what a plugin printed.
     pub message: Option<String>,
 }
@@ -231,6 +232,9 @@ pub enum StateRepresentation {
     Native,
     /// The terminals by the folders they run in, only to move in.
     Fs,
+    /// All pane placements, or one row per split frame.
+    #[serde(rename = "ls-all")]
+    LsAll,
 }
 
 /// An operation on the hovered item of the focused section.
@@ -346,13 +350,13 @@ impl Operation {
 }
 
 impl StateRepresentation {
-    pub const ALL: [StateRepresentation; 2] =
-        [StateRepresentation::Native, StateRepresentation::Fs];
+    pub const ALL: [Self; 3] = [Self::Native, Self::Fs, Self::LsAll];
 
     pub fn name(self) -> &'static str {
         match self {
             StateRepresentation::Native => "native",
             StateRepresentation::Fs => "fs",
+            StateRepresentation::LsAll => "ls-all",
         }
     }
 

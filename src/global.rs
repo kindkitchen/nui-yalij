@@ -31,6 +31,8 @@ pub struct Client {
     pub session: u64,
     pub profile: Option<String>,
     pub visits: crate::panels::Visits,
+    pub list: crate::nav::ls_all::Browser,
+    pub nav_list: crate::nav::ls_all::Settings,
     pub overlays: Open,
     pub tab_prompt: Option<Prompt>,
     pub tab_cut: Option<TabPlace>,
@@ -103,6 +105,11 @@ impl Catalog {
             .find(|c| c.id == id)
             .expect("attached");
         let direct_navigation = c.direct.take() == Some(Surface::Navigation);
+        if panel.surface == Surface::LsAll
+            && c.overlays.showing(&self.panels, Surface::LsAll).is_none()
+        {
+            c.list.cursor = None;
+        }
         c.overlays.toggle(&panel.name);
         if direct_navigation
             && c.overlays
@@ -128,7 +135,7 @@ impl Catalog {
                 }
                 c.visits.open = shown;
             }
-            Surface::Notifications | Surface::Empty => {}
+            Surface::LsAll | Surface::Notifications | Surface::Empty => {}
         }
     }
 
@@ -149,6 +156,12 @@ impl Catalog {
             }
             if client.representation != StateRepresentation::Native {
                 child = child.prop("representation", client.representation.name());
+            }
+            if client.nav_list != Default::default() {
+                child = child.child(client.nav_list.encode("nav-list").0);
+            }
+            if client.list != Default::default() {
+                child = child.child(client.list.encode());
             }
             if let Some(nav) = &client.navigation {
                 let mut nav = nav.clone();
@@ -242,6 +255,8 @@ impl Catalog {
                         &[
                             "navigation",
                             "nav-tabs",
+                            "nav-list",
+                            "ls-all",
                             "message",
                             "visits",
                             "shelf",
@@ -328,6 +343,14 @@ impl Catalog {
                         visual,
                         shelf: shelf.unwrap_or_default(),
                         visits: visits.unwrap_or_default(),
+                        list: single("ls-all")?
+                            .map(crate::nav::ls_all::Browser::decode)
+                            .transpose()?
+                            .unwrap_or_default(),
+                        nav_list: single("nav-list")?
+                            .map(crate::nav::ls_all::Settings::decode)
+                            .transpose()?
+                            .unwrap_or_default(),
                         overlays: overlays.unwrap_or_default(),
                         tab_prompt: single("tab-prompt")?.map(Prompt::decode).transpose()?,
                         tab_cut: single("tab-cut")?.map(TabPlace::decode).transpose()?,
@@ -451,6 +474,8 @@ mod tests {
                 visual: None,
                 shelf: Default::default(),
                 visits: Default::default(),
+                list: Default::default(),
+                nav_list: Default::default(),
                 overlays: Open::decode(&"overlays top".parse().unwrap()).unwrap(),
                 tab_prompt: None,
                 tab_cut: None,
@@ -492,9 +517,11 @@ mod tests {
                 session 3
                 client 1 session=3 {
                     navigation focus=pane session=3 workspace=1 window=1 pane=1
+                    ls-all fs-desc=#true { place 7 session=3 }
                     nav-tabs active=2 {
                         tab representation=fs window-id=6 pane-id=7 {
                             navigation focus=pane session=3 workspace=1 window=2 pane=1
+                            nav-list workspace=#true workspace-frames=#true
                             message "parked"
                         }
                         tab

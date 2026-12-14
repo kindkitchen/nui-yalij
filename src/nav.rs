@@ -15,6 +15,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use crate::state::{Level, Location, Navigation, Nui, Operation, StateRepresentation};
 use crate::{folders, line_input, search};
 
+pub mod ls_all;
 pub mod tabs;
 
 /// What a key in the panel asks of the application, beyond the state.
@@ -115,6 +116,15 @@ pub fn key(nui: &mut Nui, key: &KeyEvent, shell: &str) -> Outcome {
             code => match representation {
                 StateRepresentation::Native => native(nui, focus, cursor, code, shell),
                 StateRepresentation::Fs => fs(nui, code),
+                StateRepresentation::LsAll if code == KeyCode::Enter => {
+                    nui.enter(nui.nav_list.target(nui, cursor))
+                }
+                StateRepresentation::LsAll => {
+                    let mut settings = nui.nav_list;
+                    let at = settings.key(nui, cursor, code);
+                    nui.nav_list = settings;
+                    nui.navigation.as_mut().unwrap().cursor = at;
+                }
             },
         },
     }
@@ -173,7 +183,16 @@ fn fs(nui: &mut Nui, code: KeyCode) {
 /// the shown one points to.
 fn switch(nui: &mut Nui, delta: isize) {
     if let Some(navigation) = nui.navigation.as_mut() {
-        nui.representation = nui.representation.step(delta);
+        // In the top panel the two sort tabs sit together between fs and native.
+        if nui.representation == StateRepresentation::LsAll && nui.nav_list.workspace == (delta < 0)
+        {
+            nui.nav_list.workspace = delta > 0;
+        } else {
+            nui.representation = nui.representation.step(delta);
+            if nui.representation == StateRepresentation::LsAll {
+                nui.nav_list.workspace = delta < 0;
+            }
+        }
         navigation.focus = Level::Pane;
         navigation.folder = None;
     }
@@ -420,6 +439,30 @@ mod tests {
         press(&mut nui, "\x1b");
         open(&mut nui);
         assert_eq!(shown(&nui), StateRepresentation::Fs);
+    }
+
+    #[test]
+    fn list_sorts_share_the_cursor_and_park_independent_modes_across_tabs() {
+        let mut nui = sample();
+        nui.normalize().unwrap();
+        open(&mut nui);
+        press(&mut nui, "j]]hl");
+        let at = cursor(&nui);
+        assert_eq!(nui.representation, StateRepresentation::LsAll);
+        assert!(nui.nav_list.mode().frames && nui.nav_list.mode().descending);
+        let mut tabs = tabs::Tabs::default();
+        tabs.apply(&mut nui, tabs::Action::New);
+        press(&mut nui, "]");
+        assert!(nui.nav_list.workspace);
+        assert_eq!(nui.nav_list.mode(), ls_all::Mode::default());
+        let mut tabs = tabs::Tabs::decode(&tabs.encode().unwrap()).unwrap();
+        tabs.apply(&mut nui, tabs::Action::Previous);
+        assert_eq!(cursor(&nui), at);
+        assert!(!nui.nav_list.workspace);
+        assert!(nui.nav_list.mode().frames && nui.nav_list.mode().descending);
+        press(&mut nui, "[[");
+        assert_eq!(nui.representation, StateRepresentation::Native);
+        assert_eq!(cursor(&nui), at);
     }
 
     #[test]

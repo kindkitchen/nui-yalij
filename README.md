@@ -216,6 +216,8 @@ starts a daemon or writes state.
 - A **session** owns terminals, independently persisted.
 - **Workspaces** and **windows** are groupings, each a marker of one visualization.
 - A **pane** shows a terminal by id; many panes may show the same terminal.
+- A **frame** in LsAll and visits is one window layout slot: a single pane or
+  all the panes in a split group, including nested splits.
 - A group's layout strategy places its children. Built-in `tabs` shows the
   active child; plugins provide other strategies.
 - A **container** is an overlay with content and two rows of terminal tabs.
@@ -233,6 +235,7 @@ Default keys (overridable by decoration):
 | anywhere in nui-yalij | Ctrl+Alt+/ | Search names, locations, and terminal output |
 | anywhere in nui-yalij | Ctrl+Alt+Space | Toggle keyboard pass-through for this client |
 | view / containers | Ctrl+Alt+T / F / B | Open native navigation, the file tree, or visits fullscreen, without a container |
+| view / containers | `Ctrl+Alt+\` | Open LsAll fullscreen, without a container |
 | view / containers | Ctrl+Alt+Command+Space | Open, raise, or close the container showing navigation (`t` in a pane does too) |
 | view / containers | Ctrl+Alt+H/J/K/L | Toggle the left/bottom/top/right container |
 | view / containers | Ctrl+Alt+Backspace twice | Open or raise navigation without closing other containers (300 ms) |
@@ -272,7 +275,9 @@ Default keys (overridable by decoration):
 | native | Space, d, y | Select panes or windows; cut or copy the selection (or hovered item) |
 | native | p / P | Paste after / before a sibling, or at the end / start of its parent |
 | visits | [ / ] | Cycle last visited, most visited, and longest total time |
-| visits | j/k, J/K, Enter | Browse, reorder the recent list, or enter a visited pane |
+| visits | j/k, J/K, Enter | Browse, reorder the recent list, or enter a visited frame |
+| LsAll | [ / ], h, l | Switch sort tabs, reverse order, or toggle panes/frames |
+| LsAll | j/k, Enter, Esc | Browse, enter, or close |
 | notifications | j/k, Enter | Browse recent notices or focus the source pane |
 | anywhere | Ctrl+Alt+V | Freeze the whole view for copy, with no selection |
 | anywhere | Ctrl+Alt+Shift+V | Freeze the whole view and start a rectangular selection |
@@ -380,6 +385,17 @@ within its session.
   the active pane of its session when that shows it, else the first. The
   folders follow shells as they `cd`; the place stays by path, not position.
   An icon tells a folder from a terminal: see `icons` in decoration.
+- **LsAll** (`ls-all`): one row per pane across all sessions, even when two
+  panes share a terminal. Press `]` twice from native to reach LsAll. Its
+  two sort tabs follow the file tree in the bracket cycle: **fs** (directory)
+  and **workspace + window**. The next `]` returns to native. In the right
+  drawer and in fullscreen (`Ctrl+Alt+\`), brackets cycle just those two sorts.
+  Each sort remembers its own order (`h` or Left) and pane/frame mode (`l` or
+  Right). Use `j`/`k` or Down/Up, then Enter. Wide panels show a preview.
+  Frame rows use the window's focused member, or the group's first leaf.
+  Shorter paths come first, then names, then catalog order for ties. Reverse
+  order puts deeper paths first. Unknown paths stay last. Directory segments
+  and workspace/window names line up by their display width.
 
 ### Search from anywhere
 
@@ -455,8 +471,10 @@ instance, or delete its node to disconnect it. Navigation's session is also a
 **stable id**, not the session's position in the catalog. The other locations
 count from 1. An instance whose panel shows fs, open or not, has
 `representation=fs`; its navigation has `folder="/path"` while a folder is
-hovered rather than the terminal. Disconnected clients are discarded on
-server restart.
+hovered rather than the terminal. LsAll uses `representation=ls-all`.
+Each navigation tab keeps its sort preferences in `nav-list`. The right
+drawer and fullscreen share a separate `ls-all` cursor and settings.
+Disconnected clients are discarded on server restart.
 
 For a global file `/path/global-state.kdl`, session 4 lives in:
 
@@ -524,11 +542,12 @@ activities {
     activity Welcome builtin=welcome
     activity Vimcp builtin=vimcp
     activity Notification builtin=notification
+    activity GitStatus builtin=git-status
     activity PiLastSession builtin=pi-last-session-by-pane {
         command pi
     }
     on pi-session { run PiLastSession }
-    on pane-created { run Welcome }
+    on pane-created { run Welcome; run GitStatus }
     on vimcp { run Vimcp }
     on vimcp-block { run Vimcp }
     on vimcp-terminal { run Vimcp }
@@ -537,8 +556,8 @@ activities {
 containers {
     container top edge=top height=50 shows=navigation
     container bottom edge=bottom height=35 shows=visits
-    container left edge=left width=35 shows=empty
-    container right edge=right width=35 shows=notifications
+    container left edge=left width=35 shows=notifications
+    container right edge=right width=35 shows=ls-all
 }
 ```
 
@@ -558,13 +577,14 @@ containers {
   server log without stopping later activities. Do not open an untrusted catalog.
 - **Placement is separate from content.** Give each container a unique name
   and an edge. Set `height` for top/bottom or `width` for left/right, from
-  1 to 100 percent. Show `navigation`, `visits`, `notifications`, or `empty` (the default
+  1 to 100 percent. Show `navigation`, `ls-all`, `visits`, `notifications`, or `empty` (the default
   when `shows` is omitted). A container opens like a drawer, flush with
   every screen edge it touches. It draws a single line on the side facing the
   terminal, and the rules of its rows join that line. `border=#false` hides
   the line. The title is the first row; on a bottom container it sits on the
   line. Untouched 0.5.1/0.5.2 default blocks gain the two sides.
-  Untouched four-drawer defaults gain notifications on the right. Edited
+  Untouched four-drawer defaults move notifications to the left and put
+  LsAll on the right. Edited
   blocks keep the containers they define. Panels overlap without
   moving or shrinking the base terminal.
 - **Drag a container by its inner edge** to resize it: the row or column
@@ -586,7 +606,7 @@ containers {
   Client presence records open names back-to-front, e.g. `overlays bottom top`.
 - **Each container has three rows.** On top, its global tabs are shared
   by all panes in the session. The first tab starts in `/`. In the middle,
-  the container shows its navigation, visits, notifications, or empty content.
+  the container shows navigation, LsAll, visits, notifications, or empty content.
   On the bottom, each main pane has its own tabs. Its first tab starts
   in that pane's current directory. The two inactive rows use one line each.
   The focused row gets the remaining space. Default tabs are created on first
@@ -599,18 +619,39 @@ containers {
   The mouse wheel or Ctrl+Alt+Page Up/Down scrolls the output for this viewer.
   Typing or pasting returns to the bottom. Enter restarts a stopped or
   exited terminal.
-- **Visits are decorated as navigation.** A tab counts them, the visited panes
-  fill the left half, and the right half previews the selected pane's terminal,
+- **Visits are decorated as navigation.** A tab counts them, the visited frames
+  fill the left half, and the right half previews the frame's last focused pane,
   as navigation previews the hovered pane. The keys are on the status line.
 - **Visits belong to the instance.** Use `[`/`]` to cycle three lists of up to
-  20 panes: **last-visited**, **most-visited**, and **long-visited**. A pane
-  switch counts as one visit. Typing or hovering does not count. Long visits
-  add up the time between switches, regardless of visit count. Older panes
+  20 frames: **last-visited**, **most-visited**, and **long-visited**. Switching
+  panes in one split group does not reorder it, add visits, or reset its timer.
+  Enter returns to the last focused member. Long visits
+  add up the time between frame switches, regardless of visit count. Older frames
   keep their counts and times after leaving the recent list. Manual reordering
   applies only to the recent list and never moves panes in the tree.
 - Client presence stores visits, navigation tabs, the cut/copy shelf, and the
   Vimcp cursor and anchor. Stable window/pane `uid` values live in each session.
   The session's `sequence` allocates new ones. Old files get them on load.
+
+### Git status by pane
+
+The `git-status` activity draws a short line at the right of a pane title or
+preview. In a single pane it only uses blank space. It takes no terminal rows.
+Gray is unchanged, green is new, blue is modified, and red is deleted. Solid
+segments are staged; broken segments are unstaged. Yellow marks conflicts.
+A hollow diamond marks a submodule or a tree with submodules. A filled
+diamond means a submodule changed.
+
+Widths approximate file counts. A partially staged file contributes half
+to each side. Untracked directories count as one entry. Even a small change
+gets one cell. A background worker checks each worktree once per pass and
+waits eight seconds between passes. Missing Git, slow checks, and non-Git
+directories leave the line hidden. No Git data is saved in session files.
+
+The default `pane-created` route enables this ongoing activity for new and
+restored panes. Remove `run GitStatus` to disable it. Untouched old defaults
+gain the activity automatically. In a custom block, add both its definition
+and the `run` entry shown above.
 
 ### Vimcp and notifications
 
@@ -648,7 +689,7 @@ answer is green. **Every connected instance in the same catalog can see those
 excerpts.** They are not saved to the catalog or forwarded to the desktop.
 The active capability (`agent=pi` or `agent=noopi`) is separate from the
 saved session label below.
-The right container's middle row keeps the last 50 notices received by this
+The left container's middle row keeps the last 50 notices received by this
 viewer, even after the toast closes. Use `j`/`k` or arrows to browse and Enter
 to focus the source pane. The list is cleared when you disconnect.
 
@@ -766,6 +807,7 @@ keys {
     global-search "ctrl-alt-/"
     direct-nav ctrl-alt-t
     direct-files ctrl-alt-f
+    direct-ls-all "ctrl-alt-\\"
     direct-visits ctrl-alt-b
     panel ctrl-alt-super-space
     left h left
@@ -952,7 +994,7 @@ return {
 
 Handlers return a new state or nothing to keep their in-place edits. Existing
 one-argument handlers still work. `navigate` keys run while the native
-representation shows; `representation` tells which (`native`, `fs`), and
+representation shows; `representation` tells which (`native`, `fs`, `ls-all`), and
 `navigation.folder` the folder fs hovers. Session tables have a
 stable `id`, and `workspaces` of `windows` of `panes`; levels and locations
 name `session`, `workspace`, `window` and `pane`. Plugins of the earlier

@@ -28,6 +28,7 @@ const PREVIOUS_ROW: &str = "\x1b[Z";
 const DIRECT_NAV: &str = "\x1b[116;7u";
 const DIRECT_FILES: &str = "\x1b[102;7u";
 const DIRECT_VISITS: &str = "\x1b[98;7u";
+const DIRECT_LIST: &str = "\x1b[92;7u";
 const LEFT_KEY: &str = "\x1b[104;7u";
 const BOTTOM_KEY: &str = "\x1b[106;7u";
 const TOP_KEY: &str = "\x1b[107;7u";
@@ -2317,6 +2318,12 @@ fn direct_surfaces_work_without_any_navigation_containers() {
     assert!(!tui.text().contains(" Global "));
     tui.send(DIRECT_FILES);
     tui.wait("file tree picked", |t| t.rows()[0].contains(" fs "));
+    tui.send(DIRECT_LIST);
+    tui.text_is("fs · asc · 1/1 panes");
+    tui.send("hl]");
+    tui.text_is("workspace + window · asc · 1/1 panes");
+    tui.send("[");
+    tui.text_is("fs · desc · 1/1 frames");
     tui.send(DIRECT_VISITS);
     tui.text_is(" visits ");
     tui.send("\r");
@@ -2636,6 +2643,115 @@ fn container_shells_scroll_and_sessions_keep_the_sizes_containers_are_dragged_to
 }
 
 #[test]
+fn ls_all_is_a_navigation_view_and_an_independent_right_drawer() {
+    let home = Home::new("ls-all");
+    home.write(
+        &home.global(),
+        r#"session main {
+        terminal 1 command="/bin/sh"; terminal 2 command="/bin/sh"
+        workspace alpha { window build { pane one terminal=1 } }
+        workspace beta { window test { pane two terminal=2 } }
+    }"#,
+    );
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.send(&format!("{PANEL_KEY}]]"));
+    tui.text_is("fs · asc · 1/2 panes");
+    tui.send("hl]");
+    tui.text_is("workspace + window · asc · 1/2 panes");
+    tui.text_is("beta /test");
+    tui.send("[");
+    tui.text_is("fs · desc · 1/2 frames");
+    tui.send(RIGHT_KEY);
+    tui.text_is("▸ right");
+    tui.text_is("fs · asc · 1/2 panes");
+    tui.send("]j");
+    tui.text_is("workspace + window · asc · 2/2 panes");
+    tui.send("\r");
+    tui.wait("the top cursor was not displaced", |t| {
+        !t.text().contains("▸ right") && t.text().contains("fs · desc · 1/2 frames")
+    });
+    tui.send("]]");
+    tui.text_is(" windows ");
+    tui.send("\x1b");
+    tui.view();
+    tui.send("\x1b\x1c");
+    tui.text_is("workspace + window · asc · 2/2 panes");
+    tui.send("k\r");
+    tui.wait("entered from fullscreen", |t| !t.text().contains("LsAll"));
+    home.wait("first workspace active again", || {
+        !home.read(1).contains("active=2")
+    });
+}
+
+#[test]
+fn split_focus_does_not_add_a_frame_visit() {
+    let home = Home::new("frame-visits");
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.send(&format!(
+        "{SPLIT_KEY}v{SPLIT_KEY}h{SPLIT_KEY}l{DIRECT_LIST}"
+    ));
+    tui.text_is("2/2 panes");
+    tui.send("l");
+    tui.text_is("1/1 frames");
+    tui.send(&format!("{DIRECT_LIST}{BOTTOM_KEY}]"));
+    tui.text_is("most-visited");
+    tui.text_is("1/1 frames");
+    tui.text_is("1×");
+    tui.send("\r");
+    tui.wait("returned to the last focused split member", |t| {
+        t.rows()[0]
+            .split_once('│')
+            .is_some_and(|(_, right)| right.starts_with('▸'))
+    });
+}
+
+#[test]
+fn git_activity_draws_lazily_and_leaves_terminal_text_alone() {
+    let home = Home::new("git-activity");
+    let repo = home.dir.join("tree");
+    home.write(&repo.join("tracked"), "new\n");
+    home.write(&repo.join("loose"), "untracked\n");
+    for args in [["init", "-q"], ["add", "tracked"]] {
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    home.write(
+        &home.global(),
+        &format!(
+            r#"session main {{
+        terminal 1 command="/bin/sh" cwd="{}"
+        workspace {{ window {{ pane work terminal=1 }} }}
+    }}"#,
+            repo.display()
+        ),
+    );
+    let mut tui = Tui::start(&home, &[]);
+    tui.prompt();
+    tui.wait("equal staged and untracked portions", |t| {
+        t.rows()[0].ends_with("━━━━━━━╍╍╍╍╍╍╍")
+    });
+    tui.send("printf '\\033[1;100Hkept-text\\r\\n'\r");
+    tui.wait("the bar yields to live terminal output", |t| {
+        let row = &t.rows()[0];
+        row.contains("kept-text") && !row.contains('╍')
+    });
+    tui.send("cd ..\r");
+    home.wait("directory updated", || !home.read(1).contains("/tree\""));
+    tui.send("printf '\\033[2J\\033[H'\r");
+    tui.wait("no stale repository bar", |t| {
+        t.rows()[0].starts_with('$') && !t.rows()[0].contains('╍')
+    });
+}
+
+#[test]
 fn visits_preview_the_selected_pane_as_navigation_does() {
     let home = Home::new("visits-preview");
     home.write(
@@ -2671,7 +2787,7 @@ fn visits_preview_the_selected_pane_as_navigation_does() {
     };
     tui.wait("the preview of the selected visit", |t| {
         right(t).contains("second-marker")
-            && bottom(t).iter().any(|row| row.contains(" 1/2 panes "))
+            && bottom(t).iter().any(|row| row.contains(" 1/2 frames "))
     });
     tui.send("]");
     tui.text_is("most-visited");
@@ -2998,9 +3114,9 @@ printf '\033]777;nui-agent;%s;%s\007' "$NUI_YALIJ_AGENT" \
     );
     assert!(!home.read(1).contains("answer-green"));
 
-    // A dismissed toast still appears in the right drawer. Its row can
+    // A dismissed toast still appears in the left drawer. Its row can
     // jump to the original live pane, without saving any excerpt to disk.
-    other.send(RIGHT_KEY);
+    other.send(LEFT_KEY);
     other.text_is("Notifications · 2");
     other.text_is("noopi · Info");
     other.send("k");

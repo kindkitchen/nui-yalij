@@ -80,6 +80,8 @@ pub struct App {
     /// terminal has the focus, by session and terminal id.
     focused: HashSet<(u64, u64)>,
     known_panes: HashSet<Place>,
+    known_frames: HashMap<Place, Place>,
+    git: crate::git_status::Watcher,
     events: Sender<Event>,
     shell: String,
     next_session: u64,
@@ -387,6 +389,8 @@ impl App {
             seen: HashMap::new(),
             focused: HashSet::new(),
             known_panes: HashSet::new(),
+            known_frames: HashMap::new(),
+            git: Default::default(),
             events,
             shell,
             next_session,
@@ -424,6 +428,7 @@ impl App {
                 .unwrap_or(0);
             nui.navigation = client.navigation.clone();
             nui.representation = client.representation;
+            nui.nav_list = client.nav_list;
             nui.message = client.message.clone();
         }
         nui
@@ -853,6 +858,7 @@ impl App {
             }
             presence.navigation = next.navigation;
             presence.representation = next.representation;
+            presence.nav_list = next.nav_list;
             presence.message = next.message;
         }
         self.cleanup();
@@ -1015,6 +1021,15 @@ impl App {
             .retain(|id, _| self.catalog.sessions.contains(id));
         self.remap_presence(&before);
         let places = self.pane_set();
+        let mut frames = crate::split::frame_map(self.owners.values().map(|o| &o.state));
+        // A collapsed split can lose its anchor. Translate the old key to a
+        // surviving member for this round of history reconciliation only.
+        for (&member, &old) in &self.known_frames {
+            if !places.contains(&old) && places.contains(&member) {
+                let survivor = frames.get(&member).copied().unwrap_or(member);
+                frames.insert(old, survivor);
+            }
+        }
         let now = Instant::now();
         let ids: Vec<u64> = self
             .catalog
@@ -1043,8 +1058,9 @@ impl App {
                     .location()
                     .and_then(|at| Place::at(&nui, Level::Pane, at));
                 let c = self.catalog.client_mut(id).unwrap();
-                self.dirty |= c.visits.observe(place, now);
-                self.dirty |= c.visits.settle(&places);
+                self.dirty |= c.visits.settle(&places, &frames);
+                self.dirty |= c.visits.visit(place, &frames, now);
+                c.list.cursor = c.list.cursor.filter(|p| places.contains(p));
                 c.shelf.settle(&nui);
                 if c.tab_prompt
                     .as_ref()
@@ -1061,6 +1077,8 @@ impl App {
                 c.navigation = nui.navigation;
             }
         }
+        frames.retain(|p, _| places.contains(p));
+        self.known_frames = frames;
         self.catalog.settle_panels();
         self.ensure_containers();
         let has_terminal = |(session, terminal): &(u64, u64)| {
@@ -1161,10 +1179,12 @@ impl App {
                             for client in &mut self.catalog.clients {
                                 if client.session == session && client.navigation.is_none() {
                                     nui.representation = client.representation;
+                                    nui.nav_list = client.nav_list;
                                     nui.message = client.message.take();
                                     client.nav_tabs.open(&mut nui);
                                     client.navigation = nui.navigation.take();
                                     client.representation = nui.representation;
+                                    client.nav_list = nui.nav_list;
                                     client.message = nui.message.take();
                                 }
                             }
@@ -1244,6 +1264,8 @@ impl App {
                     visual: None,
                     shelf: Default::default(),
                     visits: Default::default(),
+                    list: Default::default(),
+                    nav_list: Default::default(),
                     overlays: Default::default(),
                     tab_prompt: None,
                     tab_cut: None,
@@ -1259,7 +1281,6 @@ impl App {
                     .unwrap_or_default();
                 outer.tty = tty;
                 outer.rex = rex;
-                self.visit_active(id);
                 self.reveal_unavailable_pane(id, session);
                 self.reply(
                     id,
@@ -1534,22 +1555,10 @@ impl App {
                 c.nav_tabs.open(&mut nui);
                 c.navigation = nui.navigation;
                 c.representation = nui.representation;
+                c.nav_list = nui.nav_list;
                 c.message = nui.message;
             }
         }
-    }
-
-    fn visit_active(&mut self, client: u64) {
-        let Some(c) = self.catalog.client_mut(client) else {
-            return;
-        };
-        let place = self.owners.get(&c.session).and_then(|o| {
-            Some(Place {
-                session: c.session,
-                uid: o.state.active_pane()?.uid,
-            })
-        });
-        self.dirty |= c.visits.observe(place, Instant::now());
     }
 
     fn input_owner(&mut self, session: u64, terminal: u64, client: u64) {
@@ -1949,6 +1958,9 @@ impl App {
             nav::close(&mut next);
         }
         c.direct = (!same).then_some(surface);
+        if !same && surface == Surface::LsAll {
+            c.list.cursor = None;
+        }
         if !same && surface == Surface::Visits {
             c.visits.reset_selection();
         }
@@ -2225,6 +2237,7 @@ impl App {
                     Some(StateRepresentation::Fs),
                 ),
                 ("direct-visits", Surface::Visits, None),
+                ("direct-ls-all", Surface::LsAll, None),
             ]
             .into_iter()
             .find(|(action, _, _)| decoration.binds(action, &k))
@@ -2299,28 +2312,40 @@ impl App {
                 self.dirty = true;
                 return Ok(());
             }
-            if surface == Some(Surface::Visits) {
+            if matches!(surface, Some(Surface::Visits | Surface::LsAll)) {
                 let c = self.catalog.client_mut(client).unwrap();
                 let now = Instant::now();
+                let list = surface == Some(Surface::LsAll);
                 if decoration.binds("back", &k) || decoration.binds("enter", &k) {
-                    let at = if decoration.binds("enter", &k) {
+                    let at = if !decoration.binds("enter", &k) {
+                        None
+                    } else if list {
+                        c.list
+                            .location(&next)
+                            .map(|at| c.list.settings.target(&next, at))
+                    } else {
                         c.visits
                             .chosen(now)
                             .and_then(|p| p.resolve(&next, Level::Pane))
-                    } else {
-                        None
                     };
                     if let Some(at) = at {
                         let nav = next.navigation.take();
                         next.enter(at);
                         next.navigation = nav;
                     }
-                    if direct == Some(Surface::Visits) {
-                        self.catalog.client_mut(client).unwrap().direct = None;
+                    if direct.is_some() {
+                        c.direct = None;
                     } else if let Some(panel) = front.as_ref() {
                         self.catalog.toggle_panel(client, panel, &mut next);
                     }
-                    self.commit(client, next)?;
+                    self.commit_view(client, next, at.is_some())?;
+                } else if list {
+                    if let Some(cursor) = c.list.location(&next)
+                        && let Some(key) = decoration.navigation_key(&k)
+                    {
+                        let at = c.list.settings.key(&next, cursor, key.code);
+                        c.list.cursor = Place::at(&next, Level::Pane, at);
+                    }
                 } else if decoration.binds("next-tab", &k) {
                     c.visits.cycle(true);
                 } else if decoration.binds("previous-tab", &k) {
@@ -2830,6 +2855,10 @@ impl App {
         }
         self.cleanup();
         self.persist();
+        self.dirty |= self.git.poll(
+            !self.catalog.clients.is_empty() && self.catalog.activities.tracks_git(),
+            self.owners.values().map(|o| &o.state),
+        );
         self.dirty |= self.catalog.clients.iter().any(|c| {
             c.visits.order == crate::panels::visits::Order::Long
                 && (c.visits.open || c.direct == Some(Surface::Visits))
@@ -3028,7 +3057,7 @@ impl App {
                 }
                 outer.toast_area = None;
                 outer.pi_tip_area = None;
-                let mut badges = ui::PiBadges::new(&self.catalog.activities);
+                let mut badges = ui::PaneBadges::new(&self.catalog.activities, &self.git);
                 let drawn = render.draw(|frame| {
                     if let (Some(v), Some(glass)) = (&c.visual, &outer.glass) {
                         if let Some(copy) = &outer.terminal_copy {
@@ -3055,6 +3084,15 @@ impl App {
                                 &nui,
                                 &screens,
                                 &c.visits,
+                                (&base, &mut badges),
+                                !searching,
+                            ),
+                            Surface::LsAll => ui::ls_all(
+                                frame,
+                                area,
+                                &nui,
+                                &screens,
+                                &c.list,
                                 (&base, &mut badges),
                                 !searching,
                             ),
@@ -3091,11 +3129,10 @@ impl App {
                             if let Some((name, event)) = outer.welcome.get(&place) {
                                 ui::welcome(frame, pane_frame.body, name, event, &base);
                             }
-                            let report = nui.pane(shown.at).and_then(|p| p.pi_session.as_ref());
                             let reserved = badges.draw(
                                 frame.buffer_mut(),
                                 shown.area,
-                                report,
+                                Some((&nui, shown.at)),
                                 &base.theme,
                                 &blocked,
                             );
@@ -3202,6 +3239,15 @@ impl App {
                                         &nui,
                                         &screens,
                                         &c.visits,
+                                        (d, &mut badges),
+                                        focused,
+                                    ),
+                                    Surface::LsAll => ui::ls_all(
+                                        frame,
+                                        content,
+                                        &nui,
+                                        &screens,
+                                        &c.list,
                                         (d, &mut badges),
                                         focused,
                                     ),
@@ -3363,7 +3409,7 @@ impl App {
                     )
                 });
             let mark = self.outer[&client].editor.as_ref().and_then(|e| e.scroll);
-            let mut badges = ui::PiBadges::new(&self.catalog.activities);
+            let mut badges = ui::PaneBadges::new(&self.catalog.activities, &self.git);
             let mut tip = None;
             render
                 .draw(|frame| {

@@ -15,6 +15,7 @@ mod decoration;
 mod editing;
 mod folders;
 mod gestures;
+mod git_status;
 mod global;
 mod global_search;
 mod help;

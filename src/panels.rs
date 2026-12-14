@@ -1,4 +1,4 @@
-//! Catalog-owned panel placements and one instance's ordered history of pane visits.
+//! Catalog-owned panel placements and one instance's ordered history of frame visits.
 use crate::{
     activity::arg,
     container::Container,
@@ -16,6 +16,7 @@ pub use visits::Visits;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Surface {
     Navigation,
+    LsAll,
     Visits,
     Notifications,
     Empty,
@@ -213,8 +214,8 @@ impl Default for Panels {
             [
                 (Edge::Top, 50, Surface::Navigation),
                 (Edge::Bottom, 35, Surface::Visits),
-                (Edge::Left, 35, Surface::Empty),
-                (Edge::Right, 35, Surface::Notifications),
+                (Edge::Left, 35, Surface::Notifications),
+                (Edge::Right, 35, Surface::LsAll),
             ]
             .into_iter()
             .map(|(edge, percent, surface)| Panel {
@@ -245,6 +246,7 @@ impl Panels {
                         "shows",
                         match p.surface {
                             Surface::Navigation => "navigation",
+                            Surface::LsAll => "ls-all",
                             Surface::Visits => "visits",
                             Surface::Notifications => "notifications",
                             Surface::Empty => "empty",
@@ -283,12 +285,14 @@ impl Panels {
                 None => Surface::Empty,
                 Some(v) => match v.as_string() {
                     Some("navigation") => Surface::Navigation,
+                    Some("ls-all") => Surface::LsAll,
                     Some("visits") => Surface::Visits,
                     Some("notifications") => Surface::Notifications,
                     Some("empty") => Surface::Empty,
                     _ => {
                         return Err(
-                            "container shows navigation, visits, notifications or empty".into()
+                            "container shows navigation, ls-all, visits, notifications or empty"
+                                .into(),
                         );
                     }
                 },
@@ -321,21 +325,14 @@ impl Panels {
                 return Ok(defaults);
             }
         }
-        // Upgrade the old stock block, without changing custom empty drawers.
-        if panels.len() == defaults.0.len()
-            && panels.iter().zip(&defaults.0).all(|(p, d)| {
-                if d.surface == Surface::Notifications {
-                    p.surface == Surface::Empty
-                        && Panel {
-                            surface: d.surface,
-                            ..p.clone()
-                        } == *d
-                } else {
-                    p == d
-                }
-            })
-        {
-            return Ok(defaults);
+        // Only the two exact stock four-drawer layouts follow the new sides.
+        let mut old = defaults.clone();
+        old.0[2].surface = Surface::Empty;
+        for right in [Surface::Empty, Surface::Notifications] {
+            old.0[3].surface = right;
+            if panels == old.0 {
+                return Ok(defaults);
+            }
         }
         Ok(Self(panels))
     }
@@ -410,7 +407,7 @@ impl Open {
             panels.named(name).is_some_and(|p| match p.surface {
                 Surface::Navigation => navigation,
                 Surface::Visits => visits,
-                Surface::Notifications | Surface::Empty => true,
+                Surface::LsAll | Surface::Notifications | Surface::Empty => true,
             })
         });
         for (shown, surface) in [(navigation, Surface::Navigation), (visits, Surface::Visits)] {
@@ -479,6 +476,19 @@ pub fn read_places(n: &KdlNode) -> Result<Vec<Place>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_side_drawers_follow_the_new_defaults_but_custom_ones_stay() {
+        let defaults = Panels::default();
+        let mut old = defaults.clone();
+        old.0[2].surface = Surface::Empty;
+        for right in [Surface::Empty, Surface::Notifications] {
+            old.0[3].surface = right;
+            assert_eq!(Panels::decode(&old.encode()).unwrap(), defaults);
+        }
+        old.0[2].percent = 42;
+        assert_eq!(Panels::decode(&old.encode()).unwrap(), old);
+    }
 
     #[test]
     fn containers_are_dragged_by_the_edge_facing_the_terminal() {

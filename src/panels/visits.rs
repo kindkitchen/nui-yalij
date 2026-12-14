@@ -1,4 +1,4 @@
-//! One viewer's visited panes. Only completed visit time is stored on disk.
+//! One viewer's visited frames. A split tree has just one tally and one clock. Only completed visit time is stored on disk.
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
@@ -37,6 +37,8 @@ impl Order {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Tally {
+    /// A visit returns to the last focused member, not always the first leaf.
+    member: Option<u64>,
     count: u64,
     millis: u64,
 }
@@ -59,7 +61,21 @@ pub struct Visits {
 }
 
 impl Visits {
-    pub fn observe(&mut self, place: Option<Place>, now: Instant) -> bool {
+    pub fn visit(
+        &mut self,
+        pane: Option<Place>,
+        frames: &HashMap<Place, Place>,
+        now: Instant,
+    ) -> bool {
+        let frame = pane.map(|p| frames.get(&p).copied().unwrap_or(p));
+        let changed = self.observe(frame, now);
+        if let (Some(pane), Some(frame)) = (pane, frame) {
+            self.totals.get_mut(&frame).unwrap().member = (pane != frame).then_some(pane.uid);
+        }
+        changed
+    }
+
+    fn observe(&mut self, place: Option<Place>, now: Instant) -> bool {
         if self.current.map(|(p, _)| p) == place {
             return false;
         }
@@ -146,9 +162,16 @@ impl Visits {
         (rows, at)
     }
 
+    pub fn target(&self, frame: Place) -> Place {
+        Place {
+            uid: self.totals[&frame].member.unwrap_or(frame.uid),
+            ..frame
+        }
+    }
+
     pub fn chosen(&self, now: Instant) -> Option<Place> {
         let (rows, index) = self.view(now);
-        rows.get(index).map(|r| r.place)
+        rows.get(index).map(|r| self.target(r.place))
     }
 
     pub fn step(&mut self, delta: isize, reorder: bool, now: Instant) {
@@ -166,14 +189,52 @@ impl Visits {
         self.selected = rows.get(index).map(|r| r.place);
     }
 
-    pub fn settle(&mut self, places: &HashSet<Place>) -> bool {
-        let before = self.totals.len();
-        self.totals.retain(|p, _| places.contains(p));
-        self.recent.retain(|p| places.contains(p));
-        if self.selected.is_some_and(|p| !places.contains(&p)) {
-            self.reset_selection();
+    /// Coalesce old pane histories after a merge, and follow a surviving leaf
+    /// when a frame loses its first pane. Never restart a running visit clock.
+    pub fn settle(&mut self, places: &HashSet<Place>, frames: &HashMap<Place, Place>) -> bool {
+        let resolve = |p: Place| {
+            frames
+                .get(&p)
+                .copied()
+                .or_else(|| places.contains(&p).then_some(p))
+        };
+        let changed = self.totals.iter().any(|(&p, t)| {
+            resolve(p) != Some(p)
+                || t.member.is_some_and(|uid| {
+                    let member = Place { uid, ..p };
+                    !places.contains(&member) || resolve(member) != Some(p)
+                })
+        });
+        if !changed {
+            return false;
         }
-        self.totals.len() != before
+        let old = std::mem::take(&mut self.totals);
+        for (&p, t) in &old {
+            if let Some(frame) = resolve(p) {
+                let total = self.totals.entry(frame).or_default();
+                total.count = total.count.saturating_add(t.count);
+                total.millis = total.millis.saturating_add(t.millis);
+                if let Some(uid) = t.member
+                    && places.contains(&Place { uid, ..p })
+                    && resolve(Place { uid, ..p }) == Some(frame)
+                {
+                    total.member = (uid != frame.uid).then_some(uid);
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        self.recent = self
+            .recent
+            .iter()
+            .copied()
+            .filter_map(resolve)
+            .filter(|p| seen.insert(*p))
+            .collect();
+        self.selected = self.selected.and_then(resolve);
+        self.current = self
+            .current
+            .and_then(|(p, since)| Some((resolve(p)?, since)));
+        true
     }
 
     pub fn encode(&self) -> KdlNode {
@@ -191,6 +252,7 @@ impl Visits {
             node(tag)
                 .arg(p.uid as i128)
                 .prop("session", p.session as i128)
+                .option("member", tally.member.map(i128::from))
                 .option("count", (tally.count != 1).then_some(tally.count as i128))
                 .option(
                     "duration-ms",
@@ -249,7 +311,17 @@ impl Visits {
         };
         for row in children(n) {
             let tag = row.name().value();
-            check(row, tag, &["session", "count", "duration-ms"], &[], 1)?;
+            check(
+                row,
+                tag,
+                &["session", "member", "count", "duration-ms"],
+                &[],
+                1,
+            )?;
+            let member = row
+                .get("member")
+                .map(|v| positive(Some(v), "member"))
+                .transpose()?;
             let p = Place {
                 session: positive(row.get("session"), "session")?,
                 uid: positive(row.get(0), "placement")?,
@@ -268,7 +340,18 @@ impl Visits {
                 })
                 .transpose()?
                 .unwrap_or(0);
-            if visits.totals.insert(p, Tally { count, millis }).is_some() {
+            if visits
+                .totals
+                .insert(
+                    p,
+                    Tally {
+                        member,
+                        count,
+                        millis,
+                    },
+                )
+                .is_some()
+            {
                 return Err("duplicate visit place".into());
             }
             if tag == "place" && visits.recent.len() < LIMIT {
@@ -294,6 +377,31 @@ mod tests {
     use super::*;
     fn p(uid: u64) -> Place {
         Place { session: 1, uid }
+    }
+
+    #[test]
+    fn split_focus_keeps_rank_count_and_clock_even_after_reordering_and_collapse() {
+        let start = Instant::now();
+        let mut visits = Visits::default();
+        let mut frames = HashMap::from([(p(1), p(1)), (p(2), p(1))]);
+        visits.visit(Some(p(3)), &frames, start);
+        visits.visit(Some(p(1)), &frames, start);
+        visits.step(1, true, start);
+        let later = start + Duration::from_secs(3);
+        assert!(!visits.visit(Some(p(2)), &frames, later));
+        assert_eq!(visits.recent, [p(3), p(1)]);
+        assert_eq!(visits.chosen(later), Some(p(2)));
+        let row = visits.view(later).0[1];
+        assert_eq!((row.count, row.millis), (1, 3000));
+        frames = HashMap::from([(p(1), p(2))]);
+        visits.settle(&HashSet::from([p(2), p(3)]), &frames);
+        assert!(!visits.visit(Some(p(2)), &frames, later));
+        assert_eq!(visits.recent, [p(3), p(2)]);
+        assert_eq!(visits.view(later).0[1].millis, 3000);
+        frames.insert(p(3), p(2));
+        visits.settle(&HashSet::from([p(2), p(3)]), &frames);
+        assert_eq!(visits.recent, [p(2)]);
+        assert_eq!(visits.view(later).0[0].count, 2);
     }
 
     #[test]

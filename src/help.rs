@@ -190,6 +190,7 @@ fn description(action: &str) -> String {
         "scroll-down" => "Scroll terminal history down a page",
         "direct-nav" => "Open native navigation fullscreen",
         "direct-files" => "Open file navigation fullscreen",
+        "direct-ls-all" => "Open LsAll fullscreen (all panes or frames)",
         "direct-visits" => "Open visits fullscreen",
         "panel" => "Toggle navigation container",
         "visits" => "Toggle visits container",

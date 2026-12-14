@@ -4,7 +4,26 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::state::{Level, Location, Nui, Pane, Place, Terminal, Window};
+use crate::state::{Level, Location, Nui, Pane, Place, Session, Terminal, Window};
+
+/// A frame is one slot of a window: a standalone pane or an entire split tree.
+/// The first leaf stays put when any leaf is split. Singles are their own keys.
+pub fn frame_map<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> HashMap<Place, Place> {
+    let mut frames = HashMap::new();
+    for session in sessions {
+        let place = |uid| Place {
+            session: session.id,
+            uid,
+        };
+        for split in session.windows().flat_map(|w| &w.splits) {
+            let root = place(split.first.first_pane());
+            split.visit(&mut |uid| {
+                frames.insert(place(uid), root);
+            });
+        }
+    }
+    frames
+}
 
 pub const WHOLE: u16 = 1000;
 

@@ -27,6 +27,7 @@ use crate::folders::{self, Item, Tree, View};
 use crate::global_search::{COLUMNS, Popup, Results};
 use crate::layout::{Draw, Scene};
 use crate::line_input;
+use crate::nav::ls_all::{Browser, Settings};
 use crate::panels::{Edge, visits::Order as VisitOrder};
 use crate::runtime::{Mark, Screens, Viewport, lock};
 use crate::state::{
@@ -48,6 +49,7 @@ fn hints(d: &Decoration, representation: StateRepresentation) -> String {
             d.hint("split-merge")
         ),
         StateRepresentation::Fs => String::new(),
+        StateRepresentation::LsAll => return list_hints(d),
     };
     format!(
         "{}{}{}{} move  {} go  {}{} tabs{operations}  {} search  {} back  {} detach  {} shutdown",
@@ -122,15 +124,17 @@ pub fn view(
 }
 
 /// Visible badges in the current drawing, with the original identifiers for hit testing.
-pub struct PiBadges<'a> {
+pub struct PaneBadges<'a> {
     activities: &'a Activities,
+    git: &'a crate::git_status::Watcher,
     pub hits: Vec<(Rect, String)>,
 }
 
-impl<'a> PiBadges<'a> {
-    pub fn new(activities: &'a Activities) -> Self {
+impl<'a> PaneBadges<'a> {
+    pub fn new(activities: &'a Activities, git: &'a crate::git_status::Watcher) -> Self {
         Self {
             activities,
+            git,
             hits: Vec::new(),
         }
     }
@@ -169,6 +173,29 @@ impl<'a> PiBadges<'a> {
         &mut self,
         buffer: &mut Buffer,
         area: Rect,
+        pane: Option<(&Nui, Location)>,
+        theme: &Theme,
+        blocked: &[Rect],
+    ) -> u16 {
+        let Some((nui, at)) = pane else { return 0 };
+        let report = nui.pane(at).and_then(|p| p.pi_session.as_ref());
+        let reserved = self.pi(buffer, area, report, theme, blocked);
+        let room = Rect {
+            width: area.width - reserved,
+            ..area
+        };
+        let status = nui.shown(at).and_then(|t| self.git.get(t.cwd.as_deref()?));
+        if let Some(status) = status {
+            reserved + git_bar(buffer, room, *status, theme, blocked)
+        } else {
+            reserved
+        }
+    }
+
+    fn pi(
+        &mut self,
+        buffer: &mut Buffer,
+        area: Rect,
         report: Option<&PiSession>,
         theme: &Theme,
         blocked: &[Rect],
@@ -204,6 +231,54 @@ impl<'a> PiBadges<'a> {
         self.hits.push((hit, report.id.clone()));
         width
     }
+}
+
+/// One narrow line in the existing title. An unframed terminal only lends
+/// blank cells, never a row of terminal output or space used by a Pi badge.
+fn git_bar(
+    buffer: &mut Buffer,
+    area: Rect,
+    status: crate::git_status::Status,
+    theme: &Theme,
+    blocked: &[Rect],
+) -> u16 {
+    let extra = u16::from(status.submodules);
+    let width = area.width.saturating_sub(12 + extra).min(14);
+    if area.is_empty() || width < 8 {
+        return 0;
+    }
+    let bar = Rect::new(area.right() - width - extra, area.y, width + extra, 1);
+    if blocked.iter().any(|r| r.intersects(bar))
+        || (bar.x..bar.right()).any(|x| buffer[(x, bar.y)].symbol() != " ")
+    {
+        return 0;
+    }
+    let styles = [
+        ("─", theme.muted),
+        ("━", Color::Green),
+        ("╍", Color::Green),
+        ("━", Color::Blue),
+        ("╍", Color::Blue),
+        ("━", Color::Red),
+        ("╍", Color::Red),
+        ("╳", Color::Yellow),
+    ];
+    let mut x = bar.x;
+    for ((symbol, color), count) in styles.into_iter().zip(status.widths(width.into())) {
+        if count > 0 {
+            buffer.set_string(x, bar.y, symbol.repeat(count), color);
+            x += count as u16;
+        }
+    }
+    if status.submodules {
+        let (symbol, color) = if status.dirty_submodule {
+            ("◆", theme.notice)
+        } else {
+            ("◇", theme.muted)
+        };
+        buffer.set_string(x, bar.y, symbol, color);
+    }
+    bar.width
 }
 
 pub fn pane_title(buffer: &mut Buffer, area: Rect, name: &str, active: bool, theme: &Theme) {
@@ -565,6 +640,7 @@ pub fn container_content_label(
     }
     let text = match surface {
         crate::panels::Surface::Navigation => " Navigation ",
+        crate::panels::Surface::LsAll => " LsAll ",
         crate::panels::Surface::Visits => " Visits ",
         crate::panels::Surface::Notifications => " Notifications ",
         crate::panels::Surface::Empty => " Empty ",
@@ -682,7 +758,7 @@ pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decor
         ("Workspace", "groups windows"),
         ("Window", "lays out panes"),
         ("Pane", "shows a terminal"),
-        ("Frame", "names and focuses a visible split pane"),
+        ("Frame", "one pane or its whole split group"),
         ("Terminal", "runs a program"),
         ("Container", "holds content and terminal tabs"),
     ];
@@ -696,6 +772,7 @@ pub fn welcome(frame: &mut Frame, area: Rect, name: &str, event: &str, d: &Decor
         ("help", "Shortcut help"),
         ("direct-nav", "Navigate"),
         ("direct-files", "Files"),
+        ("direct-ls-all", "LsAll"),
         ("direct-visits", "Visits"),
         ("panel", "Panel"),
     ];
@@ -870,7 +947,10 @@ fn navigation(frame: &mut Frame, nui: &Nui, runtime: &impl Screens, decoration: 
         frame,
         nui,
         runtime,
-        (decoration, &mut PiBadges::new(&Activities::default())),
+        (
+            decoration,
+            &mut PaneBadges::new(&Activities::default(), &Default::default()),
+        ),
         Rect::new(a.x, a.y, a.width, a.height.div_ceil(2)),
         (&Default::default(), (0, 1)),
         true,
@@ -880,7 +960,7 @@ pub fn navigation_in(
     frame: &mut Frame,
     nui: &Nui,
     runtime: &impl Screens,
-    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
+    (decoration, badges): (&Decoration, &mut PaneBadges<'_>),
     top: Rect,
     (shelf, nav_tabs): (&crate::editing::Shelf, (usize, usize)),
     active: bool,
@@ -919,7 +999,7 @@ pub fn navigation_in(
     let columns = native_columns(nui, navigation, sections, decoration.columns);
     let buffer = frame.buffer_mut();
     let theme = &decoration.theme;
-    tabs(buffer, bar, nui.representation, active, theme);
+    tabs(buffer, bar, nui, active, theme);
     match nui.representation {
         StateRepresentation::Native => native(
             buffer,
@@ -929,6 +1009,15 @@ pub fn navigation_in(
             &columns,
             (decoration, badges),
             shelf,
+        ),
+        StateRepresentation::LsAll => list_body(
+            buffer,
+            sections,
+            nui,
+            runtime,
+            nui.nav_list,
+            navigation.cursor,
+            (decoration, badges),
         ),
         StateRepresentation::Fs => fs(
             buffer,
@@ -1002,7 +1091,7 @@ fn search_panel(
     runtime: &impl Screens,
     (search, caret): (&Search, Option<usize>),
     area: Rect,
-    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
+    (decoration, badges): (&Decoration, &mut PaneBadges<'_>),
     active: bool,
 ) {
     let theme = &decoration.theme;
@@ -1129,7 +1218,7 @@ pub fn pane_search(
     runtime: &impl Screens,
     popup: &Popup,
     results: &Results,
-    (d, badges): (&Decoration, &mut PiBadges<'_>),
+    (d, badges): (&Decoration, &mut PaneBadges<'_>),
 ) {
     let area = frame.area();
     if area.is_empty() {
@@ -1243,11 +1332,8 @@ pub fn pane_search(
         } else {
             format!(" Preview · {} › {} ", hit.context, hit.name)
         };
-        let report = hit
-            .target
-            .pane(nui)
-            .and_then(|at| nui.pane(at)?.pi_session.as_ref());
-        let badge = badges.draw(buffer, preview, report, theme, &[]);
+        let target = hit.target.pane(nui).map(|at| (nui, at));
+        let badge = badges.draw(buffer, preview, target, theme, &[]);
         buffer.set_stringn(
             preview.x,
             preview.y,
@@ -1366,7 +1452,8 @@ fn navigation_tabs(
 }
 
 /// A tab for each representation, on the rule of the row showing them.
-fn tabs(buffer: &mut Buffer, area: Rect, shown: StateRepresentation, active: bool, theme: &Theme) {
+fn tabs(buffer: &mut Buffer, area: Rect, nui: &Nui, active: bool, theme: &Theme) {
+    let shown = nui.representation;
     if area.is_empty() {
         return;
     }
@@ -1378,12 +1465,20 @@ fn tabs(buffer: &mut Buffer, area: Rect, shown: StateRepresentation, active: boo
         } else {
             look.other
         };
-        let name = format!(" {} ", representation.name());
+        let label = if representation == StateRepresentation::LsAll {
+            "LsAll"
+        } else {
+            representation.name()
+        };
+        let name = format!(" {label} ");
         let room = area.right().saturating_sub(x) as usize;
         x = buffer
             .set_stringn(x, area.y, name, room, style)
             .0
             .saturating_add(1);
+    }
+    if shown == StateRepresentation::LsAll && x < area.right() {
+        buffer.set_line(x, area.y, &list_tabs(nui.nav_list, &look), area.right() - x);
     }
 }
 
@@ -1486,7 +1581,7 @@ fn native(
     runtime: &impl Screens,
     navigation: &Navigation,
     columns: &[Rect; 5],
-    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
+    (decoration, badges): (&Decoration, &mut PaneBadges<'_>),
     shelf: &crate::editing::Shelf,
 ) {
     let theme = &decoration.theme;
@@ -1531,14 +1626,13 @@ fn screen(
     runtime: &impl Screens,
     at: Location,
     area: Rect,
-    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
+    (decoration, badges): (&Decoration, &mut PaneBadges<'_>),
 ) {
     if area.is_empty() {
         return;
     }
     let theme = &decoration.theme;
-    let report = nui.pane(at).and_then(|p| p.pi_session.as_ref());
-    let width = area.width - badges.draw(buffer, area, report, theme, &[]);
+    let width = area.width - badges.draw(buffer, area, Some((nui, at)), theme, &[]);
     let title = tail(&whereabouts(nui, at), width.saturating_sub(1));
     let title = Span::raw(format!(" {title}")).fg(theme.muted);
     buffer.set_span(area.x, area.y, &title, width);
@@ -1547,6 +1641,146 @@ fn screen(
     let area = below(area);
     if !area.is_empty() {
         pane(buffer, nui, runtime, at, area, None);
+    }
+}
+
+fn list_tabs(settings: Settings, look: &Look) -> Line<'static> {
+    Line::from(
+        [(false, " fs "), (true, " workspace + window ")]
+            .map(|(workspace, label)| {
+                Span::styled(
+                    label,
+                    if settings.workspace == workspace {
+                        look.chosen
+                    } else {
+                        look.other
+                    },
+                )
+            })
+            .to_vec(),
+    )
+}
+
+fn list_hints(d: &Decoration) -> String {
+    format!(
+        "{}{} sort  {} order  {} mode  {}{} move  {} go  {} back",
+        d.hint("previous-tab"),
+        d.hint("next-tab"),
+        d.hint("left"),
+        d.hint("right"),
+        d.hint("next"),
+        d.hint("previous"),
+        d.hint("enter"),
+        d.hint("back")
+    )
+}
+
+pub fn ls_all(
+    frame: &mut Frame,
+    area: Rect,
+    nui: &Nui,
+    runtime: &impl Screens,
+    list: &Browser,
+    (d, badges): (&Decoration, &mut PaneBadges<'_>),
+    active: bool,
+) {
+    let Some(cursor) = list.location(nui) else {
+        return;
+    };
+    frame.render_widget(Clear, area);
+    let [bar, body, status] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let buffer = frame.buffer_mut();
+    let look = rule(buffer, bar, active.then_some(d.theme.accent), &d.theme);
+    if !bar.is_empty() {
+        let mut tabs = list_tabs(list.settings, &look);
+        tabs.spans.insert(0, Span::styled(" LsAll ", look.title));
+        buffer.set_line(bar.x, bar.y, &tabs, bar.width);
+    }
+    list_body(
+        buffer,
+        body,
+        nui,
+        runtime,
+        list.settings,
+        cursor,
+        (d, badges),
+    );
+    if !status.is_empty() {
+        buffer.set_stringn(
+            status.x,
+            status.y,
+            list_hints(d),
+            status.width.into(),
+            d.theme.muted,
+        );
+    }
+}
+
+fn list_body(
+    buffer: &mut Buffer,
+    area: Rect,
+    nui: &Nui,
+    runtime: &impl Screens,
+    settings: Settings,
+    cursor: Location,
+    (d, badges): (&Decoration, &mut PaneBadges<'_>),
+) {
+    if area.is_empty() {
+        return;
+    }
+    let [list, preview] = if area.width >= 96 {
+        Layout::horizontal([Constraint::Percentage(60), Constraint::Fill(1)])
+            .spacing(1)
+            .areas(area)
+    } else {
+        [area, Rect::default()]
+    };
+    let table = settings.table(nui, cursor);
+    let mode = settings.mode();
+    let strategy = if settings.workspace {
+        "workspace + window"
+    } else {
+        "fs"
+    };
+    let order = if mode.descending { "desc" } else { "asc" };
+    let unit = if mode.frames { "frames" } else { "panes" };
+    let count = table.rows.len();
+    let number = (table.selected + 1).min(count);
+    let title = Span::raw(format!(" {strategy} · {order} · {number}/{count} {unit}"))
+        .fg(d.theme.accent)
+        .bold();
+    let hovered = Some((table.selected, Style::new().reversed().bold()));
+    listing(buffer, list, title, count, hovered, |i| {
+        let at = table.rows[i].at;
+        let name = nui.label(Level::Pane, at);
+        let room = list.width.saturating_sub(14).max(list.width / 2);
+        let mut key = table.title(i);
+        if key.width() > usize::from(room) {
+            key = tail(key.trim_end(), room);
+        }
+        let mut spans = vec![Span::raw(format!(" {key}  "))];
+        spans.extend(split_mark(nui, at, &d.theme));
+        spans.push(Span::raw(name));
+        let context = if settings.workspace {
+            nui.label(Level::Session, at)
+        } else {
+            [Level::Session, Level::Workspace, Level::Window]
+                .map(|level| nui.label(level, at))
+                .join("/")
+        };
+        spans.push(Span::raw(format!(" · {context} · {}", at.pane + 1)).fg(d.theme.muted));
+        Line::from(spans).into()
+    });
+    if !preview.is_empty() {
+        if let Some(row) = table.rows.get(table.selected) {
+            screen(buffer, nui, runtime, row.at, preview, (d, badges));
+        }
+        rules(buffer, &[list, preview], &d.theme);
     }
 }
 
@@ -1560,7 +1794,7 @@ pub fn visits(
     nui: &Nui,
     runtime: &impl Screens,
     visits: &crate::panels::Visits,
-    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
+    (decoration, badges): (&Decoration, &mut PaneBadges<'_>),
     active: bool,
 ) {
     if area.is_empty() {
@@ -1579,12 +1813,12 @@ pub fn visits(
     let (ranked, selected) = visits.view(Instant::now());
     let places: Vec<_> = ranked
         .iter()
-        .map(|row| row.place.resolve(nui, Level::Pane))
+        .map(|row| visits.target(row.place).resolve(nui, Level::Pane))
         .collect();
     let count = places.len();
     let buffer = frame.buffer_mut();
     let hovered = (count > 0).then_some((selected, Style::new().reversed().bold()));
-    let title = Span::raw(" panes").fg(theme.accent).bold();
+    let title = Span::raw(" frames").fg(theme.accent).bold();
     listing(buffer, columns[0], title, count, hovered, |index| {
         let Some(at) = places[index] else {
             return Line::raw(" gone").fg(theme.muted).into();
@@ -1601,8 +1835,9 @@ pub fn visits(
         let mut spans = vec![
             Span::raw(format!(" {} ", decoration.icons.terminal())),
             Span::raw(badge).fg(theme.muted),
-            Span::raw(whereabouts(nui, at)),
         ];
+        spans.extend(split_mark(nui, at, theme));
+        spans.push(Span::raw(whereabouts(nui, at)));
         if let Some(pane) = nui.pane(at) {
             let shown = [(at.session, pane.terminal)];
             spans.extend(marks(nui, runtime, &shown, true, theme));
@@ -1613,7 +1848,7 @@ pub fn visits(
         buffer.set_stringn(
             columns[0].x,
             columns[0].y + 1,
-            " No visited panes yet",
+            " No visited frames yet",
             columns[0].width as usize,
             theme.muted,
         );
@@ -1624,7 +1859,7 @@ pub fn visits(
     rules(buffer, &columns, theme);
     if !bar.is_empty() {
         let counter = format!(
-            " {}/{count} panes ",
+            " {}/{count} frames ",
             if count == 0 { 0 } else { selected + 1 }
         );
         let [tab, number] = Layout::horizontal([
@@ -1690,7 +1925,7 @@ fn fs(
     runtime: &impl Screens,
     navigation: &Navigation,
     area: Rect,
-    (decoration, badges): (&Decoration, &mut PiBadges<'_>),
+    (decoration, badges): (&Decoration, &mut PaneBadges<'_>),
 ) {
     let theme = &decoration.theme;
     let (narrow, wide) = (Constraint::Fill(1), Constraint::Fill(2));
@@ -2420,6 +2655,7 @@ mod tests {
         ];
         let shown = [
             (StateRepresentation::Native, None),
+            (StateRepresentation::LsAll, None),
             (StateRepresentation::Fs, None),
             (StateRepresentation::Fs, Some("/home/me/nui")),
         ];
@@ -2471,7 +2707,8 @@ mod tests {
         let results = crate::global_search::matches(&nui, &panels, &runtime, &popup.query);
         let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
         let activities = Activities::default();
-        let mut badges = PiBadges::new(&activities);
+        let git = crate::git_status::Watcher::default();
+        let mut badges = PaneBadges::new(&activities, &git);
         terminal
             .draw(|frame| pane_search(frame, &nui, &runtime, &popup, &results, (&d, &mut badges)))
             .unwrap();
@@ -2536,7 +2773,10 @@ mod tests {
                         &runtime,
                         &popup,
                         &results,
-                        (&d, &mut PiBadges::new(&Activities::default())),
+                        (
+                            &d,
+                            &mut PaneBadges::new(&Activities::default(), &Default::default()),
+                        ),
                     );
                 })
                 .unwrap();
@@ -2891,7 +3131,7 @@ mod tests {
         let mut visits = crate::panels::Visits::default();
         let now = Instant::now();
         for at in [vim, top] {
-            visits.observe(Place::at(&nui, Level::Pane, at), now);
+            visits.visit(Place::at(&nui, Level::Pane, at), &HashMap::new(), now);
         }
         visits.open = true;
         visits.step(1, false, now);
@@ -2907,7 +3147,10 @@ mod tests {
                         &nui,
                         &runtime,
                         visits,
-                        (&d, &mut PiBadges::new(&Activities::default())),
+                        (
+                            &d,
+                            &mut PaneBadges::new(&Activities::default(), &Default::default()),
+                        ),
                         true,
                     )
                 })
@@ -2922,14 +3165,14 @@ mod tests {
         }
         let shown = rows(&visits, 120, 10);
         assert!(
-            shown[0].contains(" visits ") && shown[0].contains(" 2/2 panes "),
+            shown[0].contains(" visits ") && shown[0].contains(" 2/2 frames "),
             "{}",
             shown[0]
         );
         // the list on the left half; on the right, the selected pane as navigation previews it
         let left: String = shown[1].chars().take(60).collect();
         let right: String = shown[1].chars().skip(60).collect();
-        assert!(left.starts_with(" panes"), "{left}");
+        assert!(left.starts_with(" frames"), "{left}");
         assert!(right.starts_with("│ main › vim"), "{right}");
         assert!(
             shown[4].contains("main › vim")
@@ -2951,8 +3194,8 @@ mod tests {
         visits.cycle(true);
         assert!(rows(&visits, 120, 10).join("\n").contains("long-visited"));
         let shown = rows(&crate::panels::Visits::default(), 120, 10);
-        assert!(shown[0].contains(" 0/0 panes "), "{}", shown[0]);
-        assert!(shown[2].contains("No visited panes"), "{}", shown[2]);
+        assert!(shown[0].contains(" 0/0 frames "), "{}", shown[0]);
+        assert!(shown[2].contains("No visited frames"), "{}", shown[2]);
     }
 
     #[test]

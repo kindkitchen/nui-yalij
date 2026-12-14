@@ -114,6 +114,7 @@ keys {
     global-search "ctrl-alt-/"
     direct-nav ctrl-alt-t
     direct-files ctrl-alt-f
+    direct-ls-all "ctrl-alt-\\"
     direct-visits ctrl-alt-b
     scroll-up ctrl-alt-pageup
     scroll-down ctrl-alt-pagedown
@@ -213,8 +214,12 @@ keys, or gestures: those files are authoritative shared session state.
 Ctrl+Alt+Command+Space or `t` inside a pane opens navigation. Press
 Ctrl+Alt+Backspace twice to open or raise it from a pane or container.
 Holding that chord opens it from the main view.
-`[`/`]` switch native hierarchy and filesystem representations. `h/j/k/l` or
-arrows move; Enter on a window or workspace follows its active pane. Escape
+`[`/`]` cycle native hierarchy, the filesystem tree, and the two LsAll
+sort tabs. `Ctrl+Alt+\` opens LsAll fullscreen. In LsAll, brackets change
+the sort (path or workspace + window), h reverses it, l toggles panes/frames,
+and j/k browse. A frame is a single pane or one entire split group.
+In native navigation, `h/j/k/l` or arrows move; Enter on a window or
+workspace follows its active pane. Escape
 returns to the original attachment.
 `r`, `a`, `x`, `s` rename/add/remove/stop in native navigation.
 `q` disconnects only this instance; **`Q` stops the entire catalog**.
@@ -255,6 +260,12 @@ lists its ordered `run` entries. Welcome runs on pane creation. Script paths
 resolve from the catalog. Treat catalogs with scripts as trusted code, not just data. Missing
 scripts warn without removing their definitions. Do not install scripts for a user.
 
+The default `GitStatus` activity (`builtin=git-status` on `pane-created`)
+checks worktrees in the background. The compact line shows unchanged gray,
+added green, modified blue, deleted red and conflicts yellow. Solid changes
+are staged, broken ones unstaged. ◇/◆ mark clean/changed submodules.
+Remove `run GitStatus` from the route to disable it.
+
 Navigation overlays the terminal. Home/End, Ctrl+A/E, or Ctrl+Alt+Left/Right
 jump to the workspace or active pane. Space marks panes or windows; d/y
 cut/copy them; p/P paste after/before, or append/prepend
@@ -270,8 +281,9 @@ detaches the focused pane after its group. Native navigation shows split
 markers. Use `m` on a pane and Enter on another pane in the same session to
 merge; Escape cancels. Both moves preserve the running terminal.
 Ctrl+Alt+H/J/K/L toggles the left/bottom/top/right
-container. The bottom shows visits by default; J/K reorder that list only.
-The right shows recent notifications, including dismissed toasts. Browse with
+container. The bottom shows frame visits; J/K reorder the recent list only.
+Switches within one split group do not affect visits. The right shows LsAll.
+The left shows recent notifications, including dismissed toasts. Browse with
 j/k or arrows and press Enter to focus the source. Excerpts are not saved.
 The front has a `▸` marker. Toggle another to raise it; toggle the front one to
 close it. Side containers use `width`; top/bottom use `height`. Rebind

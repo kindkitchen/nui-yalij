@@ -46,7 +46,7 @@ pub struct Activities {
     routes: BTreeMap<String, Vec<String>>,
 }
 
-const BUILTINS: &[&str] = &["welcome", "vimcp", "notification"];
+const BUILTINS: &[&str] = &["welcome", "vimcp", "notification", "git-status"];
 const PI_BUILTIN: &str = "pi-last-session-by-pane";
 const PI_ACTIVITY: &str = "PiLastSession";
 pub const PI_EVENT: &str = "pi-session";
@@ -63,6 +63,7 @@ impl Default for Activities {
     fn default() -> Self {
         let mut activities = Self::previous_default();
         activities.add_pi_default();
+        activities.add_git_default();
         activities
     }
 }
@@ -91,6 +92,21 @@ impl Activities {
             definitions,
             routes,
         }
+    }
+
+    fn add_git_default(&mut self) {
+        self.definitions
+            .insert("GitStatus".into(), Body::Builtin("git-status".into()));
+        self.routes
+            .entry("pane-created".into())
+            .or_default()
+            .push("GitStatus".into());
+    }
+
+    /// This ongoing activity also applies to panes restored from disk.
+    pub fn tracks_git(&self) -> bool {
+        self.handlers("pane-created")
+            .any(|(_, body)| matches!(body, Body::Builtin(kind) if kind == "git-status"))
     }
 
     fn add_pi_default(&mut self) {
@@ -284,11 +300,18 @@ impl Activities {
         };
         // Add the new default to untouched catalogs. Leave custom and empty blocks alone.
         let mut previous = Self::previous_default();
-        if activities == previous || {
+        let mut with_pi = previous.clone();
+        with_pi.add_pi_default();
+        for _ in 0..2 {
+            if activities == previous {
+                activities.add_pi_default();
+            }
+            if activities == with_pi {
+                activities.add_git_default();
+                break;
+            }
             previous.routes.remove("vimcp-terminal");
-            activities == previous
-        } {
-            activities.add_pi_default();
+            with_pi.routes.remove("vimcp-terminal");
         }
         Ok(activities)
     }
@@ -381,6 +404,30 @@ mod tests {
         }
         let empty = Activities::decode(&node("activities").0).unwrap();
         assert!(!empty.tracks_pi("pi"));
+    }
+
+    #[test]
+    fn only_stock_routes_gain_the_git_watcher() {
+        let mut previous = Activities::previous_default();
+        previous.add_pi_default();
+        assert_eq!(
+            Activities::decode(&previous.encode()).unwrap(),
+            Activities::default()
+        );
+        assert!(Activities::default().tracks_git());
+        for text in ["activities", "activities { activity G builtin=git-status }"] {
+            assert!(
+                !Activities::decode(&text.parse().unwrap())
+                    .unwrap()
+                    .tracks_git()
+            );
+        }
+        let custom = "activities { activity G builtin=git-status; on pane-created { run G } }";
+        assert!(
+            Activities::decode(&custom.parse().unwrap())
+                .unwrap()
+                .tracks_git()
+        );
     }
 
     #[test]

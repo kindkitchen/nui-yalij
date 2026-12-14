@@ -192,6 +192,14 @@ fn escape(bytes: &[u8], flush: bool) -> Step {
         },
         b']' | b'P' | b'_' | b'^' | b'X' => string(bytes),
         0x1b => Step::Took(1, key(KeyCode::Esc, KeyModifiers::NONE)),
+        // Legacy Ctrl+Alt+backslash is ESC followed by the Ctrl+4 byte.
+        0x1c => Step::Took(
+            2,
+            key(
+                KeyCode::Char('\\'),
+                KeyModifiers::ALT | KeyModifiers::CONTROL,
+            ),
+        ),
         // alt as an escape before the key
         _ => match step(&bytes[1..], flush) {
             Step::Took(length, Some(Input::Event(Event::Key(mut key)))) => {

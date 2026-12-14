@@ -29,6 +29,7 @@ const ACTIONS: &[(&str, &[&str])] = &[
     ("global-search", &[SEARCH_KEY]),
     ("direct-nav", &["ctrl-alt-t"]),
     ("direct-files", &["ctrl-alt-f"]),
+    ("direct-ls-all", &["ctrl-alt-\\"]),
     ("direct-visits", &["ctrl-alt-b"]),
     ("panel", &["ctrl-alt-super-space"]),
     ("container:left", &["ctrl-alt-h"]),
@@ -111,6 +112,7 @@ fn global_action(action: &str) -> bool {
             | "global-search"
             | "direct-nav"
             | "direct-files"
+            | "direct-ls-all"
             | "direct-visits"
     ) || action.starts_with("container:")
 }

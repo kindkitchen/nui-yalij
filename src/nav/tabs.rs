@@ -46,6 +46,7 @@ pub struct Tab {
     window: Option<u64>,
     pane: Option<u64>,
     representation: StateRepresentation,
+    nav_list: super::ls_all::Settings,
     message: Option<String>,
 }
 
@@ -68,6 +69,7 @@ impl Tab {
             window,
             pane,
             representation: nui.representation,
+            nav_list: nui.nav_list,
             message,
         })
     }
@@ -79,6 +81,7 @@ impl Tab {
             window,
             pane,
             representation,
+            nav_list,
             message,
         } = self;
         let mut at = nav.cursor;
@@ -114,6 +117,7 @@ impl Tab {
         nav.cursor = at;
         nui.navigation = Some(nav);
         nui.representation = representation;
+        nui.nav_list = nav_list;
         nui.message = message;
     }
 
@@ -129,6 +133,9 @@ impl Tab {
                     .then_some(self.representation.name()),
             )
             .child(kdl::navigation(&nav));
+        if self.nav_list != Default::default() {
+            out = out.child(self.nav_list.encode("nav-list").0);
+        }
         if let Some(message) = &self.message {
             out = out.child(node("message").arg(message.as_str()).0);
         }
@@ -140,7 +147,7 @@ impl Tab {
             n,
             "tab",
             &["window-id", "pane-id", "representation"],
-            &["navigation", "message"],
+            &["navigation", "message", "nav-list"],
             0,
         )?;
         if n.entries().is_empty() && children(n).is_empty() {
@@ -159,8 +166,20 @@ impl Tab {
         {
             return Err("a saved tab needs one navigation and at most one message".into());
         }
+        let mut lists = children(n)
+            .iter()
+            .filter(|n| n.name().value() == "nav-list");
+        let nav_list = lists
+            .next()
+            .map(super::ls_all::Settings::decode)
+            .transpose()?
+            .unwrap_or_default();
+        if lists.next().is_some() {
+            return Err("duplicate nav-list".into());
+        }
         let text = children(n)
             .iter()
+            .filter(|n| n.name().value() != "nav-list")
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
@@ -180,6 +199,7 @@ impl Tab {
             window: id("window-id")?,
             pane: id("pane-id")?,
             representation,
+            nav_list,
             message: nui.message,
         }))
     }
