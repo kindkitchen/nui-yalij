@@ -1022,7 +1022,14 @@ fn programs_talk_to_the_terminal_around_through_the_client() {
 
     // a terminal around without kitty's escape codes gets xterm's modifyOtherKeys
     let mut plain = Tui::start(&home, &["attach", "main"]);
-    plain.prompt();
+    // This is a shared screen. The first command can already have scrolled
+    // away; wait for the live prompt below the color reply instead.
+    plain.wait("shared shell prompt", |t| {
+        let rows = t.rows();
+        rows.iter()
+            .skip_while(|row| !row.contains("got-4:E]11;rgb:1111/2222/3333B"))
+            .any(|row| row.trim_end() == "$")
+    });
     plain.wait("questions", |tui| tui.raw().contains("\x1b[c"));
     plain.send("\x1b[?62;22c");
     plain.wait("modifyOtherKeys", |tui| tui.raw().contains("\x1b[>4;2m"));
